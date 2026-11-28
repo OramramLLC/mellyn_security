@@ -40,6 +40,7 @@ from mellyn.airlock.proxy import (
     parse_allow_env_keys,
     spawn_contained_subprocess,
 )
+from mellyn.core.audit import is_link_or_junction as _is_link_or_junction
 from mellyn.core.normalize import JsonObject, exact_json_bytes, has_invisible_unicode, normalize_value
 
 MAX_PIN_PAGES = 20
@@ -345,10 +346,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Target MCP server command to inspect (prefix with '--').",
     )
     return parser
-
-
-def _is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
 
 
 def _write_atomic_text(path: Path, text: str) -> None:
