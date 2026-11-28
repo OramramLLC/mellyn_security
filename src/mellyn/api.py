@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tomllib
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,13 +24,17 @@ from mellyn.egress.guards import OwnedFile
 from mellyn.legacy_env import check_no_legacy_env
 from mellyn.models import RiskSignals, TaintSource, ToolCallRequest, canonical_json
 from mellyn.policy import PolicyConfig
-from mellyn.policy_loader import MAX_POLICY_BYTES
 from mellyn.state_store import AuthorizerStateStore, SqliteStateStore, StateStoreError
-from mellyn.unified_config import load_policy_any, load_unified_config
+from mellyn.unified_config import load_policy_and_canaries_any as _load_policy_and_canaries
 
 MAX_ARGUMENTS_BYTES = 64 * 1024
 MAX_REQUEST_BODY_BYTES = 128 * 1024
 _STRICT = ConfigDict(extra="forbid", strict=True)
+
+
+async def _reject_json(scope: Scope, receive: Receive, send: Send, status_code: int, detail: str) -> None:
+    resp = JSONResponse(status_code=status_code, content={"detail": detail})
+    await resp(scope, receive, send)
 
 
 class _StrictJsonBodyLimitMiddleware:
@@ -51,27 +54,17 @@ class _StrictJsonBodyLimitMiddleware:
 
         cl_values = [val for name, val in scope.get("headers", ()) if name.lower() == b"content-length"]
         if len(cl_values) > 1:
-            resp = JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"detail": "Duplicate Content-Length header is forbidden."},
+            await _reject_json(
+                scope, receive, send, status.HTTP_400_BAD_REQUEST, "Duplicate Content-Length header is forbidden."
             )
-            await resp(scope, receive, send)
             return
         if len(cl_values) == 1:
             declared_len = parse_content_length(cl_values[0])
             if declared_len is None:
-                resp = JSONResponse(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    content={"detail": "Invalid Content-Length header."},
-                )
-                await resp(scope, receive, send)
+                await _reject_json(scope, receive, send, status.HTTP_400_BAD_REQUEST, "Invalid Content-Length header.")
                 return
             if declared_len > self.max_body_bytes:
-                resp = JSONResponse(
-                    status_code=413,
-                    content={"detail": "Request body too large."},
-                )
-                await resp(scope, receive, send)
+                await _reject_json(scope, receive, send, 413, "Request body too large.")
                 return
 
         chunks: list[bytes] = []
@@ -86,11 +79,7 @@ class _StrictJsonBodyLimitMiddleware:
             chunk = message.get("body", b"")
             total_bytes += len(chunk)
             if total_bytes > self.max_body_bytes:
-                resp = JSONResponse(
-                    status_code=413,
-                    content={"detail": "Request body too large."},
-                )
-                await resp(scope, receive, send)
+                await _reject_json(scope, receive, send, 413, "Request body too large.")
                 return
             if chunk:
                 chunks.append(chunk)
@@ -99,21 +88,19 @@ class _StrictJsonBodyLimitMiddleware:
         raw_body = b"".join(chunks)
         if raw_body:
             if raw_body.startswith(b"\xef\xbb\xbf") or b"\x00" in raw_body:
-                resp = JSONResponse(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    content={"detail": "Request body must be plain UTF-8 JSON without BOM or NUL bytes."},
+                await _reject_json(
+                    scope,
+                    receive,
+                    send,
+                    status.HTTP_400_BAD_REQUEST,
+                    "Request body must be plain UTF-8 JSON without BOM or NUL bytes.",
                 )
-                await resp(scope, receive, send)
                 return
             try:
                 strict_json_loads(raw_body)
             except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 detail = str(exc) if isinstance(exc, StrictJsonError) else "Malformed UTF-8 JSON request body."
-                resp = JSONResponse(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    content={"detail": detail},
-                )
-                await resp(scope, receive, send)
+                await _reject_json(scope, receive, send, status.HTTP_400_BAD_REQUEST, detail)
                 return
 
         body_sent = False
@@ -323,22 +310,6 @@ def create_app(
         }
 
     return app
-
-
-def _load_policy_and_canaries(policy_path: Path) -> tuple[PolicyConfig, tuple[str, ...]]:
-    """Load policy and (when configured via v2 `mellyn.toml`) scanner canary tokens for audit redaction."""
-    if policy_path.suffix.lower() == ".toml" and not policy_path.is_symlink() and not policy_path.parent.is_symlink():
-        if policy_path.is_file():
-            raw = policy_path.read_bytes()
-            if len(raw) <= MAX_POLICY_BYTES:
-                try:
-                    parsed = tomllib.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-                    parsed = {}
-                if isinstance(parsed, dict) and parsed.get("schema_version") == 2:
-                    unified = load_unified_config(policy_path)
-                    return unified.policy, unified.scanner.canary_tokens
-    return load_policy_any(policy_path), ()
 
 
 def create_app_from_env() -> FastAPI:

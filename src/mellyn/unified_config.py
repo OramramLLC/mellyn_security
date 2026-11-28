@@ -641,6 +641,14 @@ def load_policy_any(path: Path) -> PolicyConfig:
     return unified.policy if unified is not None else load_policy_file(path)
 
 
+def load_policy_and_canaries_any(path: Path) -> tuple[PolicyConfig, tuple[str, ...]]:
+    """Load `PolicyConfig` and (for `schema_version = 2` `mellyn.toml`) scanner canary tokens."""
+    unified = _try_load_v2_unified(path)
+    if unified is not None:
+        return unified.policy, unified.scanner.canary_tokens
+    return load_policy_file(path), ()
+
+
 def render_unified_config(
     presets: Sequence[str],
     *,

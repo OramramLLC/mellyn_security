@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from mellyn.audit import verify_gateway_audit_file
+from mellyn.core.audit import is_link_or_junction
 from mellyn.credentials import CredentialConfigError
 from mellyn.init_cmd import InitError, init_workspace, run_up
 from mellyn.legacy_env import LegacyConfigError
@@ -71,6 +72,13 @@ def _run_main(fn: Callable[[list[str]], int | None], rest: list[str]) -> int:
     return 0 if result is None else int(result)
 
 
+def _parse_args_or_exit(parser: argparse.ArgumentParser, argv: list[str]) -> tuple[argparse.Namespace | None, int]:
+    try:
+        return parser.parse_args(argv), 0
+    except SystemExit as exc:
+        return None, exc.code if isinstance(exc.code, int) else 0
+
+
 def _dispatch_module(module_name: str, rest: list[str], *, optional_hint: str | None = None) -> int:
     try:
         mod = importlib.import_module(module_name)
@@ -127,10 +135,9 @@ def _cmd_init(argv: list[str]) -> int:
         action="store_true",
         help="Do not print the newly generated raw role API keys to stdout",
     )
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else 0
+    args, exit_code = _parse_args_or_exit(parser, argv)
+    if args is None:
+        return exit_code
 
     if args.canaries and not args.unified:
         print("mellyn init failed: --canary requires --unified.", file=sys.stderr)
@@ -178,10 +185,9 @@ def _cmd_init(argv: list[str]) -> int:
 
 def _cmd_presets(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="mellyn presets", description="List curated SMB MCP server presets.")
-    try:
-        parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else 0
+    args, exit_code = _parse_args_or_exit(parser, argv)
+    if args is None:
+        return exit_code
 
     print("Curated SMB MCP Server Presets:")
     for name in sorted(SMB_SERVER_PRESETS):
@@ -240,10 +246,9 @@ def _cmd_up(argv: list[str]) -> int:
         action="store_true",
         help="Validate everything and print the docker compose command, without writing squid.conf or starting it",
     )
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else 0
+    args, exit_code = _parse_args_or_exit(parser, argv)
+    if args is None:
+        return exit_code
 
     try:
         rc, cmd = run_up(
@@ -287,7 +292,7 @@ def _extract_verify_ledger_path(rest: Sequence[str]) -> Path | None:
 def _looks_like_gateway_ledger(path: Path) -> bool:
     """Return True when the first non-empty JSON line is a Gateway/Authorizer v1 or v2 record."""
     try:
-        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        if is_link_or_junction(path) or is_link_or_junction(path.parent) or not path.is_file():
             return False
         with path.open("r", encoding="utf-8") as handle:
             for raw in handle:
@@ -316,10 +321,9 @@ def _verify_gateway_ledger_cli(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON verification report")
     parser.add_argument("--anchor-seq", type=int, default=None, help="Optional external anchor seq number.")
     parser.add_argument("--anchor-hash", default=None, help="Optional external anchor SHA-256 hex digest.")
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else 0
+    args, exit_code = _parse_args_or_exit(parser, argv)
+    if args is None:
+        return exit_code
 
     anchor: tuple[int, str] | None = None
     if args.anchor_seq is not None or args.anchor_hash is not None:
@@ -389,6 +393,15 @@ def _cmd_pin(rest: list[str]) -> int:
     return _dispatch_module(_AIRLOCK_PIN_MODULE, rest, optional_hint=_AIRLOCK_PIN_HINT)
 
 
+_BUILTIN_COMMANDS: dict[str, Callable[[list[str]], int]] = {
+    "init": _cmd_init,
+    "presets": _cmd_presets,
+    "up": _cmd_up,
+    "pin": _cmd_pin,
+    "verify": _cmd_verify,
+}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entrypoint for the unified `mellyn` CLI."""
     raw = sys.argv[1:] if argv is None else list(argv)
@@ -400,16 +413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cmd == "version" or cmd == "--version":
         print(f"mellyn-security {MELLYN_VERSION}")
         return 0
-    if cmd == "init":
-        return _cmd_init(rest)
-    if cmd == "presets":
-        return _cmd_presets(rest)
-    if cmd == "up":
-        return _cmd_up(rest)
-    if cmd == "pin":
-        return _cmd_pin(rest)
-    if cmd == "verify":
-        return _cmd_verify(rest)
+    if cmd in _BUILTIN_COMMANDS:
+        return _BUILTIN_COMMANDS[cmd](rest)
     if cmd in _PASSTHROUGH_MODULES:
         mod_name, hint = _PASSTHROUGH_MODULES[cmd]
         return _dispatch_module(mod_name, rest, optional_hint=hint)

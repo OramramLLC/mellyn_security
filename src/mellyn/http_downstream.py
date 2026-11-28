@@ -212,17 +212,24 @@ class StreamableHttpDownstream:
                         raise ValueError(f"SSE stream from '{self.name}' exceeded max_response_bytes.")
                     buf.extend(chunk)
 
+        def _flush_event() -> dict[str, Any] | None:
+            nonlocal event_count
+            if not data_lines:
+                return None
+            event_count += 1
+            if event_count > self._max_sse_events:
+                raise ValueError(f"SSE stream from '{self.name}' exceeded max_sse_events.")
+            payload_text = "\n".join(data_lines)
+            data_lines.clear()
+            return self._dispatch_sse_event(payload_text, req_id=req_id)
+
         while True:
             _apply_stream_deadline(resp, deadline)
             raw_line = _next_line()
             if not raw_line:
-                if data_lines:
-                    event_count += 1
-                    if event_count > self._max_sse_events:
-                        raise ValueError(f"SSE stream from '{self.name}' exceeded max_sse_events.")
-                    reply = self._dispatch_sse_event("\n".join(data_lines), req_id=req_id)
-                    if reply is not None:
-                        return reply
+                reply = _flush_event()
+                if reply is not None:
+                    return reply
                 raise ValueError(f"Downstream SSE stream '{self.name}' closed before replying to id={req_id}.")
 
             total_bytes += len(raw_line)
@@ -235,15 +242,9 @@ class StreamableHttpDownstream:
                 raise ValueError(f"Invalid UTF-8 bytes in SSE stream from '{self.name}'.") from exc
 
             if line == "":
-                if data_lines:
-                    event_count += 1
-                    if event_count > self._max_sse_events:
-                        raise ValueError(f"SSE stream from '{self.name}' exceeded max_sse_events.")
-                    payload_text = "\n".join(data_lines)
-                    data_lines.clear()
-                    reply = self._dispatch_sse_event(payload_text, req_id=req_id)
-                    if reply is not None:
-                        return reply
+                reply = _flush_event()
+                if reply is not None:
+                    return reply
                 continue
             if line.startswith(":"):
                 continue
@@ -272,6 +273,49 @@ class StreamableHttpDownstream:
             if neg_version is not None:
                 self._protocol_version = neg_version
 
+    def _build_post_request(self, body: bytes) -> tuple[urllib.request.Request | None, str | None]:
+        with self._lock:
+            if self._severed or self._closed:
+                return None, None
+            session_id = self._session_id
+            protocol_version = self._protocol_version
+        auth_header = self.oauth_provider.get_authorization_header() if self.oauth_provider is not None else None
+        headers = self._build_headers(
+            session_id=session_id,
+            protocol_version=protocol_version,
+            auth_header=auth_header,
+        )
+        return urllib.request.Request(self.url, data=body, method="POST", headers=headers), session_id  # noqa: S310 - validated URL
+
+    def _parse_http_reply(self, resp: Any, *, req_id: Any, method: str, deadline: float) -> dict[str, Any]:
+        status_code = getattr(resp, "status", resp.getcode())
+        if status_code != 200:
+            return local_downstream_error(req_id, f"Downstream MCP server '{self.name}' returned HTTP {status_code}.")
+        ctype_raw = resp.headers.get("Content-Type") or ""
+        ctype = ctype_raw.split(";", 1)[0].strip().lower()
+        resp_sid = resp.headers.get("Mcp-Session-Id")
+
+        if ctype == "application/json":
+            raw_bytes = read_bounded_bytes(resp, max_bytes=self._max_response_bytes, deadline=deadline)
+            parsed = _strict_json_loads(raw_bytes.decode("utf-8"))
+            if not _valid_reply_shape(parsed, req_id):
+                return local_downstream_error(
+                    req_id, f"Downstream MCP server '{self.name}' returned malformed JSON-RPC response."
+                )
+            reply: dict[str, Any] = parsed
+        elif ctype == "text/event-stream":
+            reply = self._read_sse_reply(resp, req_id=req_id, deadline=deadline)
+        else:
+            # The Content-Type value is server-written text, so it is not echoed to the agent.
+            _report_detail(self.name, "unsupported Content-Type", ValueError(repr(ctype_raw)))
+            return local_downstream_error(
+                req_id, f"Downstream MCP server '{self.name}' returned an unsupported Content-Type."
+            )
+
+        if method == "initialize":
+            self._capture_initialize_state(resp_session_id=resp_sid, reply=reply)
+        return reply
+
     def request(
         self,
         method: str,
@@ -288,62 +332,20 @@ class StreamableHttpDownstream:
         retried_auth = False
 
         for _attempt in range(2):
-            with self._lock:
-                if self._severed or self._closed:
-                    return local_downstream_error(req_id, f"Downstream MCP server '{self.name}' connection closed.")
-                session_id = self._session_id
-                protocol_version = self._protocol_version
-
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return local_downstream_error(req_id, f"Downstream MCP server '{self.name}' timed out.")
-
-            auth_header: str | None = None
-            if self.oauth_provider is not None:
-                try:
-                    auth_header = self.oauth_provider.get_authorization_header()
-                except OAuthError as exc:
-                    _report_detail(self.name, "OAuth token acquisition failed", exc)
-                    return local_downstream_error(req_id, f"OAuth token acquisition failed for '{self.name}'.")
-
-            headers = self._build_headers(
-                session_id=session_id,
-                protocol_version=protocol_version,
-                auth_header=auth_header,
-            )
-            req = urllib.request.Request(self.url, data=body, method="POST", headers=headers)  # noqa: S310 - validated URL
+            try:
+                req, session_id = self._build_post_request(body)
+            except OAuthError as exc:
+                _report_detail(self.name, "OAuth token acquisition failed", exc)
+                return local_downstream_error(req_id, f"OAuth token acquisition failed for '{self.name}'.")
+            if req is None:
+                return local_downstream_error(req_id, f"Downstream MCP server '{self.name}' connection closed.")
 
             try:
                 with self._opener.open(req, timeout=remaining) as resp:  # noqa: S310 - validated URL
-                    status_code = getattr(resp, "status", resp.getcode())
-                    if status_code != 200:
-                        return local_downstream_error(
-                            req_id, f"Downstream MCP server '{self.name}' returned HTTP {status_code}."
-                        )
-                    ctype_raw = resp.headers.get("Content-Type") or ""
-                    ctype = ctype_raw.split(";", 1)[0].strip().lower()
-                    resp_sid = resp.headers.get("Mcp-Session-Id")
-
-                    if ctype == "application/json":
-                        raw_bytes = read_bounded_bytes(resp, max_bytes=self._max_response_bytes, deadline=deadline)
-                        parsed = _strict_json_loads(raw_bytes.decode("utf-8"))
-                        if not _valid_reply_shape(parsed, req_id):
-                            return local_downstream_error(
-                                req_id, f"Downstream MCP server '{self.name}' returned malformed JSON-RPC response."
-                            )
-                        reply: dict[str, Any] = parsed
-                    elif ctype == "text/event-stream":
-                        reply = self._read_sse_reply(resp, req_id=req_id, deadline=deadline)
-                    else:
-                        # The Content-Type value is server-written text, so it is not echoed to the agent.
-                        _report_detail(self.name, "unsupported Content-Type", ValueError(repr(ctype_raw)))
-                        return local_downstream_error(
-                            req_id, f"Downstream MCP server '{self.name}' returned an unsupported Content-Type."
-                        )
-
-                    if method == "initialize":
-                        self._capture_initialize_state(resp_session_id=resp_sid, reply=reply)
-                    return reply
+                    return self._parse_http_reply(resp, req_id=req_id, method=method, deadline=deadline)
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
                 www_auth = exc.headers.get("WWW-Authenticate") if exc.headers else None
@@ -383,24 +385,12 @@ class StreamableHttpDownstream:
         retried_auth = False
 
         for _attempt in range(2):
-            with self._lock:
-                if self._severed or self._closed:
-                    return
-                session_id = self._session_id
-                protocol_version = self._protocol_version
-
-            auth_header: str | None = None
-            if self.oauth_provider is not None:
-                try:
-                    auth_header = self.oauth_provider.get_authorization_header()
-                except OAuthError:
-                    return
-            headers = self._build_headers(
-                session_id=session_id,
-                protocol_version=protocol_version,
-                auth_header=auth_header,
-            )
-            req = urllib.request.Request(self.url, data=body, method="POST", headers=headers)  # noqa: S310 - validated URL
+            try:
+                req, _session_id = self._build_post_request(body)
+            except OAuthError:
+                return
+            if req is None:
+                return
             try:
                 with self._opener.open(req, timeout=5.0):  # noqa: S310 - validated URL
                     return

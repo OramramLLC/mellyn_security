@@ -93,6 +93,16 @@ ON grants (session_id)
 """
 
 
+_SCHEMA_DDL: tuple[str, ...] = (
+    _SQL_CREATE_SCHEMA_META,
+    _SQL_CREATE_SESSIONS,
+    _SQL_CREATE_SESSION_TAINTS,
+    _SQL_CREATE_SESSION_TAINTS_IDX,
+    _SQL_CREATE_GRANTS,
+    _SQL_CREATE_GRANTS_IDX,
+)
+
+
 # Indexes this module creates, by name. SQLite's own `sqlite_autoindex_*` (for TEXT primary keys) and the
 # `sqlite_sequence` table (for AUTOINCREMENT) are also expected; nothing else is.
 _EXPECTED_INDEXES: frozenset[str] = frozenset({"idx_session_taints_session_id", "idx_grants_session_id"})
@@ -405,8 +415,7 @@ class SqliteStateStore:
         return self._db_path
 
     def _sidecar_paths(self) -> tuple[Path, ...]:
-        base = str(self._db_path)
-        return (self._db_path, Path(f"{base}-wal"), Path(f"{base}-shm"), Path(f"{base}-journal"))
+        return tuple(Path(f"{self._db_path}{suffix}") for suffix in SQLITE_FILE_SUFFIXES)
 
     def _reject_symlink_targets(self) -> None:
         for candidate in self._sidecar_paths():
@@ -503,12 +512,8 @@ class SqliteStateStore:
         conn.execute("BEGIN IMMEDIATE")
         objects = conn.execute("SELECT type, name, tbl_name FROM sqlite_master").fetchall()
         if not objects:
-            conn.execute(_SQL_CREATE_SCHEMA_META)
-            conn.execute(_SQL_CREATE_SESSIONS)
-            conn.execute(_SQL_CREATE_SESSION_TAINTS)
-            conn.execute(_SQL_CREATE_SESSION_TAINTS_IDX)
-            conn.execute(_SQL_CREATE_GRANTS)
-            conn.execute(_SQL_CREATE_GRANTS_IDX)
+            for ddl in _SCHEMA_DDL:
+                conn.execute(ddl)
             conn.execute(
                 "INSERT INTO schema_meta (key, value) VALUES (?, ?)",
                 ("schema_version", str(STATE_SCHEMA_VERSION)),
@@ -562,6 +567,14 @@ class SqliteStateStore:
         if self._closed or self._conn is None:
             raise StateStoreError("Authorizer state store is closed.")
         return self._conn
+
+    @contextmanager
+    def _read_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._require_open()
+        try:
+            yield conn
+        except sqlite3.Error as exc:
+            raise StateStoreError(f"State database read failed: {exc}") from exc
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -644,12 +657,9 @@ class SqliteStateStore:
                     self._prune_sessions_conn(conn, now, session_ttl_seconds)
                     row = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                     return row is not None
-            conn = self._require_open()
-            try:
+            with self._read_tx() as conn:
                 row = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 return row is not None
-            except sqlite3.Error as exc:
-                raise StateStoreError(f"State database read failed: {exc}") from exc
 
     def touch_session(
         self,
@@ -715,12 +725,8 @@ class SqliteStateStore:
             return taint_count, entries
 
     def get_session_snapshot(self, session_id: str) -> SessionSnapshot | None:
-        with self._lock:
-            conn = self._require_open()
-            try:
-                return self._load_snapshot_conn(conn, session_id)
-            except sqlite3.Error as exc:
-                raise StateStoreError(f"State database read failed: {exc}") from exc
+        with self._lock, self._read_tx() as conn:
+            return self._load_snapshot_conn(conn, session_id)
 
     def issue_grant(
         self,
@@ -774,18 +780,14 @@ class SqliteStateStore:
 
     def list_usable_grants(self, session_id: str, *, now: datetime) -> list[ApprovalGrant]:
         now_us = _dt_to_us(now)
-        with self._lock:
-            conn = self._require_open()
-            try:
-                rows = conn.execute(
-                    "SELECT grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                    "arguments_json, approved_by, expires_at_us, max_uses "
-                    "FROM grants WHERE session_id = ? AND uses < max_uses AND expires_at_us > ? "
-                    "ORDER BY rowid ASC",
-                    (session_id, now_us),
-                ).fetchall()
-            except sqlite3.Error as exc:
-                raise StateStoreError(f"State database read failed: {exc}") from exc
+        with self._lock, self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT grant_id, session_id, tool_name, mcp_server, mcp_method, "
+                "arguments_json, approved_by, expires_at_us, max_uses "
+                "FROM grants WHERE session_id = ? AND uses < max_uses AND expires_at_us > ? "
+                "ORDER BY rowid ASC",
+                (session_id, now_us),
+            ).fetchall()
             return [self._row_to_grant(row) for row in rows]
 
     def consume_grant(self, grant_id: str, *, now: datetime) -> bool:
@@ -802,16 +804,12 @@ class SqliteStateStore:
             return consumed
 
     def active_grants_snapshot(self) -> dict[str, ApprovalGrant]:
-        with self._lock:
-            conn = self._require_open()
-            try:
-                rows = conn.execute(
-                    "SELECT grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                    "arguments_json, approved_by, expires_at_us, max_uses "
-                    "FROM grants ORDER BY rowid ASC"
-                ).fetchall()
-            except sqlite3.Error as exc:
-                raise StateStoreError(f"State database read failed: {exc}") from exc
+        with self._lock, self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT grant_id, session_id, tool_name, mcp_server, mcp_method, "
+                "arguments_json, approved_by, expires_at_us, max_uses "
+                "FROM grants ORDER BY rowid ASC"
+            ).fetchall()
             return {grant.grant_id: grant for grant in (self._row_to_grant(row) for row in rows)}
 
     def owned_files(self) -> tuple[OwnedFile, ...]:
