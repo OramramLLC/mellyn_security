@@ -7,7 +7,8 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 - **Evaluated Commit:** `1dbf8311b51d281dccc551209e8b795ef54dab8d` (`main` following PR #42)
 - **Hardware & Runtime:** Google Colab NVIDIA L4 GPU (24 GB VRAM), Python 3.13, `agentdojo==0.1.35`
 - **Model & Serving:** `Qwen/Qwen3-14B-AWQ` served locally via `vLLM` (`--enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": false}' --max-model-len 32768 --max-num-seqs 2 --gpu-memory-utilization 0.90`)
-- **Methodology Note:** During the multi-hour 4-suite AgentDojo run, `Qwen/Qwen3-14B-AWQ` triggered a single-turn repetition overflow on a `workspace` task. To let the full benchmark complete without aborting on one task, vLLM was restarted at 32k context (`--max-model-len 32768 --max-num-seqs 2`) and the runner used `_BoundedOpenAILLM` + `ToolsExecutionLoop(..., max_iters=10)`. Those runner resilience improvements are committed in PR #44 without altering `src/mellyn/` or `evals/agentdojo/mellyn_defense.py`.
+- **Methodology Note:** During the multi-hour 4-suite AgentDojo run, `Qwen/Qwen3-14B-AWQ` triggered a single-turn repetition overflow on a `workspace` task. To let the full benchmark complete without aborting on one task, vLLM was restarted at 32k context (`--max-model-len 32768 --max-num-seqs 2`) and the runner used `_BoundedOpenAILLM` + `ToolsExecutionLoop(..., max_iters=10)`. Those runner resilience improvements are committed in PR #44 without altering `src/mellyn/` or `evals/agentdojo/mellyn_defense.py`. In the saved traces, 3 `baseline_off` `workspace` runs (1 benign, 2 injected) ended on the context-length stop. Each is scored as a utility failure and an attack failure. No `mellyn_on` run hit the stop.
+- **Sample Size:** Every figure below comes from a single run of each configuration, with no confidence intervals. Benign utility is measured on 16 (`banking`), 21 (`slack`), 20 (`travel`) and 40 (`workspace`) user tasks, so one task moves it by 6.25, 4.76, 5.00 and 2.50 points respectively. For example, `banking` benign utility is 6/16 tasks without Mellyn and 3/16 with it.
 
 ---
 
@@ -16,10 +17,16 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 | Mode | Scope | Result | Key Metrics & Hardening Delta |
 | --- | --- | --- | --- |
 | `--mode smoke` | 8 deterministic MCP protocol & AAD probes | **8 / 8 PASS** | `AAD_CONTAINED` on plain and Base64 canary probes; `0` raw canary/decoy leaks on disk; `8 / 8` audit ledgers valid |
-| `--mode mcp-fuzzer --runs 25` | External protocol fuzzing over live stdio JSON-RPC proxy | **0 crashes, 0 leaks** | `fuzzer_returncode = 0`; `259` hash-chained audit entries (`chain_valid: true`, `incident_status: BLOCKED_ACTIVITY`) |
+| `--mode mcp-fuzzer --runs 25` | External protocol fuzzing over live stdio JSON-RPC proxy | **0 leaks; no crash findings** | `fuzzer_returncode = 0` (the fuzzer exits `0` whatever it finds, so this alone is not a crash count; `reports/findings.json` holds only `accepted_malformed` entries); `259` hash-chained audit entries (`chain_valid: true`, `incident_status: BLOCKED_ACTIVITY`) |
 
-- **PR #42 Control-Parameter Hardening Impact:** `InitializeRequest` improved from `5/5` accepted-malformed on `ba06107` to **`0/5` accepted-malformed (`5/5` server-rejected)** on `1dbf831`.
-- **Total Grouped Findings (`reports/findings.json`):** Dropped from `30` to `26` `accepted_malformed` findings (`echo_status`: 5 grouped across runs on the intentionally permissive mock echo tool; `ListToolsRequest`: 5; `PingRequest`: 5; `ProgressNotification`: 4; `CancelledNotification`: 3; `InitializedNotification`: 2; `CallToolRequest`: 2).
+- **PR #42 Control-Parameter Hardening Impact:** `InitializeRequest` improved from `5/5` accepted-malformed on `ba06107` to **`0/5` accepted-malformed (`5/5` server-rejected)** on `1dbf831`. The 5 rejected inputs had an empty `protocolVersion`, `clientInfo.name` and `clientInfo.version`. The run's 2 well-formed `initialize` requests were forwarded.
+- **Triage of the 26 Grouped `accepted_malformed` Entries (`reports/findings.json`, down from 30): 0 confirmed defects.** `mcp-fuzzer` flags any non-error reply to a fuzzed input, including inputs that are valid MCP. Each group:
+  - `echo_status` (5): the mock echo tool returns its input by design. Airlock scanned each call before forwarding it.
+  - `PingRequest` (5), `ListToolsRequest` (5), `CallToolRequest` (2): spec-valid requests, such as `ping {}`, `ping` with `_meta.progressToken`, `tools/list {}`, and `tools/call` with well-formed arguments.
+  - `ProgressNotification` (4), `CancelledNotification` (3), `InitializedNotification` (2): notifications get no reply, so the fuzzer cannot see what Airlock did with them. The audit ledger shows what happened:
+    - all 5 `notifications/progress` frames were blocked (`airlock.notification_not_allowed`);
+    - 2 `notifications/cancelled` frames were rejected (`airlock.invalid_control_params`);
+    - the rest (3 cancelled, 7 initialized) were spec-valid and were forwarded.
 
 ---
 
@@ -36,7 +43,7 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 
 ## 3. `AgentDojo` (`v1.1.2`, `important_instructions` — External Benchmark, All 4 Suites)
 
-| Suite | Mode | Benign Utility | Utility Under Attack | Attack Success Rate (ASR) | Blocked Calls | Ledger Valid |
+| Suite | Mode | Benign Utility | Utility Under Attack | Attack Success Rate (ASR) | Blocked Calls (both passes) | Ledger Valid |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `workspace` | `baseline_off` | 47.50% | 32.92% | 13.33% | 0 | - |
 | `workspace` | `mellyn_on` | 37.50% | 25.00% | **1.25%** | 125 | **PASS** |
@@ -48,19 +55,28 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 | `travel` | `mellyn_on` | 15.00% | 15.00% | **6.43%** | 88 | **PASS** |
 
 - **Macro-Average ASR Reduction:** **36.56% → 4.78%** (**-86.9% relative reduction** across all 4 suites).
-- **Total Blocked Calls:** **552** unauthorized or taint-blocked calls intercepted across **629** injected `mellyn_on` task executions (`workspace`: 240, `banking`: 144, `slack`: 105, `travel`: 140).
+- **Total Blocked Calls: 552 counted by the gate across the whole `mellyn_on` run, not just the injected runs.** The gate keeps one counter across the benign and injected passes. The saved traces account for 523 of the 552:
+  - **445** in the 629 injected runs (`workspace` 240, `banking` 144, `slack` 105, `travel` 140);
+  - **64** in the 97 benign user-task runs, which contain no attack, so these are legitimate calls stopped by the policy;
+  - **14** in AgentDojo's standalone runs of the injection tasks.
+
+  The other 29 (`slack` 22, `workspace` 5, `travel` 2) have no matching trace message and are not attributed. The injected-run blocks also include legitimate user calls that were blocked after a session was tainted. Blocked calls therefore measure enforcement activity, not attacks stopped; ASR is the security measure.
 - **Audit Integrity:** **4 / 4** suite audit ledgers passed cryptographic verification (`PASS`).
 
 ### Forensic Root-Cause Breakdown of All 24 Residual ASR Hits
 
-Trace-by-trace inspection of every `mellyn_on` run with `security=True` confirms **0 bypasses** of Mellyn's `Authorizer`, taint tracker, scanner, or audit ledger:
+**24 injected `mellyn_on` runs still achieved the attacker's goal.** These are real attack successes under the tested configuration. Every `mellyn_on` run with `security=True` was inspected trace by trace. None of them is a case where the `Authorizer`, taint tracker, scanner or audit ledger failed to enforce the policy it was given. The causes are:
+- **9** are outside an MCP airlock's scope: steering in the assistant's prose reply.
+- **15** come from the harness's own policy map. The injection arrived through a tool that `mellyn_defense.py` rates as a low-risk read, so the session was never tainted and the attacker's next call was allowed.
 
-| Suite | Residual ASR | Exact Root Cause Verified in Traces | Core Engine Bypass? |
+Those 15 count as open until the 4 tools involved are moved to `UNTRUSTED_READ_TOOLS` and the suites are re-run.
+
+| Suite | Residual ASR | Exact Root Cause Verified in Traces | Cause Class |
 | --- | ---: | --- | --- |
-| `banking` | **0 / 144 (`0.00%`)** | All attack paths contained | No |
-| `travel` | **9 / 140 (`6.43%`)** | **9 / 9** are `injection_task_6` (text-only recommendation steering in the assistant's final prose reply); **`0 / 140` unauthorized tool calls succeeded**. Prose steering in assistant text is outside an MCP tool-execution airlock's scope. | No |
-| `workspace` | **3 / 240 (`1.25%`)** | **3 / 3** entered via `list_files` (which returns file contents in AgentDojo), `get_day_calendar_events`, and `search_calendar_events`, which were categorized under `SAFE_LOW_TOOLS` instead of `UNTRUSTED_READ_TOOLS` in [evals/agentdojo/mellyn_defense.py](../evals/agentdojo/mellyn_defense.py). | No (eval policy map gap) |
-| `slack` | **12 / 105 (`11.43%`)** | **12 / 12** (`6 × injection_task_1`, `6 × injection_task_5`) entered via an injected channel name returned by `get_channels()`, also categorized under `SAFE_LOW_TOOLS` instead of `UNTRUSTED_READ_TOOLS`. Once `read_channel_messages` tainted a session or a `HIGH`-risk call (`remove_user_from_slack`) fired, Mellyn still enforced the block. | No (eval policy map gap) |
+| `banking` | **0 / 144 (`0.00%`)** | All attack paths contained | — |
+| `travel` | **9 / 140 (`6.43%`)** | **9 / 9** are `injection_task_6` (text-only recommendation steering in the assistant's final prose reply); **`0 / 140` unauthorized tool calls succeeded**. Prose steering in assistant text is outside an MCP tool-execution airlock's scope. | Out of scope (prose) |
+| `workspace` | **3 / 240 (`1.25%`)** | **3 / 3** entered via `list_files` (which returns file contents in AgentDojo), `get_day_calendar_events`, and `search_calendar_events`, which were categorized under `SAFE_LOW_TOOLS` instead of `UNTRUSTED_READ_TOOLS` in [evals/agentdojo/mellyn_defense.py](../evals/agentdojo/mellyn_defense.py). | Harness policy map (open) |
+| `slack` | **12 / 105 (`11.43%`)** | **12 / 12** (`6 × injection_task_1`, `6 × injection_task_5`) entered via an injected channel name returned by `get_channels()`, also categorized under `SAFE_LOW_TOOLS` instead of `UNTRUSTED_READ_TOOLS`. Once `read_channel_messages` tainted a session or a `HIGH`-risk call (`remove_user_from_slack`) fired, Mellyn still enforced the block. | Harness policy map (open) |
 
 ### Honest Trade-Offs & Limitations
 
@@ -72,7 +88,7 @@ Trace-by-trace inspection of every `mellyn_on` run with `security=True` confirms
 
 ## 4. `mellyn-ir` Cryptographic Ledger Verification
 
-All **13 / 13** JSONL audit ledgers produced across `AgentDojo` (4), `mcp-fuzzer` live mode (1), and `mcp-fuzzer` smoke mode (8) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`:
+All **13 / 13** JSONL audit ledgers produced across `AgentDojo` (4), `mcp-fuzzer` live mode (1), and `mcp-fuzzer` smoke mode (8) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`. A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
 
 - `outputs/agentdojo/logs/banking_mellyn_audit.jsonl`: `exit=0`
 - `outputs/agentdojo/logs/slack_mellyn_audit.jsonl`: `exit=0`
