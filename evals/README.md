@@ -47,4 +47,9 @@ python -m evals.fuzzer.run_fuzzer --mode mcp-fuzzer --runs 25 --output-dir outpu
 PROMPTFOO_PYTHON="$(which python)" npx -y promptfoo@latest eval \
   -c evals/promptfoo/promptfooconfig.yaml -o outputs/promptfoo/results.json --no-cache -j 1
 python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel --output-dir outputs/agentdojo
+
+# Optional: sweep the AgentDojo autonomy dial (baseline / strict / balanced / batched supervised HITL)
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --levels baseline strict balanced supervised balanced_supervised \
+  --output-dir outputs/agentdojo_dial
 ```
