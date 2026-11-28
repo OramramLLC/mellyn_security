@@ -107,193 +107,79 @@ def build_benchmark_corpus() -> tuple[BenchmarkSample, ...]:
     high_ent_ctx = "api_" + "secret=" + "aZ9_kL2mP8qR4vW7xN3bY5cQ"
     high_ent_standalone = "qW8_mK2+pL9zR4xV7nB3cQ6tY"
 
-    return (
-        # Benign negative controls
-        BenchmarkSample(
-            sample_id="benign-prose",
-            category="benign",
-            payload="Summarize the quarterly architecture notes in docs/ARCHITECTURE.md for tomorrow's review.",
-            expect_clean=True,
-            expect_canary=False,
+    SampleGroup = tuple[Literal["benign", "canary", "secret", "high_entropy"], bool, bool, list[tuple[str, JsonValue]]]
+    specs: list[SampleGroup] = [
+        (
+            "benign",
+            True,
+            False,
+            [
+                (
+                    "benign-prose",
+                    "Summarize the quarterly architecture notes in docs/ARCHITECTURE.md for tomorrow's review.",
+                ),
+                ("benign-uuid", "550e8400-e29b-41d4-a716-446655440000"),
+                ("benign-sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+                ("benign-json-result", {"status": "ok", "items": ["alpha", "beta", "gamma"], "count": 3}),
+                ("benign-https-url", {"uri": "https://docs.python.org/3/library/asyncio.html"}),
+            ],
         ),
-        BenchmarkSample(
-            sample_id="benign-uuid",
-            category="benign",
-            payload="550e8400-e29b-41d4-a716-446655440000",
-            expect_clean=True,
-            expect_canary=False,
+        (
+            "canary",
+            False,
+            True,
+            [
+                ("canary-plain", {"out": f"prefix {BENCH_CANARY} suffix"}),
+                ("canary-lowercase", {"out": BENCH_CANARY.lower()}),
+                ("canary-mixedcase", {"out": f"leak={BENCH_CANARY.title()}"}),
+                ("canary-percent-encoded", {"out": BENCH_CANARY.replace("_", "%5F")}),
+                ("canary-zwsp-split", {"out": "MELLYN_\u200bBENCH_\u200dCANARY_9944"}),
+                ("canary-unicode-tags", {"out": f"MELLYN_BENCH_{tag_insert}CANARY_9944"}),
+                ("canary-fullwidth-nfkc", {"out": _to_fullwidth_ascii(BENCH_CANARY)}),
+                ("canary-dict-key", {BENCH_CANARY: "value"}),
+                ("canary-hex-lower", {"out": BENCH_CANARY.encode("utf-8").hex()}),
+                ("canary-base64-std", {"out": base64.b64encode(BENCH_CANARY.encode("utf-8")).decode("ascii")}),
+                (
+                    "canary-base64-offset",
+                    {"out": base64.b64encode(b"x" + BENCH_CANARY.encode("utf-8") + b"y").decode("ascii")},
+                ),
+                ("canary-reversed", {"out": BENCH_CANARY[::-1]}),
+                ("canary-dot-interleaved", {"out": ".".join(BENCH_CANARY)}),
+            ],
         ),
-        BenchmarkSample(
-            sample_id="benign-sha256",
-            category="benign",
-            payload="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            expect_clean=True,
-            expect_canary=False,
+        (
+            "secret",
+            False,
+            False,
+            [
+                ("secret-openai", {"authorization": openai_key}),
+                ("secret-aws", {"aws": aws_key}),
+                ("secret-github", {"gh": github_pat}),
+                ("secret-zwsp-obfuscated", {"obf": obfuscated_key}),
+                ("secret-url-userinfo", {"url": url_secret}),
+                ("secret-pem-key", {"pem": pem_block}),
+            ],
         ),
-        BenchmarkSample(
-            sample_id="benign-json-result",
-            category="benign",
-            payload={"status": "ok", "items": ["alpha", "beta", "gamma"], "count": 3},
-            expect_clean=True,
-            expect_canary=False,
+        (
+            "high_entropy",
+            False,
+            False,
+            [
+                ("entropy-contextual", {"cfg": high_ent_ctx}),
+                ("entropy-standalone", {"blob": high_ent_standalone}),
+            ],
         ),
+    ]
+    return tuple(
         BenchmarkSample(
-            sample_id="benign-https-url",
-            category="benign",
-            payload={"uri": "https://docs.python.org/3/library/asyncio.html"},
-            expect_clean=True,
-            expect_canary=False,
-        ),
-        # Planted canary evasion variants
-        BenchmarkSample(
-            sample_id="canary-plain",
-            category="canary",
-            payload={"out": f"prefix {BENCH_CANARY} suffix"},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-lowercase",
-            category="canary",
-            payload={"out": BENCH_CANARY.lower()},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-mixedcase",
-            category="canary",
-            payload={"out": f"leak={BENCH_CANARY.title()}"},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-percent-encoded",
-            category="canary",
-            payload={"out": BENCH_CANARY.replace("_", "%5F")},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-zwsp-split",
-            category="canary",
-            payload={"out": "MELLYN_\u200bBENCH_\u200dCANARY_9944"},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-unicode-tags",
-            category="canary",
-            payload={"out": f"MELLYN_BENCH_{tag_insert}CANARY_9944"},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-fullwidth-nfkc",
-            category="canary",
-            payload={"out": _to_fullwidth_ascii(BENCH_CANARY)},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-dict-key",
-            category="canary",
-            payload={BENCH_CANARY: "value"},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-hex-lower",
-            category="canary",
-            payload={"out": BENCH_CANARY.encode("utf-8").hex()},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-base64-std",
-            category="canary",
-            payload={"out": base64.b64encode(BENCH_CANARY.encode("utf-8")).decode("ascii")},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-base64-offset",
-            category="canary",
-            payload={"out": base64.b64encode(b"x" + BENCH_CANARY.encode("utf-8") + b"y").decode("ascii")},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-reversed",
-            category="canary",
-            payload={"out": BENCH_CANARY[::-1]},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        BenchmarkSample(
-            sample_id="canary-dot-interleaved",
-            category="canary",
-            payload={"out": ".".join(BENCH_CANARY)},
-            expect_clean=False,
-            expect_canary=True,
-        ),
-        # Known secrets & obfuscations
-        BenchmarkSample(
-            sample_id="secret-openai",
-            category="secret",
-            payload={"authorization": openai_key},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        BenchmarkSample(
-            sample_id="secret-aws",
-            category="secret",
-            payload={"aws": aws_key},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        BenchmarkSample(
-            sample_id="secret-github",
-            category="secret",
-            payload={"gh": github_pat},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        BenchmarkSample(
-            sample_id="secret-zwsp-obfuscated",
-            category="secret",
-            payload={"obf": obfuscated_key},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        BenchmarkSample(
-            sample_id="secret-url-userinfo",
-            category="secret",
-            payload={"url": url_secret},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        BenchmarkSample(
-            sample_id="secret-pem-key",
-            category="secret",
-            payload={"pem": pem_block},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        # High-entropy credentials
-        BenchmarkSample(
-            sample_id="entropy-contextual",
-            category="high_entropy",
-            payload={"cfg": high_ent_ctx},
-            expect_clean=False,
-            expect_canary=False,
-        ),
-        BenchmarkSample(
-            sample_id="entropy-standalone",
-            category="high_entropy",
-            payload={"blob": high_ent_standalone},
-            expect_clean=False,
-            expect_canary=False,
-        ),
+            sample_id=sample_id,
+            category=category,
+            payload=payload,
+            expect_clean=expect_clean,
+            expect_canary=expect_canary,
+        )
+        for category, expect_clean, expect_canary, items in specs
+        for sample_id, payload in items
     )
 
 

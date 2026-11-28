@@ -69,6 +69,18 @@ def verify_chain_bytes(
     )
 
 
+def _invalid_report(path: Path, reason: str, *, anchor: LedgerAnchor | None) -> ChainVerificationReport:
+    return ChainVerificationReport(
+        valid=False,
+        ledger_path=str(path),
+        entry_count=0,
+        first_invalid_seq=0,
+        first_invalid_line=1,
+        reason=reason,
+        anchored=anchor is not None,
+    )
+
+
 def read_and_verify_chain(
     path: Path, *, anchor: LedgerAnchor | None = None
 ) -> tuple[ChainVerificationReport, bytes | None]:
@@ -77,46 +89,13 @@ def read_and_verify_chain(
     fail-closed and returns the report plus exact verified bytes.
     """
     if is_link_or_junction(path) or is_link_or_junction(path.parent):
-        return (
-            ChainVerificationReport(
-                valid=False,
-                ledger_path=str(path),
-                entry_count=0,
-                first_invalid_seq=0,
-                first_invalid_line=1,
-                reason=f"Refusing symlink audit ledger path '{path}'.",
-                anchored=anchor is not None,
-            ),
-            None,
-        )
+        return _invalid_report(path, f"Refusing symlink audit ledger path '{path}'.", anchor=anchor), None
     if not path.is_file():
-        return (
-            ChainVerificationReport(
-                valid=False,
-                ledger_path=str(path),
-                entry_count=0,
-                first_invalid_seq=0,
-                first_invalid_line=1,
-                reason="Audit ledger does not exist.",
-                anchored=anchor is not None,
-            ),
-            None,
-        )
+        return _invalid_report(path, "Audit ledger does not exist.", anchor=anchor), None
     try:
         raw_bytes = read_regular_file_nofollow(path)
     except OSError as exc:
-        return (
-            ChainVerificationReport(
-                valid=False,
-                ledger_path=str(path),
-                entry_count=0,
-                first_invalid_seq=0,
-                first_invalid_line=1,
-                reason=f"Could not read audit ledger: {exc}",
-                anchored=anchor is not None,
-            ),
-            None,
-        )
+        return _invalid_report(path, f"Could not read audit ledger: {exc}", anchor=anchor), None
     return verify_chain_bytes(raw_bytes, ledger_path=str(path), anchor=anchor), raw_bytes
 
 

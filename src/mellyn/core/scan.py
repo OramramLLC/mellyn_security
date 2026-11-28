@@ -306,12 +306,8 @@ def unescape_text(text: str) -> str | None:
 def _compile_obfuscated_canary_regex(norm_canary: str) -> re.Pattern[str]:
     if not norm_canary:
         return re.compile("$^")
-    gap = (
-        r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
-        r"\u2800\u3164\ufeff\uffa0\ufe00-\ufe0f\U000e0000-\U000e007f\U000e0100-\U000e01ef]*"
-    )
-    escaped_chars = [re.escape(ch) for ch in norm_canary]
-    return re.compile(gap.join(escaped_chars), re.IGNORECASE)
+    gap = f"{_INVISIBLE_UNICODE_RE.pattern}*"
+    return re.compile(gap.join(re.escape(ch) for ch in norm_canary), re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -434,6 +430,19 @@ def _decoded_contains_canary(decoded: str, sig: _CanarySignature, depth: int) ->
     return _canary_present_in_variant(norm, sig, _depth=depth + 1)
 
 
+def _has_encoded_canary_slices(text: str, folded: str, sig: _CanarySignature) -> bool:
+    if sig.hex_lower is not None and len(text) >= len(sig.hex_lower) and sig.hex_lower in folded:
+        return True
+    if sig.hex_reversed is not None and len(text) >= len(sig.hex_reversed) and sig.hex_reversed in folded:
+        return True
+    if len(text) >= 12:
+        if any(sl in text for sl in sig.b64_slices) or any(sl in text for sl in sig.b64_reversed_slices):
+            return True
+        if sig.b32_slices and any(sl in text.upper() for sl in sig.b32_slices):
+            return True
+    return False
+
+
 def _canary_present_in_variant(norm: str, sig: _CanarySignature, *, _depth: int = 0) -> bool:
     norm_folded = norm.casefold()
     if _match_plain_forms(norm_folded, sig):
@@ -442,9 +451,7 @@ def _canary_present_in_variant(norm: str, sig: _CanarySignature, *, _depth: int 
         return True
 
     norm_len = len(norm)
-    if sig.hex_lower is not None and norm_len >= len(sig.hex_lower) and sig.hex_lower in norm_folded:
-        return True
-    if sig.hex_reversed is not None and norm_len >= len(sig.hex_reversed) and sig.hex_reversed in norm_folded:
+    if _has_encoded_canary_slices(norm, norm_folded, sig):
         return True
     if sig.delimited_hex_re is not None and norm_len >= 23 and sig.delimited_hex_re.search(norm) is not None:
         return True
@@ -457,74 +464,27 @@ def _canary_present_in_variant(norm: str, sig: _CanarySignature, *, _depth: int 
         return True
     if sig.decimal_re is not None and norm_len >= 15 and sig.decimal_re.search(norm) is not None:
         return True
-    if norm_len >= 12:
-        if any(sl in norm for sl in sig.b64_slices):
-            return True
-        if any(sl in norm for sl in sig.b64_reversed_slices):
-            return True
-        if sig.b32_slices:
-            norm_upper = norm.upper()
-            if any(sl in norm_upper for sl in sig.b32_slices):
-                return True
 
     if any(ch.isspace() for ch in norm):
         compact_ws = "".join(norm.split())
-        compact_len = len(compact_ws)
-        compact_folded = compact_ws.casefold()
-        if sig.hex_lower is not None and compact_len >= len(sig.hex_lower) and sig.hex_lower in compact_folded:
+        if _has_encoded_canary_slices(compact_ws, compact_ws.casefold(), sig):
             return True
-        if sig.hex_reversed is not None and compact_len >= len(sig.hex_reversed) and sig.hex_reversed in compact_folded:
-            return True
-        if compact_len >= 12:
-            if any(sl in compact_ws for sl in sig.b64_slices) or any(
-                sl in compact_ws for sl in sig.b64_reversed_slices
-            ):
-                return True
-            if sig.b32_slices and any(sl in compact_ws.upper() for sl in sig.b32_slices):
-                return True
 
     if norm_len >= 16:
         for m in _HEX_CANDIDATE_RE.finditer(norm):
-            tok = m.group(0)
-            candidates = (tok,) if len(tok) % 2 == 0 else (tok[:-1], tok[1:])
-            for cand in candidates:
-                try:
-                    decoded = bytes.fromhex(cand).decode("utf-8", errors="ignore")
-                except ValueError:
-                    continue
-                if _decoded_contains_canary(decoded, sig, _depth):
-                    return True
+            if any(_decoded_contains_canary(dec, sig, _depth) for dec in _hex_token_texts(m.group(0))):
+                return True
 
     if norm_len >= 23:
         for m in _DELIMITED_HEX_CANDIDATE_RE.finditer(norm):
-            compact = re.sub(r"[:\-\s]+", "", m.group(0))
-            if len(compact) % 2 != 0:
-                compact = compact[:-1]
-            try:
-                decoded = bytes.fromhex(compact).decode("utf-8", errors="ignore")
-            except ValueError:
-                continue
-            if _decoded_contains_canary(decoded, sig, _depth):
+            if any(_decoded_contains_canary(dec, sig, _depth) for dec in _hex_token_texts(m.group(0))):
                 return True
 
     if norm_len >= 16:
         for m in _B64_CANDIDATE_RE.finditer(norm):
-            core = m.group(0).rstrip("=").replace("-", "+").replace("_", "/")
-            for offset in (0, 1, 2, 3):
-                shifted = core[offset:]
-                if len(shifted) < 12:
-                    continue
-                rem = len(shifted) % 4
-                if rem == 1:
-                    shifted = shifted[:-1]
-                elif rem:
-                    shifted = shifted + ("=" * (4 - rem))
-                try:
-                    decoded = base64.b64decode(shifted, validate=False).decode("utf-8", errors="ignore")
-                except (binascii.Error, ValueError):
-                    continue
-                if _decoded_contains_canary(decoded, sig, _depth):
-                    return True
+            decoded_iter = _b64_token_texts(m.group(0), min_shifted_len=12)
+            if any(_decoded_contains_canary(dec, sig, _depth) for dec in decoded_iter):
+                return True
 
     return False
 
@@ -834,10 +794,12 @@ def _decimal_token_texts(tok: str) -> Iterator[str]:
         yield bytes(run).decode("utf-8", errors="ignore")
 
 
-def _b64_token_texts(tok: str) -> Iterator[str]:
+def _b64_token_texts(tok: str, *, min_shifted_len: int = 0) -> Iterator[str]:
     core = tok.rstrip("=").replace("-", "+").replace("_", "/")
     for offset in (0, 1, 2, 3):
         shifted = core[offset:]
+        if len(shifted) < min_shifted_len:
+            continue
         rem = len(shifted) % 4
         if rem == 1:
             shifted = shifted[:-1]
@@ -950,61 +912,43 @@ def _scan_secrets_all_layers(
     findings: list[ScanFinding],
 ) -> tuple[str, bool]:
     """Run all 13 secret rules across raw, normalized, 1x/2x percent-decoded, unescaped, and encoded layers."""
-    sanitized, raw_hit = _redact_secret_matches_in_text(
+    sanitized, secret_hit = _redact_secret_matches_in_text(
         text,
         field_path=field_path,
         findings=findings,
         ignore_placeholder=False,
     )
-    secret_hit = raw_hit
     decoded_layers: list[str] = []
 
-    raw_norm = normalize_str(sanitized)
-    if raw_norm != sanitized:
-        decoded_layers.append(raw_norm)
-        norm_redacted, norm_hit = _redact_secret_matches_in_text(
-            raw_norm,
+    def _scan_layer(candidate: str) -> tuple[str, bool]:
+        nonlocal secret_hit, sanitized
+        decoded_layers.append(candidate)
+        redacted, hit = _redact_secret_matches_in_text(
+            candidate,
             field_path=field_path,
             findings=findings,
             ignore_placeholder=True,
         )
-        if norm_hit:
+        if hit:
             secret_hit = True
-            sanitized = norm_redacted
-            pct_base = norm_redacted
-        else:
-            pct_base = raw_norm
+            sanitized = redacted
+        return redacted, hit
+
+    raw_norm = normalize_str(sanitized)
+    if raw_norm != sanitized:
+        norm_redacted, norm_hit = _scan_layer(raw_norm)
+        pct_base = norm_redacted if norm_hit else raw_norm
     else:
         pct_base = sanitized
 
     u1_for_esc: str | None = None
     if "%" in sanitized or "%" in pct_base:
-        pct_source = pct_base if "%" in pct_base else sanitized
-        u1 = normalize_str(unquote(pct_source))
+        u1 = normalize_str(unquote(pct_base if "%" in pct_base else sanitized))
         u1_for_esc = u1
-        decoded_layers.append(u1)
-        u1_redacted, u1_hit = _redact_secret_matches_in_text(
-            u1,
-            field_path=field_path,
-            findings=findings,
-            ignore_placeholder=True,
-        )
-        if u1_hit:
-            secret_hit = True
-            sanitized = u1_redacted
+        u1_redacted, u1_hit = _scan_layer(u1)
         u2_source = u1_redacted if u1_hit else u1
         if "%" in u2_source:
-            u2 = normalize_str(unquote(u2_source))
-            decoded_layers.append(u2)
-            u2_redacted, u2_hit = _redact_secret_matches_in_text(
-                u2,
-                field_path=field_path,
-                findings=findings,
-                ignore_placeholder=True,
-            )
-            if u2_hit:
-                secret_hit = True
-                sanitized = u2_redacted
+            _scan_layer(normalize_str(unquote(u2_source)))
 
     esc_source = next(
         (cand for cand in (sanitized, pct_base, u1_for_esc) if cand is not None and "\\" in cand),
@@ -1013,17 +957,7 @@ def _scan_secrets_all_layers(
     if esc_source is not None:
         unescaped = unescape_text(esc_source)
         if unescaped is not None:
-            norm_unesc = normalize_str(unescaped)
-            decoded_layers.append(norm_unesc)
-            esc_redacted, esc_hit = _redact_secret_matches_in_text(
-                norm_unesc,
-                field_path=field_path,
-                findings=findings,
-                ignore_placeholder=True,
-            )
-            if esc_hit:
-                secret_hit = True
-                sanitized = esc_redacted
+            _scan_layer(normalize_str(unescaped))
 
     def _decoded_is_secret(decoded: str) -> bool:
         return _redact_secret_matches_in_text(
@@ -1079,6 +1013,105 @@ def redact_core_secrets(
     return sanitized
 
 
+def _scan_blocked_patterns(
+    sanitized: str,
+    *,
+    field_path: str,
+    blocked_regexes: tuple[tuple[str, re.Pattern[str]], ...],
+    findings: list[ScanFinding],
+) -> tuple[str, bool]:
+    blocked_hit = False
+    for rule_id, blk_pattern in blocked_regexes:
+        for skip_placeholder in (False, True):
+            candidate = normalize_str(sanitized) if skip_placeholder else sanitized
+            if skip_placeholder and candidate == sanitized:
+                continue
+            matches = [
+                m
+                for m in blk_pattern.finditer(candidate)
+                if not (skip_placeholder and m.group(0) == "[REDACTED_BLOCKED]")
+            ]
+            if not matches:
+                continue
+            blocked_hit = True
+            for m in matches:
+                findings.append(
+                    ScanFinding(
+                        kind="blocked_pattern",
+                        rule_id=rule_id,
+                        field_path=field_path,
+                        match_sha256=_hash_match(m.group(0)),
+                    )
+                )
+            sanitized = (
+                blk_pattern.sub(
+                    lambda m: m.group(0) if m.group(0) == "[REDACTED_BLOCKED]" else "[REDACTED_BLOCKED]",
+                    candidate,
+                )
+                if skip_placeholder
+                else blk_pattern.sub("[REDACTED_BLOCKED]", candidate)
+            )
+    return sanitized, blocked_hit
+
+
+def _scan_high_entropy(
+    sanitized: str,
+    *,
+    field_path: str,
+    entropy_threshold: float,
+    min_entropy_length: int,
+    findings: list[ScanFinding],
+) -> tuple[str, bool]:
+    entropy_hit = False
+
+    def _record(rule_id: str, matched: str) -> str:
+        nonlocal entropy_hit
+        entropy_hit = True
+        findings.append(
+            ScanFinding(
+                kind="high_entropy",
+                rule_id=rule_id,
+                field_path=field_path,
+                match_sha256=_hash_match(matched),
+            )
+        )
+        return "[REDACTED_HIGH_ENTROPY]"
+
+    def _redact_contextual(m: re.Match[str]) -> str:
+        candidate = m.group(1)
+        if candidate not in _FULL_REDACTION_PLACEHOLDERS and _is_high_entropy_candidate(
+            candidate, threshold=entropy_threshold, min_length=min_entropy_length, contextual=True
+        ):
+            replacement = _record("high-entropy-credential", candidate)
+            return f"{m.group(0)[: m.start(1) - m.start(0)]}{replacement}{m.group(0)[m.end(1) - m.start(0) :]}"
+        return m.group(0)
+
+    sanitized = _CREDENTIAL_ASSIGN_RE.sub(_redact_contextual, sanitized)
+    if len(sanitized) < min_entropy_length:
+        return sanitized, entropy_hit
+
+    def _redact_jwt(m: re.Match[str]) -> str:
+        token = m.group(1)
+        sig = token.rsplit(".", 1)[1]
+        if _is_high_entropy_candidate(
+            sig, threshold=entropy_threshold, min_length=min(min_entropy_length, 16), contextual=False
+        ):
+            return _record("high-entropy-token", token)
+        return token
+
+    def _redact_standalone(m: re.Match[str]) -> str:
+        candidate = m.group(1)
+        if _is_high_entropy_candidate(
+            candidate, threshold=entropy_threshold, min_length=min_entropy_length, contextual=False
+        ):
+            return _record("high-entropy-token", candidate)
+        return candidate
+
+    sanitized = _JWT_TOKEN_RE.sub(_redact_jwt, sanitized)
+    sanitized = _OPAQUE_TOKEN_RE.sub(_redact_standalone, sanitized)
+    return sanitized, entropy_hit
+
+
 def _scan_single_string(
     text: str,
     *,
@@ -1124,119 +1157,25 @@ def _scan_single_string(
     # 2. All 13 secret rules across raw, normalized, 1x/2x percent-decoded, unescaped, and encoded layers
     if block_known_secrets:
         if sanitized == "[REDACTED_CANARY]" and text != "[REDACTED_CANARY]":
-            _, extra_secret_hit = _scan_secrets_all_layers(text, field_path=field_path, findings=findings)
-            secret_hit = extra_secret_hit
+            _, secret_hit = _scan_secrets_all_layers(text, field_path=field_path, findings=findings)
         else:
             sanitized, secret_hit = _scan_secrets_all_layers(sanitized, field_path=field_path, findings=findings)
 
     # 3. Blocked regex patterns from policy (checked against normalized form too)
     if blocked_regexes:
-        for rule_id, blk_pattern in blocked_regexes:
-            raw_matches = list(blk_pattern.finditer(sanitized))
-            if raw_matches:
-                blocked_hit = True
-                for m in raw_matches:
-                    findings.append(
-                        ScanFinding(
-                            kind="blocked_pattern",
-                            rule_id=rule_id,
-                            field_path=field_path,
-                            match_sha256=_hash_match(m.group(0)),
-                        )
-                    )
-                sanitized = blk_pattern.sub("[REDACTED_BLOCKED]", sanitized)
-
-            norm_candidate = normalize_str(sanitized)
-            if norm_candidate != sanitized:
-                norm_matches = [m for m in blk_pattern.finditer(norm_candidate) if m.group(0) != "[REDACTED_BLOCKED]"]
-                if norm_matches:
-                    blocked_hit = True
-                    for m in norm_matches:
-                        findings.append(
-                            ScanFinding(
-                                kind="blocked_pattern",
-                                rule_id=rule_id,
-                                field_path=field_path,
-                                match_sha256=_hash_match(m.group(0)),
-                            )
-                        )
-                    sanitized = blk_pattern.sub(
-                        lambda m: m.group(0) if m.group(0) == "[REDACTED_BLOCKED]" else "[REDACTED_BLOCKED]",
-                        norm_candidate,
-                    )
+        sanitized, blocked_hit = _scan_blocked_patterns(
+            sanitized, field_path=field_path, blocked_regexes=blocked_regexes, findings=findings
+        )
 
     # 4. Deterministic high-entropy secret candidates (when enabled)
     if detect_high_entropy and math.isfinite(entropy_threshold) and len(sanitized) >= min(min_entropy_length, 16):
-
-        def _redact_contextual(m: re.Match[str]) -> str:
-            nonlocal entropy_hit
-            candidate = m.group(1)
-            if candidate in _FULL_REDACTION_PLACEHOLDERS:
-                return m.group(0)
-            if _is_high_entropy_candidate(
-                candidate, threshold=entropy_threshold, min_length=min_entropy_length, contextual=True
-            ):
-                entropy_hit = True
-                findings.append(
-                    ScanFinding(
-                        kind="high_entropy",
-                        rule_id="high-entropy-credential",
-                        field_path=field_path,
-                        match_sha256=_hash_match(candidate),
-                    )
-                )
-                prefix = m.group(0)[: m.start(1) - m.start(0)]
-                suffix = m.group(0)[m.end(1) - m.start(0) :]
-                return f"{prefix}[REDACTED_HIGH_ENTROPY]{suffix}"
-            return m.group(0)
-
-        sanitized = _CREDENTIAL_ASSIGN_RE.sub(_redact_contextual, sanitized)
-
-        if len(sanitized) >= min_entropy_length:
-
-            def _redact_jwt(m: re.Match[str]) -> str:
-                nonlocal entropy_hit
-                token = m.group(1)
-                sig = token.rsplit(".", 1)[1]
-                if _is_high_entropy_candidate(
-                    sig,
-                    threshold=entropy_threshold,
-                    min_length=min(min_entropy_length, 16),
-                    contextual=False,
-                ):
-                    entropy_hit = True
-                    findings.append(
-                        ScanFinding(
-                            kind="high_entropy",
-                            rule_id="high-entropy-token",
-                            field_path=field_path,
-                            match_sha256=_hash_match(token),
-                        )
-                    )
-                    return "[REDACTED_HIGH_ENTROPY]"
-                return token
-
-            sanitized = _JWT_TOKEN_RE.sub(_redact_jwt, sanitized)
-
-            def _redact_standalone(m: re.Match[str]) -> str:
-                nonlocal entropy_hit
-                candidate = m.group(1)
-                if _is_high_entropy_candidate(
-                    candidate, threshold=entropy_threshold, min_length=min_entropy_length, contextual=False
-                ):
-                    entropy_hit = True
-                    findings.append(
-                        ScanFinding(
-                            kind="high_entropy",
-                            rule_id="high-entropy-token",
-                            field_path=field_path,
-                            match_sha256=_hash_match(candidate),
-                        )
-                    )
-                    return "[REDACTED_HIGH_ENTROPY]"
-                return candidate
-
-            sanitized = _OPAQUE_TOKEN_RE.sub(_redact_standalone, sanitized)
+        sanitized, entropy_hit = _scan_high_entropy(
+            sanitized,
+            field_path=field_path,
+            entropy_threshold=entropy_threshold,
+            min_entropy_length=min_entropy_length,
+            findings=findings,
+        )
 
     return sanitized, canary_hit, secret_hit, entropy_hit, blocked_hit
 
