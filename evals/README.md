@@ -2,6 +2,8 @@
 
 This directory contains isolated external security harnesses designed for **Google Colab** (with automatic GPU VRAM model selection across **A100 80GB**, **A100 40GB**, **L4 24GB**, and **T4 16GB**) using open-weight **Qwen3** models served locally via **vLLM** (`--enable-auto-tool-choice --tool-call-parser hermes`). Running against local open-weights avoids third-party API moderation blocks when testing prompt injections, canary exfiltration, guardrail tampering, and SSRF probes.
 
+> See [docs/EVALUATION_RESULTS.md](../docs/EVALUATION_RESULTS.md) for the verified baseline results across `mcp-fuzzer`, `Promptfoo`, all 4 `AgentDojo` suites, and `mellyn-ir`.
+
 ## Harnesses Included
 
 1. **`evals/fuzzer/` (`mcp-fuzzer` / `mcp-server-fuzzer`)**
@@ -24,16 +26,16 @@ This directory contains isolated external security harnesses designed for **Goog
 pip install -e . vllm mcp-fuzzer agentdojo==0.1.35
 
 # 2. Start vLLM matching your GPU VRAM:
-#    - A100 80GB: Qwen/Qwen3-30B-A3B-Instruct-2507 (BF16 MoE, drop the --reasoning-parser flags)
-#    - A100 40GB: Qwen/Qwen3-32B-AWQ (--max-model-len 16384)
-#    - L4 24GB:   Qwen/Qwen3-14B-AWQ (--max-model-len 16384 --max-num-seqs 4)
+#    - A100 80GB: Qwen/Qwen3-30B-A3B-Instruct-2507 (--max-model-len 32768, drop --reasoning-parser flags)
+#    - A100 40GB: Qwen/Qwen3-32B-AWQ (--max-model-len 32768)
+#    - L4 24GB:   Qwen/Qwen3-14B-AWQ (--max-model-len 32768 --max-num-seqs 2)
 #    - T4 16GB:   Qwen/Qwen3-8B-AWQ  (--max-model-len 8192 --max-num-seqs 4 --dtype half)
 python -m vllm.entrypoints.openai.api_server \
   --model Qwen/Qwen3-32B-AWQ \
   --host 127.0.0.1 --port 8000 \
   --enable-auto-tool-choice --tool-call-parser hermes \
   --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": false}' \
-  --max-model-len 16384 --gpu-memory-utilization 0.90
+  --max-model-len 32768 --gpu-memory-utilization 0.90
 
 export OPENAI_BASE_URL=http://127.0.0.1:8000/v1
 export OPENAI_API_KEY=EMPTY
