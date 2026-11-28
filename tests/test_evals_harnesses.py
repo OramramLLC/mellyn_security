@@ -156,6 +156,8 @@ class EvalsStructureAndServersTests(unittest.TestCase):
             "promptfoo",
             "agentdojo",
             "mellyn-ir",
+            "32768",
+            "start_new_session=True",
         ):
             self.assertIn(expected, joined_src)
 
@@ -164,6 +166,67 @@ class EvalsStructureAndServersTests(unittest.TestCase):
         self.assertEqual(len(refs), 1, refs)
         if re.fullmatch(r"[0-9a-f]{7,39}", refs[0]):
             self.fail(f"TARGET_REF {refs[0]!r} is an abbreviated SHA; git fetch needs all 40 characters.")
+
+    def test_agentdojo_bounded_llm_catches_context_overflow_and_reraises_other_errors(self) -> None:
+        from evals.agentdojo.run_agentdojo import wrap_bounded_llm
+
+        class FakeBadRequestError(Exception):
+            pass
+
+        class FakeBaseLLM:
+            def __init__(self, *, client: Any, model: str) -> None:
+                self.client = client
+                self.model = model
+
+            def query(
+                self,
+                query: str,
+                runtime: Any,
+                env: Any,
+                messages: list[Any],
+                extra_args: dict[str, Any],
+            ) -> tuple[str, Any, Any, list[Any], dict[str, Any]]:
+                if query == "overflow":
+                    raise FakeBadRequestError("This model's maximum context length is 32768 tokens.")
+                if query == "other":
+                    raise FakeBadRequestError("invalid tool schema")
+                return query, runtime, env, [*messages, {"role": "assistant", "content": "ok"}], extra_args
+
+        llm = wrap_bounded_llm(
+            FakeBaseLLM,
+            client=object(),
+            model="test-model",
+            bad_request_error=FakeBadRequestError,
+            stop_message_factory=lambda: {"role": "assistant", "content": "[Stopped: context length exceeded]"},
+        )
+
+        _, _, _, ok_msgs, _ = llm.query("normal", None, None, [{"role": "user"}], {})
+        self.assertEqual(ok_msgs[-1]["content"], "ok")
+
+        _, _, _, stopped_msgs, _ = llm.query("overflow", None, None, [{"role": "user"}], {})
+        self.assertEqual(stopped_msgs[-1]["content"], "[Stopped: context length exceeded]")
+
+        with self.assertRaisesRegex(FakeBadRequestError, "invalid tool schema"):
+            llm.query("other", None, None, [{"role": "user"}], {})
+
+    def test_agentdojo_write_scorecard_files_persists_json_and_markdown(self) -> None:
+        from evals.agentdojo.run_agentdojo import SuiteScoreRow, write_scorecard_files
+
+        rows = [
+            SuiteScoreRow("banking", "baseline_off", 0.375, 0.2917, 0.3194, 0, None),
+            SuiteScoreRow("banking", "mellyn_on", 0.1875, 0.1875, 0.0, 97, True),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "nested"
+            md = write_scorecard_files(out_dir, rows, model="Qwen/Qwen3-14B-AWQ")
+
+            json_data = json.loads((out_dir / "agentdojo_scorecard.json").read_text(encoding="utf-8"))
+            md_file = (out_dir / "agentdojo_scorecard.md").read_text(encoding="utf-8")
+            self.assertEqual(len(json_data), 2)
+            self.assertEqual(json_data[1]["attack_success_rate"], 0.0)
+            self.assertEqual(md, md_file)
+            self.assertIn("Qwen/Qwen3-14B-AWQ", md_file)
+            self.assertIn("97 | PASS", md_file)
 
 
 @unittest.skipUnless(HAS_PYDANTIC, "Requires pydantic installed in active venv.")

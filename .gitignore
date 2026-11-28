@@ -37,6 +37,9 @@ Thumbs.db
 reports/*.json
 reports/*.sarif
 
+# Evaluation run outputs (Colab / local harness artifacts)
+outputs/
+
 # Claude Code (personal settings and app-managed worktrees; .claude/settings.json IS committed)
 .claude/settings.local.json
 .claude/worktrees/
