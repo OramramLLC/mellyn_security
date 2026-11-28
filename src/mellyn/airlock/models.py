@@ -10,16 +10,25 @@ Invariants enforced (per AGENTS.md):
 
 from __future__ import annotations
 
-import math
 import re
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from mellyn.core.normalize import JsonObject, JsonValue
+from mellyn.core.schemas import check_finite_json
 from mellyn.core.strict_input import strict_json_loads
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -27,20 +36,32 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PROTOCOL_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _check_finite_json(value: JsonValue) -> JsonValue:
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("Non-finite float values (NaN/Inf) are forbidden.")
-    if isinstance(value, list):
-        for item in value:
-            _check_finite_json(item)
-    elif isinstance(value, dict):
-        for val in value.values():
-            _check_finite_json(val)
+def _reject_control_chars(value: str, what: str) -> str:
+    # Tool names and ids end up in audit records and IR reports; newlines or controls could forge lines.
+    if _CONTROL_CHARS_RE.search(value):
+        raise ValueError(f"{what} cannot contain control characters.")
     return value
+
+
+def _reject_optional_control_chars(value: str | None, what: str) -> str | None:
+    return _reject_control_chars(value, what) if value is not None else None
 
 
 class _StrictAirlockModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+
+class _MetaParamsModel(_StrictAirlockModel):
+    """Base model for control-method params that accept an optional finite-JSON `_meta` field."""
+
+    meta: JsonObject | None = Field(default=None, alias="_meta")
+
+    @field_validator("meta")
+    @classmethod
+    def _validate_meta(cls, v: JsonObject | None) -> JsonObject | None:
+        if v is not None:
+            check_finite_json(v)
+        return v
 
 
 class JsonRpcRequest(_StrictAirlockModel):
@@ -63,14 +84,12 @@ class JsonRpcRequest(_StrictAirlockModel):
     @field_validator("method")
     @classmethod
     def _validate_method(cls, v: str) -> str:
-        if _CONTROL_CHARS_RE.search(v):
-            raise ValueError("JSON-RPC method cannot contain control characters.")
-        return v
+        return _reject_control_chars(v, "JSON-RPC method")
 
     @field_validator("params")
     @classmethod
     def _validate_params(cls, v: JsonObject) -> JsonObject:
-        _check_finite_json(v)
+        check_finite_json(v)
         return v
 
 
@@ -84,14 +103,12 @@ class JsonRpcNotification(_StrictAirlockModel):
     @field_validator("method")
     @classmethod
     def _validate_method(cls, v: str) -> str:
-        if _CONTROL_CHARS_RE.search(v):
-            raise ValueError("JSON-RPC method cannot contain control characters.")
-        return v
+        return _reject_control_chars(v, "JSON-RPC method")
 
     @field_validator("params")
     @classmethod
     def _validate_params(cls, v: JsonObject) -> JsonObject:
-        _check_finite_json(v)
+        check_finite_json(v)
         return v
 
 
@@ -112,7 +129,7 @@ class JsonRpcErrorObject(_StrictAirlockModel):
     @field_validator("data")
     @classmethod
     def _validate_data(cls, v: JsonValue) -> JsonValue:
-        return _check_finite_json(v)
+        return check_finite_json(v)
 
 
 class JsonRpcSuccessResponse(_StrictAirlockModel):
@@ -132,7 +149,7 @@ class JsonRpcSuccessResponse(_StrictAirlockModel):
     @field_validator("result")
     @classmethod
     def _validate_result(cls, v: JsonValue) -> JsonValue:
-        return _check_finite_json(v)
+        return check_finite_json(v)
 
 
 class JsonRpcErrorResponse(_StrictAirlockModel):
@@ -183,13 +200,6 @@ def parse_jsonrpc_bytes(data: bytes | str) -> JsonRpcMessage:
     return parse_jsonrpc_message(parsed)
 
 
-def _reject_control_chars(value: str, what: str) -> str:
-    # Tool names end up in audit records and IR reports; a newline or other control character could forge lines.
-    if _CONTROL_CHARS_RE.search(value):
-        raise ValueError(f"{what} cannot contain control characters.")
-    return value
-
-
 class ToolDefinition(_StrictAirlockModel):
     """MCP downstream tool manifest descriptor pinned by AgBOM (fields per the MCP 2025-06-18 `Tool` type)."""
 
@@ -214,7 +224,7 @@ class ToolDefinition(_StrictAirlockModel):
     @classmethod
     def _validate_json_fields(cls, v: JsonObject | None) -> JsonObject | None:
         if v is not None:
-            _check_finite_json(v)
+            check_finite_json(v)
         return v
 
 
@@ -232,14 +242,8 @@ class ToolCallParams(_StrictAirlockModel):
     @field_validator("arguments")
     @classmethod
     def _validate_arguments(cls, v: JsonObject) -> JsonObject:
-        _check_finite_json(v)
+        check_finite_json(v)
         return v
-
-
-def _reject_optional_control_chars(value: str | None, what: str) -> str | None:
-    if value is not None:
-        return _reject_control_chars(value, what)
-    return None
 
 
 # MCP 2025-11-25 `Icon.src`: "May be an HTTP/HTTPS URL or a `data:` URI with Base64-encoded image data." No size limit
@@ -292,39 +296,23 @@ class ClientImplementationInfo(_StrictAirlockModel):
     websiteUrl: str | None = Field(default=None, min_length=1, max_length=2048)
     description: str | None = Field(default=None, max_length=4096)
 
-    @field_validator("name")
+    @field_validator("name", "version")
     @classmethod
-    def _validate_name(cls, v: str) -> str:
-        return _reject_control_chars(v, "clientInfo.name")
+    def _validate_required_text(cls, v: str, info: ValidationInfo) -> str:
+        return _reject_control_chars(v, f"clientInfo.{info.field_name}")
 
-    @field_validator("version")
+    @field_validator("title", "websiteUrl", "description")
     @classmethod
-    def _validate_version(cls, v: str) -> str:
-        return _reject_control_chars(v, "clientInfo.version")
-
-    @field_validator("title")
-    @classmethod
-    def _validate_title(cls, v: str | None) -> str | None:
-        return _reject_optional_control_chars(v, "clientInfo.title")
-
-    @field_validator("websiteUrl")
-    @classmethod
-    def _validate_website_url(cls, v: str | None) -> str | None:
-        return _reject_optional_control_chars(v, "clientInfo.websiteUrl")
-
-    @field_validator("description")
-    @classmethod
-    def _validate_description(cls, v: str | None) -> str | None:
-        return _reject_optional_control_chars(v, "clientInfo.description")
+    def _validate_optional_text(cls, v: str | None, info: ValidationInfo) -> str | None:
+        return _reject_optional_control_chars(v, f"clientInfo.{info.field_name}")
 
 
-class InitializeParams(_StrictAirlockModel):
+class InitializeParams(_MetaParamsModel):
     """Strict MCP 2025-06-18 `initialize` request parameters (minimal `{}` supported, supplied fields validated)."""
 
     protocolVersion: str | None = Field(default=None, min_length=1, max_length=64)
     capabilities: JsonObject | None = None
     clientInfo: ClientImplementationInfo | None = None
-    meta: JsonObject | None = Field(default=None, alias="_meta")
 
     @model_validator(mode="before")
     @classmethod
@@ -342,60 +330,34 @@ class InitializeParams(_StrictAirlockModel):
             raise ValueError("protocolVersion must contain only ASCII alphanumerics, '.', '_', or '-'.")
         return v
 
-    @field_validator("capabilities", "meta")
+    @field_validator("capabilities")
     @classmethod
-    def _validate_json_fields(cls, v: JsonObject | None) -> JsonObject | None:
+    def _validate_capabilities(cls, v: JsonObject | None) -> JsonObject | None:
         if v is not None:
-            _check_finite_json(v)
+            check_finite_json(v)
         return v
 
 
-class PingParams(_StrictAirlockModel):
+class PingParams(_MetaParamsModel):
     """Strict MCP `ping` request parameters (`{}` or optional `_meta`)."""
 
-    meta: JsonObject | None = Field(default=None, alias="_meta")
 
-    @field_validator("meta")
-    @classmethod
-    def _validate_meta(cls, v: JsonObject | None) -> JsonObject | None:
-        if v is not None:
-            _check_finite_json(v)
-        return v
-
-
-class ListCursorParams(_StrictAirlockModel):
+class ListCursorParams(_MetaParamsModel):
     """Strict MCP paginated list parameters for `tools/list` and `resources/list`."""
 
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
-    meta: JsonObject | None = Field(default=None, alias="_meta")
 
     @field_validator("cursor")
     @classmethod
     def _validate_cursor(cls, v: str | None) -> str | None:
         return _reject_optional_control_chars(v, "cursor")
 
-    @field_validator("meta")
-    @classmethod
-    def _validate_meta(cls, v: JsonObject | None) -> JsonObject | None:
-        if v is not None:
-            _check_finite_json(v)
-        return v
 
-
-class InitializedNotificationParams(_StrictAirlockModel):
+class InitializedNotificationParams(_MetaParamsModel):
     """Strict MCP `notifications/initialized` parameters (`{}` or optional `_meta`)."""
 
-    meta: JsonObject | None = Field(default=None, alias="_meta")
 
-    @field_validator("meta")
-    @classmethod
-    def _validate_meta(cls, v: JsonObject | None) -> JsonObject | None:
-        if v is not None:
-            _check_finite_json(v)
-        return v
-
-
-class CancelledNotificationParams(_StrictAirlockModel):
+class CancelledNotificationParams(_MetaParamsModel):
     """Strict MCP `notifications/cancelled` parameters.
 
     `requestId` is required in MCP 2025-06-18 but optional in 2025-11-25 (omitted when a task is cancelled), so it may
@@ -404,7 +366,6 @@ class CancelledNotificationParams(_StrictAirlockModel):
 
     requestId: int | str | None = None
     reason: str | None = Field(default=None, max_length=1024)
-    meta: JsonObject | None = Field(default=None, alias="_meta")
 
     @model_validator(mode="before")
     @classmethod
@@ -428,13 +389,6 @@ class CancelledNotificationParams(_StrictAirlockModel):
     @classmethod
     def _validate_reason(cls, v: str | None) -> str | None:
         return _reject_optional_control_chars(v, "notifications/cancelled reason")
-
-    @field_validator("meta")
-    @classmethod
-    def _validate_meta(cls, v: JsonObject | None) -> JsonObject | None:
-        if v is not None:
-            _check_finite_json(v)
-        return v
 
 
 _CONTROL_PARAM_MODELS: dict[str, type[_StrictAirlockModel]] = {
@@ -486,16 +440,15 @@ class ToolPolicyRule(_StrictAirlockModel):
 
     @model_validator(mode="after")
     def _compile_regexes(self) -> ToolPolicyRule:
-        for arg_name, pattern in self.arg_regex_rules.items():
-            try:
-                re.compile(pattern)
-            except re.error as exc:
-                raise ValueError(f"Invalid arg_regex_rules pattern for {arg_name!r}: {exc}") from exc
-        for arg_name, pattern in self.arg_deny_regex_rules.items():
-            try:
-                re.compile(pattern)
-            except re.error as exc:
-                raise ValueError(f"Invalid arg_deny_regex_rules pattern for {arg_name!r}: {exc}") from exc
+        for field_name, rules in (
+            ("arg_regex_rules", self.arg_regex_rules),
+            ("arg_deny_regex_rules", self.arg_deny_regex_rules),
+        ):
+            for arg_name, pattern in rules.items():
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise ValueError(f"Invalid {field_name} pattern for {arg_name!r}: {exc}") from exc
         return self
 
 

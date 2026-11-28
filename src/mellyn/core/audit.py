@@ -80,6 +80,7 @@ from mellyn.core.scan import (
 from mellyn.core.scan import (
     unescape_text as unescape_text,
 )
+from mellyn.core.strict_input import strict_json_loads
 
 if TYPE_CHECKING:
     from mellyn.core.schemas import AuditLedgerEntry, LedgerFormat, LedgerVerification, ZoneEvent
@@ -161,21 +162,6 @@ def encode_ledger_line(entry_obj: JsonObject) -> bytes:
     """Serialize a canonical JSON ledger line with U+0085/U+2028/U+2029 escaped for single-line integrity."""
     canonical_text = canonical_json_bytes(entry_obj).decode("utf-8")
     return canonical_text.translate(_LINE_BREAK_ESCAPES).encode("utf-8")
-
-
-def _strict_json_loads(raw_line: str) -> Any:
-    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"Duplicate JSON key '{k}' in audit entry.")
-            out[k] = v
-        return out
-
-    def _reject_constant(token: str) -> Any:
-        raise ValueError(f"Non-standard JSON constant is forbidden in audit entry: {token!r}.")
-
-    return json.loads(raw_line, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_constant)
 
 
 def is_link_or_junction(path: Path) -> bool:
@@ -466,96 +452,59 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
     seen_sources: set[str] = set()
     count = 0
 
+    def _fail_line(seq_idx: int, reason: str, *, fmt: str | None = None) -> CoreLedgerVerification:
+        return _fail_verification(
+            entry_count=count,
+            last_seq=seq_idx - 1 if count else None,
+            last_hash=last_hash,
+            first_invalid_seq=seq_idx,
+            first_invalid_line=seq_idx + 1,
+            reason=reason,
+            ledger_format=detected_format if fmt is None else fmt,
+        )
+
     for expected_seq, line_bytes in enumerate(lines):
         line_no = expected_seq + 1
-        last_seq_so_far = expected_seq - 1 if count else None
 
         if not line_bytes or line_bytes == b"\r":
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Blank line encountered at seq {expected_seq}.",
-                ledger_format=detected_format,
-            )
+            return _fail_line(expected_seq, f"Blank line encountered at seq {expected_seq}.")
 
         parse_bytes = line_bytes[:-1] if line_bytes.endswith(b"\r") else line_bytes
         try:
             decoded_text = parse_bytes.decode("utf-8")
-            parsed_obj = _strict_json_loads(decoded_text)
+            parsed_obj = strict_json_loads(decoded_text)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Malformed JSON or duplicate key at line {line_no} (seq {expected_seq}): {exc}",
-                ledger_format=detected_format,
+            return _fail_line(
+                expected_seq, f"Malformed JSON or duplicate key at line {line_no} (seq {expected_seq}): {exc}"
             )
 
         if not isinstance(parsed_obj, dict):
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Audit entry on line {line_no} (seq {expected_seq}) is not a JSON object.",
-                ledger_format=detected_format,
-            )
+            return _fail_line(expected_seq, f"Audit entry on line {line_no} (seq {expected_seq}) is not a JSON object.")
 
         line_format, fmt_err = _classify_line_format(parsed_obj)
         if fmt_err is not None or line_format is None:
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=fmt_err or f"Unrecognized ledger format at seq {expected_seq}.",
-                ledger_format=detected_format,
-            )
+            return _fail_line(expected_seq, fmt_err or f"Unrecognized ledger format at seq {expected_seq}.")
 
         if line_format == "pre_chain":
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Unchained pre-1.1 audit record encountered at line {line_no} (seq {expected_seq}).",
-                ledger_format="pre_chain" if detected_format is None else detected_format,
+            return _fail_line(
+                expected_seq,
+                f"Unchained pre-1.1 audit record encountered at line {line_no} (seq {expected_seq}).",
+                fmt="pre_chain" if detected_format is None else detected_format,
             )
 
         if detected_format is None:
             detected_format = line_format
         elif line_format != detected_format:
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=(
-                    f"Mixed ledger formats at line {line_no} (seq {expected_seq}): "
-                    f"expected {detected_format!r}, found {line_format!r}."
-                ),
-                ledger_format=detected_format,
+            return _fail_line(
+                expected_seq,
+                f"Mixed ledger formats at line {line_no} (seq {expected_seq}): "
+                f"expected {detected_format!r}, found {line_format!r}.",
             )
 
         seq = parsed_obj.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq != expected_seq:
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Sequence mismatch at line {line_no} (index {expected_seq}): found seq {seq!r}.",
-                ledger_format=detected_format,
+            return _fail_line(
+                expected_seq, f"Sequence mismatch at line {line_no} (index {expected_seq}): found seq {seq!r}."
             )
 
         prev_hash = parsed_obj.get("prev_hash")
@@ -564,27 +513,13 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
             or _SHA256_HEX_RE.fullmatch(prev_hash) is None
             or not hmac.compare_digest(prev_hash, expected_prev)
         ):
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Hash chain break at line {line_no} (seq {expected_seq}): prev_hash mismatch.",
-                ledger_format=detected_format,
+            return _fail_line(
+                expected_seq, f"Hash chain break at line {line_no} (seq {expected_seq}): prev_hash mismatch."
             )
 
         entry_hash = parsed_obj.get("entry_hash")
         if not isinstance(entry_hash, str) or _SHA256_HEX_RE.fullmatch(entry_hash) is None:
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Malformed entry_hash at line {line_no} (seq {expected_seq}).",
-                ledger_format=detected_format,
-            )
+            return _fail_line(expected_seq, f"Malformed entry_hash at line {line_no} (seq {expected_seq}).")
 
         try:
             if line_format == "v2":
@@ -596,15 +531,7 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
                     entry_hash=entry_hash,
                 )
                 if verify_err is not None or entry_source is None:
-                    return _fail_verification(
-                        entry_count=count,
-                        last_seq=last_seq_so_far,
-                        last_hash=last_hash,
-                        first_invalid_seq=expected_seq,
-                        first_invalid_line=line_no,
-                        reason=verify_err or f"Invalid v2 entry at seq {expected_seq}.",
-                        ledger_format=detected_format,
-                    )
+                    return _fail_line(expected_seq, verify_err or f"Invalid v2 entry at seq {expected_seq}.")
                 seen_sources.add(entry_source)
             elif line_format == "v1_airlock":
                 verify_err = _verify_v1_airlock_entry(
@@ -615,49 +542,22 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
                     entry_hash=entry_hash,
                 )
                 if verify_err is not None:
-                    return _fail_verification(
-                        entry_count=count,
-                        last_seq=last_seq_so_far,
-                        last_hash=last_hash,
-                        first_invalid_seq=expected_seq,
-                        first_invalid_line=line_no,
-                        reason=verify_err,
-                        ledger_format=detected_format,
-                    )
+                    return _fail_line(expected_seq, verify_err)
                 seen_sources.add("airlock")
             else:
                 verify_err = _verify_v1_gateway_entry(parsed_obj, line_no=line_no, entry_hash=entry_hash)
                 if verify_err is not None:
-                    return _fail_verification(
-                        entry_count=count,
-                        last_seq=last_seq_so_far,
-                        last_hash=last_hash,
-                        first_invalid_seq=expected_seq,
-                        first_invalid_line=line_no,
-                        reason=verify_err,
-                        ledger_format=detected_format,
-                    )
+                    return _fail_line(expected_seq, verify_err)
                 seen_sources.add("gateway")
         except (RecursionError, ValueError, TypeError) as exc:
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Audit entry at line {line_no} (seq {expected_seq}) failed canonical check: {exc}",
-                ledger_format=detected_format,
+            return _fail_line(
+                expected_seq, f"Audit entry at line {line_no} (seq {expected_seq}) failed canonical check: {exc}"
             )
 
         if anchor is not None and seq == anchor[0] and not hmac.compare_digest(entry_hash, anchor[1]):
-            return _fail_verification(
-                entry_count=count,
-                last_seq=last_seq_so_far,
-                last_hash=last_hash,
-                first_invalid_seq=expected_seq,
-                first_invalid_line=line_no,
-                reason=f"Entry at anchored seq {expected_seq} does not match the anchor hash (ledger rewritten).",
-                ledger_format=detected_format,
+            return _fail_line(
+                expected_seq,
+                f"Entry at anchored seq {expected_seq} does not match the anchor hash (ledger rewritten).",
             )
 
         expected_prev = entry_hash
@@ -701,47 +601,27 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
 
 def verify_ledger_file_core(path: Path, *, anchor: LedgerAnchor | None = None) -> CoreLedgerVerification:
     """Verify an audit ledger on disk, refusing symlinks and missing files fail-closed."""
+
+    def _fail_init(reason: str) -> CoreLedgerVerification:
+        return _fail_verification(
+            entry_count=0,
+            last_seq=None,
+            last_hash=None,
+            first_invalid_seq=0,
+            first_invalid_line=1,
+            reason=reason,
+        )
+
     if anchor is not None and not _is_valid_anchor(anchor):
-        return _fail_verification(
-            entry_count=0,
-            last_seq=None,
-            last_hash=None,
-            first_invalid_seq=0,
-            first_invalid_line=1,
-            reason="Ledger anchor is malformed.",
-        )
-
+        return _fail_init("Ledger anchor is malformed.")
     if is_link_or_junction(path) or is_link_or_junction(path.parent):
-        return _fail_verification(
-            entry_count=0,
-            last_seq=None,
-            last_hash=None,
-            first_invalid_seq=0,
-            first_invalid_line=1,
-            reason=f"Refusing symlink audit ledger path '{path}'.",
-        )
-
+        return _fail_init(f"Refusing symlink audit ledger path '{path}'.")
     if not path.is_file():
-        return _fail_verification(
-            entry_count=0,
-            last_seq=None,
-            last_hash=None,
-            first_invalid_seq=0,
-            first_invalid_line=1,
-            reason="Audit ledger does not exist.",
-        )
-
+        return _fail_init("Audit ledger does not exist.")
     try:
         raw_bytes = read_regular_file_nofollow(path)
     except OSError as exc:
-        return _fail_verification(
-            entry_count=0,
-            last_seq=None,
-            last_hash=None,
-            first_invalid_seq=0,
-            first_invalid_line=1,
-            reason=f"Could not read audit ledger: {exc}",
-        )
+        return _fail_init(f"Could not read audit ledger: {exc}")
     return verify_ledger_bytes_core(raw_bytes, anchor=anchor)
 
 
@@ -784,7 +664,7 @@ def is_legacy_unchained_bytes(raw_bytes: bytes) -> bool:
         if not stripped:
             continue
         try:
-            obj = _strict_json_loads(stripped)
+            obj = strict_json_loads(stripped)
         except (ValueError, json.JSONDecodeError):
             return False
         if not isinstance(obj, dict) or any(field in obj for field in forbidden):
@@ -793,13 +673,9 @@ def is_legacy_unchained_bytes(raw_bytes: bytes) -> bool:
     return records > 0
 
 
-def verify_ledger_bytes(raw_bytes: bytes, *, anchor: LedgerAnchor | None = None) -> LedgerVerification:
-    """
-    Verify ledger content already read into memory (`v2`, `v1_airlock`, `v1_gateway`, or `empty`).
-    """
+def _to_ledger_verification(res: CoreLedgerVerification) -> LedgerVerification:
     from mellyn.core.schemas import LedgerVerification
 
-    res = verify_ledger_bytes_core(raw_bytes, anchor=anchor)
     return LedgerVerification(
         valid=res.valid,
         entry_count=res.entry_count,
@@ -809,24 +685,16 @@ def verify_ledger_bytes(raw_bytes: bytes, *, anchor: LedgerAnchor | None = None)
         reason=res.reason,
         ledger_format=cast("LedgerFormat | None", res.ledger_format),
     )
+
+
+def verify_ledger_bytes(raw_bytes: bytes, *, anchor: LedgerAnchor | None = None) -> LedgerVerification:
+    """Verify ledger content already read into memory (`v2`, `v1_airlock`, `v1_gateway`, or `empty`)."""
+    return _to_ledger_verification(verify_ledger_bytes_core(raw_bytes, anchor=anchor))
 
 
 def verify_ledger(path: Path, *, anchor: LedgerAnchor | None = None) -> LedgerVerification:
-    """
-    Verify an append-only hash-chained `audit.jsonl` ledger (`v2`, `v1_airlock`, `v1_gateway`) from genesis.
-    """
-    from mellyn.core.schemas import LedgerVerification
-
-    res = verify_ledger_file_core(path, anchor=anchor)
-    return LedgerVerification(
-        valid=res.valid,
-        entry_count=res.entry_count,
-        last_seq=res.last_seq,
-        last_hash=res.last_hash,
-        first_invalid_seq=res.first_invalid_seq,
-        reason=res.reason,
-        ledger_format=cast("LedgerFormat | None", res.ledger_format),
-    )
+    """Verify an append-only hash-chained `audit.jsonl` ledger (`v2`, `v1_airlock`, `v1_gateway`) from genesis."""
+    return _to_ledger_verification(verify_ledger_file_core(path, anchor=anchor))
 
 
 def _redact_dict(
@@ -1258,27 +1126,18 @@ class CoreAuditLedger:
                     self._known_size = len(raw)
                     self._known_tail = raw[raw.rfind(b"\n", 0, len(raw) - 1) + 1 :]
                 elif check.valid and check.ledger_format in ("v1_airlock", "v1_gateway"):
-                    rotated_format = check.ledger_format
-                    rotated_sha = hashlib.sha256(raw).hexdigest()
-                    rotated = _rotate_aside(self.path, tag="v1", now_fn=self._now_fn)
-                    self.rotated_legacy_path = rotated
-                    self.rotated_legacy_format = rotated_format
-                    factory = rotation_event_factory or _default_rotation_event
-                    self.rotation_entry = self._append_locked(
-                        factory(rotated, rotated_format, rotated_sha),
-                        source=self.source,
-                        pre_sanitized=False,
+                    self._rotate_legacy_locked(
+                        raw=raw,
+                        tag="v1",
+                        rotated_format=check.ledger_format,
+                        rotation_event_factory=rotation_event_factory,
                     )
                 elif not check.valid and anchor is None and is_legacy_unchained_bytes(raw):
-                    rotated_sha = hashlib.sha256(raw).hexdigest()
-                    rotated = _rotate_aside(self.path, tag="pre-chain", now_fn=self._now_fn)
-                    self.rotated_legacy_path = rotated
-                    self.rotated_legacy_format = "pre_chain"
-                    factory = rotation_event_factory or _default_rotation_event
-                    self.rotation_entry = self._append_locked(
-                        factory(rotated, "pre_chain", rotated_sha),
-                        source=self.source,
-                        pre_sanitized=False,
+                    self._rotate_legacy_locked(
+                        raw=raw,
+                        tag="pre-chain",
+                        rotated_format="pre_chain",
+                        rotation_event_factory=rotation_event_factory,
                     )
                 else:
                     raise LedgerIntegrityError(
@@ -1329,20 +1188,29 @@ class CoreAuditLedger:
             if self._sink is not None and not self._closed:
                 self._sink.flush()
 
-    def _file_unchanged_since_last_write(self) -> bool:
-        if self.path is None or not self.path.exists():
-            return self._known_size == 0
-        size = self.path.stat().st_size
-        if size != self._known_size:
-            return False
-        if not self._known_tail:
-            return True
-        with self.path.open("rb") as fh:
-            fh.seek(size - len(self._known_tail))
-            return fh.read(len(self._known_tail)) == self._known_tail
+    def _rotate_legacy_locked(
+        self,
+        *,
+        raw: bytes,
+        tag: str,
+        rotated_format: str,
+        rotation_event_factory: Callable[[Path, str, str], JsonObject] | None,
+    ) -> None:
+        if self.path is None:
+            raise LedgerIntegrityError("Cannot rotate legacy audit ledger without a file path.")
+        rotated_sha = hashlib.sha256(raw).hexdigest()
+        rotated = _rotate_aside(self.path, tag=tag, now_fn=self._now_fn)
+        self.rotated_legacy_path = rotated
+        self.rotated_legacy_format = rotated_format
+        factory = rotation_event_factory or _default_rotation_event
+        self.rotation_entry = self._append_locked(
+            factory(rotated, rotated_format, rotated_sha),
+            source=self.source,
+            pre_sanitized=False,
+        )
 
     def _fd_unchanged_since_last_write(self, fd: int) -> bool:
-        """`_file_unchanged_since_last_write`, read through the append handle so each append opens the file once."""
+        """True when the file has not changed on disk since our last append (reads via the append handle)."""
         size = os.fstat(fd).st_size
         if size != self._known_size:
             return False
@@ -1363,6 +1231,11 @@ class CoreAuditLedger:
             )
         self._next_seq = check.entry_count
         self._prev_hash = check.last_hash if check.last_hash is not None else GENESIS_PREV_HASH
+
+    def _verify_and_write_fd(self, canonical_event: JsonObject, *, source: str, fd: int) -> CoreLedgerEntry:
+        if not self._fd_unchanged_since_last_write(fd):
+            self._adopt_verified_tail(anchor=self.head)
+        return self._write_entry(canonical_event, source=source, fd=fd, size_before=os.fstat(fd).st_size)
 
     def _append_locked(
         self,
@@ -1388,17 +1261,12 @@ class CoreAuditLedger:
         # One open per append: the tail check, the write and the fsync all use this handle. Reopening the file to
         # compare its tail cost about 8 ms per append on Windows.
         if self._held_ledger is not None:
-            fd = self._held_ledger.get()  # re-checks symlinks and file identity
-            if not self._fd_unchanged_since_last_write(fd):
-                self._adopt_verified_tail(anchor=self.head)
-            return self._write_entry(canonical_event, source=source, fd=fd, size_before=os.fstat(fd).st_size)
+            return self._verify_and_write_fd(canonical_event, source=source, fd=self._held_ledger.get())
 
         _reject_symlink_path(self.path)
         fd = _open_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
         try:
-            if not self._fd_unchanged_since_last_write(fd):
-                self._adopt_verified_tail(anchor=self.head)
-            return self._write_entry(canonical_event, source=source, fd=fd, size_before=os.fstat(fd).st_size)
+            return self._verify_and_write_fd(canonical_event, source=source, fd=fd)
         finally:
             os.close(fd)
 

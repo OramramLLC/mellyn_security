@@ -224,23 +224,29 @@ def _parse_airlock_record(seq: int, ev_raw: dict[str, Any]) -> _ParsedRecord:
     )
 
 
+_GATEWAY_DECISION_MAP: dict[str, tuple[Severity, bool, bool]] = {
+    "allow": ("ALLOW", True, False),
+    "tainted": ("INFO", True, False),
+    "legacy_log_rotated": ("INFO", True, False),
+    "v1_log_rotated": ("INFO", True, False),
+    "require_approval": ("WARN", False, False),
+    "deny": ("BLOCK", False, False),
+    "blocked_egress": ("BLOCK", False, False),
+    "blocked_listing": ("BLOCK", False, False),
+    "observed_block": ("BLOCK", False, True),
+    "observed_hidden_unicode": ("BLOCK", False, True),
+    "observed_require_approval": ("BLOCK", False, True),
+    "aad_fire": ("AAD_FIRE", False, False),
+    "observed_aad": ("AAD_FIRE", False, True),
+}
+
+
 def _gateway_decision_mapping(
     decision: str, enf_mode: Literal["enforce", "observe"] | None
 ) -> tuple[Severity, bool, bool]:
-    if decision == "allow":
-        return "ALLOW", True, False
-    if decision in ("tainted", "legacy_log_rotated", "v1_log_rotated"):
-        return "INFO", True, False
-    if decision == "require_approval":
-        return "WARN", False, False
-    if decision in ("deny", "blocked_egress", "blocked_listing"):
-        return "BLOCK", False, False
-    if decision in ("observed_block", "observed_hidden_unicode", "observed_require_approval"):
-        return "BLOCK", False, True
-    if decision == "aad_fire":
-        return "AAD_FIRE", False, False
-    if decision == "observed_aad":
-        return "AAD_FIRE", False, True
+    mapped = _GATEWAY_DECISION_MAP.get(decision)
+    if mapped is not None:
+        return mapped
     if decision.startswith("observed_") and enf_mode == "observe":
         return "BLOCK", False, True
     return "BLOCK", False, False
@@ -329,6 +335,113 @@ def _parse_verified_records(raw_bytes: bytes) -> list[_ParsedRecord]:
     return records
 
 
+def _build_session_timeline(
+    sid: str, sid_records: list[_ParsedRecord]
+) -> tuple[SessionTimeline, list[TerminalTrigger], bool, int, int]:
+    """Assemble one session's timeline, precursors, zone transitions, and AAD/observe counters."""
+    zones_traversed: list[Zone] = []
+    zone_transitions: list[str] = []
+    block_precursors: list[TimelineEvent] = []
+    events: list[TimelineEvent] = []
+    aad_triggers: list[TerminalTrigger] = []
+    aad_index_by_id: dict[str, int] = {}
+    prev_zone: Zone | None = None
+    session_mode: Literal["enforce", "observe"] | None = None
+    saw_enforced_block = False
+    observed_aad_count = 0
+    observed_block_count = 0
+
+    for rec in sid_records:
+        reason_code = map_reason_code(rec.rule_id)
+        if rec.rule_id == SESSION_STARTED_RULE_ID and rec.enforcement_mode is not None:
+            session_mode = rec.enforcement_mode
+        elif (
+            rec.zone in ("gateway", "egress", "authorizer")
+            and sid != "system"
+            and session_mode is None
+            and rec.enforcement_mode is not None
+        ):
+            session_mode = rec.enforcement_mode
+
+        t_ev = TimelineEvent(
+            seq=rec.seq,
+            timestamp_utc=rec.timestamp_utc,
+            session_id=sid,
+            zone=rec.zone,
+            action=rec.action,
+            severity=rec.severity,
+            verdict_allow=rec.verdict_allow,
+            rule_id=rec.rule_id,
+            reason_code=reason_code,
+            reason=rec.reason,
+            tool_name=rec.tool_name,
+            rpc_id=rec.rpc_id,
+            artifact_sha256=rec.artifact_sha256,
+        )
+        events.append(t_ev)
+
+        if rec.zone not in zones_traversed:
+            zones_traversed.append(rec.zone)
+        if prev_zone is not None and prev_zone != rec.zone:
+            zone_transitions.append(f"{prev_zone} -> {rec.zone}")
+        prev_zone = rec.zone
+
+        if rec.severity == "BLOCK":
+            if rec.is_observed:
+                observed_block_count += 1
+            else:
+                saw_enforced_block = True
+            block_precursors.append(t_ev)
+        elif rec.severity == "AAD_FIRE":
+            if rec.is_observed:
+                observed_aad_count += 1
+            else:
+                trigger = TerminalTrigger(
+                    seq=rec.seq,
+                    timestamp_utc=rec.timestamp_utc,
+                    session_id=sid,
+                    zone=rec.zone,
+                    action=rec.action,
+                    rule_id=rec.rule_id,
+                    reason_code=reason_code,
+                    rpc_id=rec.rpc_id,
+                    tool_name=rec.tool_name,
+                    artifact_sha256=rec.artifact_sha256,
+                    redacted_summary=rec.reason,
+                    trigger_event_id=rec.event_id,
+                    containment_confirmed=False,
+                    containment_seq=None,
+                )
+                aad_index_by_id[rec.event_id] = len(aad_triggers)
+                aad_triggers.append(trigger)
+        elif rec.rule_id == AAD_CONTAINMENT_CONFIRMED_RULE_ID:
+            ref_id = rec.trigger_event_id
+            if isinstance(ref_id, str) and ref_id in aad_index_by_id:
+                idx = aad_index_by_id[ref_id]
+                existing = aad_triggers[idx]
+                if rec.seq > existing.seq and not existing.containment_confirmed:
+                    aad_triggers[idx] = existing.model_copy(
+                        update={"containment_confirmed": True, "containment_seq": rec.seq}
+                    )
+
+    session_terminal: TerminalTrigger | None = None
+    if aad_triggers:
+        unconfirmed_in_session = [t for t in aad_triggers if not t.containment_confirmed]
+        session_terminal = unconfirmed_in_session[-1] if unconfirmed_in_session else aad_triggers[-1]
+
+    timeline = SessionTimeline(
+        session_id=sid,
+        event_count=len(events),
+        zones_traversed=zones_traversed,
+        zone_transitions=zone_transitions,
+        block_precursors=block_precursors,
+        terminal_event=session_terminal,
+        events=events,
+        enforcement_mode=session_mode,
+    )
+    return timeline, aad_triggers, saw_enforced_block, observed_aad_count, observed_block_count
+
+
 def reconstruct_incident(path: Path, *, anchor: LedgerAnchor | None = None) -> IncidentReport:
     """
     Step 1: Verify the `audit.jsonl` hash chain fail-closed (v2, v1 Airlock, or v1 Gateway). If compromised,
@@ -370,106 +483,12 @@ def reconstruct_incident(path: Path, *, anchor: LedgerAnchor | None = None) -> I
     observed_block_count = 0
 
     for sid, sid_records in grouped.items():
-        zones_traversed: list[Zone] = []
-        zone_transitions: list[str] = []
-        block_precursors: list[TimelineEvent] = []
-        events: list[TimelineEvent] = []
-        aad_triggers: list[TerminalTrigger] = []
-        aad_index_by_id: dict[str, int] = {}
-        prev_zone: Zone | None = None
-        session_mode: Literal["enforce", "observe"] | None = None
-
-        for rec in sid_records:
-            reason_code = map_reason_code(rec.rule_id)
-            if rec.rule_id == SESSION_STARTED_RULE_ID and rec.enforcement_mode is not None:
-                session_mode = rec.enforcement_mode
-            elif (
-                rec.zone in ("gateway", "egress", "authorizer")
-                and sid != "system"
-                and session_mode is None
-                and rec.enforcement_mode is not None
-            ):
-                session_mode = rec.enforcement_mode
-
-            t_ev = TimelineEvent(
-                seq=rec.seq,
-                timestamp_utc=rec.timestamp_utc,
-                session_id=sid,
-                zone=rec.zone,
-                action=rec.action,
-                severity=rec.severity,
-                verdict_allow=rec.verdict_allow,
-                rule_id=rec.rule_id,
-                reason_code=reason_code,
-                reason=rec.reason,
-                tool_name=rec.tool_name,
-                rpc_id=rec.rpc_id,
-                artifact_sha256=rec.artifact_sha256,
-            )
-            events.append(t_ev)
-
-            if rec.zone not in zones_traversed:
-                zones_traversed.append(rec.zone)
-            if prev_zone is not None and prev_zone != rec.zone:
-                zone_transitions.append(f"{prev_zone} -> {rec.zone}")
-            prev_zone = rec.zone
-
-            if rec.severity == "BLOCK":
-                if rec.is_observed:
-                    observed_block_count += 1
-                else:
-                    saw_enforced_block = True
-                block_precursors.append(t_ev)
-            elif rec.severity == "AAD_FIRE":
-                if rec.is_observed:
-                    observed_aad_count += 1
-                else:
-                    trigger = TerminalTrigger(
-                        seq=rec.seq,
-                        timestamp_utc=rec.timestamp_utc,
-                        session_id=sid,
-                        zone=rec.zone,
-                        action=rec.action,
-                        rule_id=rec.rule_id,
-                        reason_code=reason_code,
-                        rpc_id=rec.rpc_id,
-                        tool_name=rec.tool_name,
-                        artifact_sha256=rec.artifact_sha256,
-                        redacted_summary=rec.reason,
-                        trigger_event_id=rec.event_id,
-                        containment_confirmed=False,
-                        containment_seq=None,
-                    )
-                    aad_index_by_id[rec.event_id] = len(aad_triggers)
-                    aad_triggers.append(trigger)
-            elif rec.rule_id == AAD_CONTAINMENT_CONFIRMED_RULE_ID:
-                ref_id = rec.trigger_event_id
-                if isinstance(ref_id, str) and ref_id in aad_index_by_id:
-                    idx = aad_index_by_id[ref_id]
-                    existing = aad_triggers[idx]
-                    if rec.seq > existing.seq and not existing.containment_confirmed:
-                        aad_triggers[idx] = existing.model_copy(
-                            update={"containment_confirmed": True, "containment_seq": rec.seq}
-                        )
-
-        session_terminal: TerminalTrigger | None = None
-        if aad_triggers:
-            unconfirmed_in_session = [t for t in aad_triggers if not t.containment_confirmed]
-            session_terminal = unconfirmed_in_session[-1] if unconfirmed_in_session else aad_triggers[-1]
-            all_aad_triggers.extend(aad_triggers)
-
-        sessions.append(
-            SessionTimeline(
-                session_id=sid,
-                event_count=len(events),
-                zones_traversed=zones_traversed,
-                zone_transitions=zone_transitions,
-                block_precursors=block_precursors,
-                terminal_event=session_terminal,
-                events=events,
-                enforcement_mode=session_mode,
-            )
-        )
+        timeline, aad_triggers, sid_blocked, sid_obs_aad, sid_obs_block = _build_session_timeline(sid, sid_records)
+        sessions.append(timeline)
+        all_aad_triggers.extend(aad_triggers)
+        saw_enforced_block = saw_enforced_block or sid_blocked
+        observed_aad_count += sid_obs_aad
+        observed_block_count += sid_obs_block
 
     unconfirmed_triggers = [t for t in all_aad_triggers if not t.containment_confirmed]
     unconfirmed_count = len(unconfirmed_triggers)

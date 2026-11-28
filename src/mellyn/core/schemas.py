@@ -31,7 +31,7 @@ SESSION_STARTED_RULE_ID = "airlock.session_started"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _check_finite_json(value: JsonValue) -> JsonValue:
+def check_finite_json(value: JsonValue) -> JsonValue:
     """Iteratively ensure floats inside nested JSON structures are finite."""
     stack: list[JsonValue] = [value]
     while stack:
@@ -43,6 +43,18 @@ def _check_finite_json(value: JsonValue) -> JsonValue:
         elif isinstance(node, dict):
             stack.extend(node.values())
     return value
+
+
+def _require_sha256_hex(value: str, label: str, *, plural: bool = False) -> str:
+    if not _SHA256_HEX_RE.fullmatch(value):
+        noun = "digests" if plural else "digest"
+        raise ValueError(f"{label} must be a 64-character lowercase hex {noun}.")
+    return value
+
+
+def _check_fail_closed_severity(severity: Severity, verdict_allow: bool) -> None:
+    if severity in ("BLOCK", "AAD_FIRE") and verdict_allow:
+        raise ValueError(f"Severity {severity!r} cannot coexist with verdict_allow=True.")
 
 
 class _StrictModel(BaseModel):
@@ -60,9 +72,7 @@ class RedactionRecord(_StrictModel):
     @field_validator("match_sha256")
     @classmethod
     def _validate_sha256(cls, v: str) -> str:
-        if not _SHA256_HEX_RE.fullmatch(v):
-            raise ValueError("match_sha256 must be a 64-character lowercase hex digest.")
-        return v
+        return _require_sha256_hex(v, "match_sha256")
 
 
 class Verdict(_StrictModel):
@@ -79,19 +89,16 @@ class Verdict(_StrictModel):
     @field_validator("artifact_sha256")
     @classmethod
     def _validate_artifact_sha256(cls, v: str) -> str:
-        if not _SHA256_HEX_RE.fullmatch(v):
-            raise ValueError("artifact_sha256 must be a 64-character lowercase hex digest.")
-        return v
+        return _require_sha256_hex(v, "artifact_sha256")
 
     @field_validator("redacted_payload")
     @classmethod
     def _validate_redacted_payload(cls, v: JsonValue) -> JsonValue:
-        return _check_finite_json(v)
+        return check_finite_json(v)
 
     @model_validator(mode="after")
     def _enforce_fail_closed_severity(self) -> Verdict:
-        if self.severity in ("BLOCK", "AAD_FIRE") and self.verdict_allow:
-            raise ValueError(f"Severity {self.severity!r} cannot coexist with verdict_allow=True.")
+        _check_fail_closed_severity(self.severity, self.verdict_allow)
         return self
 
 
@@ -115,9 +122,7 @@ class ZoneEvent(_StrictModel):
     @field_validator("artifact_sha256")
     @classmethod
     def _validate_artifact_sha256(cls, v: str) -> str:
-        if not _SHA256_HEX_RE.fullmatch(v):
-            raise ValueError("artifact_sha256 must be a 64-character lowercase hex digest.")
-        return v
+        return _require_sha256_hex(v, "artifact_sha256")
 
     @field_validator("request_id")
     @classmethod
@@ -129,13 +134,12 @@ class ZoneEvent(_StrictModel):
     @field_validator("metadata")
     @classmethod
     def _validate_metadata(cls, v: JsonObject) -> JsonObject:
-        _check_finite_json(v)
+        check_finite_json(v)
         return v
 
     @model_validator(mode="after")
     def _enforce_fail_closed_severity(self) -> ZoneEvent:
-        if self.severity in ("BLOCK", "AAD_FIRE") and self.verdict_allow:
-            raise ValueError(f"Severity {self.severity!r} cannot coexist with verdict_allow=True.")
+        _check_fail_closed_severity(self.severity, self.verdict_allow)
         return self
 
 
@@ -152,9 +156,7 @@ class AuditLedgerEntry(_StrictModel):
     @field_validator("prev_hash", "entry_hash")
     @classmethod
     def _validate_hash_hex(cls, v: str) -> str:
-        if not _SHA256_HEX_RE.fullmatch(v):
-            raise ValueError("Hash fields must be 64-character lowercase hex digests.")
-        return v
+        return _require_sha256_hex(v, "Hash fields", plural=True)
 
     @model_validator(mode="after")
     def _validate_genesis_prev_hash(self) -> AuditLedgerEntry:

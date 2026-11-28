@@ -643,14 +643,7 @@ class StdioDownstream:
                 return message
             # A response to some earlier, timed-out request: drop it.
 
-    def close(self) -> None:
-        """
-        Stop the server: close its stdin (an MCP server exits on EOF), wait, then signal it if it is still running.
-
-        When the server runs as a separate user and the gateway has dropped privileges, signalling is not allowed
-        (EPERM). That is expected, not an error: such a gateway runs as PID 1 (see check_privilege_separation), so
-        the kernel kills the server when the gateway exits. close() must therefore return, not hang.
-        """
+    def _close_inbox_and_stdin(self) -> None:
         self._closed = True
         inbox = getattr(self, "_inbox", None)
         if inbox is not None:
@@ -662,6 +655,30 @@ class StdioDownstream:
                 self.proc.stdin.close()
         except OSError:
             pass
+
+    def _join_and_close_reader(self, timeout: float) -> None:
+        reader = getattr(self, "_reader", None)
+        if reader is None:
+            return
+        reader.join(timeout=timeout)
+        # If the server could not be stopped, the reader thread is still blocked in readline() holding the stream's
+        # lock, and close() would wait for it forever. Leave the pipe to the (daemon) reader: the server is killed,
+        # and the pipe reaches EOF, when the gateway exits.
+        if self.proc.stdout is not None and not reader.is_alive():
+            try:
+                self.proc.stdout.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """
+        Stop the server: close its stdin (an MCP server exits on EOF), wait, then signal it if it is still running.
+
+        When the server runs as a separate user and the gateway has dropped privileges, signalling is not allowed
+        (EPERM). That is expected, not an error: such a gateway runs as PID 1 (see check_privilege_separation), so
+        the kernel kills the server when the gateway exits. close() must therefore return, not hang.
+        """
+        self._close_inbox_and_stdin()
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -677,39 +694,67 @@ class StdioDownstream:
                     break
                 except subprocess.TimeoutExpired:
                     continue
-        self._reader.join(timeout=5)
-        # If the server could not be stopped, the reader thread is still blocked in readline() holding the stream's
-        # lock, and close() would wait for it forever. Leave the pipe to the (daemon) reader: the server is killed,
-        # and the pipe reaches EOF, when the gateway exits.
-        if self.proc.stdout is not None and not self._reader.is_alive():
-            self.proc.stdout.close()
+        self._join_and_close_reader(5)
 
     def kill_now(self) -> None:
         """Immediately sever stdin/inbox and terminate the downstream process for AAD containment."""
-        self._closed = True
-        inbox = getattr(self, "_inbox", None)
-        if inbox is not None:
-            inbox.close()
-        writer_thread = getattr(self, "_writer_thread", None)
-        writer_stuck = writer_thread is not None and writer_thread.is_alive()
-        try:
-            if self.proc.stdin is not None and not writer_stuck:
-                self.proc.stdin.close()
-        except OSError:
-            pass
+        self._close_inbox_and_stdin()
         try:
             self.proc.kill()
             self.proc.wait(timeout=2)
         except (PermissionError, OSError, subprocess.TimeoutExpired):
             pass
-        reader = getattr(self, "_reader", None)
-        if reader is not None:
-            reader.join(timeout=2)
-            if self.proc.stdout is not None and not reader.is_alive():
-                try:
-                    self.proc.stdout.close()
-                except OSError:
-                    pass
+        self._join_and_close_reader(2)
+
+
+def fetch_tools_strict(
+    server: Downstream,
+    *,
+    deadline: float | None = None,
+    label_prefix: str = "Downstream MCP server",
+    include_error_detail: bool = False,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """
+    Fetch a complete, error-free `tools/list` from `server`.
+    Requires every page to return a valid JSON-RPC result, every tool entry to carry a valid
+    non-reserved unique name, and pagination to finish cleanly within `MAX_LIST_PAGES`.
+    """
+    items: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    for _ in range(MAX_LIST_PAGES):
+        params = {"cursor": cursor} if cursor else {}
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, [], f"Timed out fetching tools/list from '{server.name}'."
+            response = server.request("tools/list", params, timeout=remaining)
+        else:
+            response = server.request("tools/list", params)
+        if not _valid_jsonrpc_response(response) or not isinstance(response.get("result"), dict):
+            err = response.get("error") if isinstance(response, dict) else None
+            detail = f" ({err})" if include_error_detail and isinstance(err, dict) else ""
+            return False, [], f"{label_prefix} '{server.name}' did not return a valid tools/list result{detail}."
+        raw_tools = response["result"].get("tools")
+        if not isinstance(raw_tools, list):
+            return False, [], f"{label_prefix} '{server.name}' returned a malformed tools array."
+        for entry in raw_tools:
+            if not isinstance(entry, dict) or not _valid_name(entry.get("name")):
+                return False, [], f"{label_prefix} '{server.name}' returned an invalid tool definition."
+            tname = entry["name"]
+            if tname in seen_names:
+                return False, [], f"{label_prefix} '{server.name}' returned duplicate tool '{tname}'."
+            seen_names.add(tname)
+            items.append(dict(entry))
+        next_cursor = response["result"].get("nextCursor")
+        if next_cursor is None or next_cursor == "":
+            return True, items, ""
+        if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
+            return False, [], f"{label_prefix} '{server.name}' returned an invalid pagination cursor."
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return False, [], f"{label_prefix} '{server.name}' exceeded MAX_LIST_PAGES ({MAX_LIST_PAGES})."
 
 
 def initialize_downstream(server: Downstream, timeout: float = INIT_TIMEOUT_SECONDS) -> None:
@@ -785,6 +830,31 @@ class MCPGateway:
             except Exception as exc:  # noqa: BLE001 - one server failing to stop must not leave the others running
                 print(f"AAD: could not stop downstream server '{server.name}': {exc}", file=sys.stderr)
 
+    def _record_containment(
+        self,
+        *,
+        tool_name: str,
+        mcp_server: str | None,
+        decision: str,
+        reasons: tuple[str, ...],
+        payload: Any,
+        policy_id: str | None = None,
+    ) -> None:
+        snap = self.authorizer._state.get_session_snapshot(self.session_id)
+        self.authorizer.audit.record_containment(
+            session_id=self.session_id,
+            tool_name=tool_name,
+            mcp_server=mcp_server,
+            decision=decision,
+            reasons=reasons,
+            payload=payload,
+            tainted=bool(snap and snap.tainted),
+            taint_count=snap.taint_count if snap else 0,
+            taint_sources=snap.taint_entries if snap else (),
+            enforcement_mode=self.mode,
+            policy_id=policy_id,
+        )
+
     def _apply_scanner(
         self,
         req_id: Any,
@@ -811,18 +881,12 @@ class MCPGateway:
         # Rule IDs only. A hash of the matched value would let anyone holding the log confirm a guessed canary or
         # secret, and field paths include dict keys, which are attacker-controlled text.
         rule_summary = ", ".join(sorted({f"{f.kind}:{f.rule_id}" for f in scan.findings}))
-        snap = self.authorizer._state.get_session_snapshot(self.session_id)
-        self.authorizer.audit.record_containment(
-            session_id=self.session_id,
+        self._record_containment(
             tool_name=tool_name,
             mcp_server=server_name,
             decision=decision_label,
             reasons=(f"Egress scanner {direction} match ({rule_summary}).",),
             payload=payload,
-            tainted=bool(snap and snap.tainted),
-            taint_count=snap.taint_count if snap else 0,
-            taint_sources=snap.taint_entries if snap else (),
-            enforcement_mode=self.mode,
         )
 
         if self.mode == "observe":
@@ -856,18 +920,12 @@ class MCPGateway:
         if not flagged:
             return None
         observed = self.mode == "observe"
-        snap = self.authorizer._state.get_session_snapshot(self.session_id)
-        self.authorizer.audit.record_containment(
-            session_id=self.session_id,
+        self._record_containment(
             tool_name=kind,
             mcp_server=server_name,
             decision="observed_hidden_unicode" if observed else "blocked_listing",
             reasons=(f"{kind} from '{server_name}' has {len(flagged)} definition(s) with invisible Unicode.",),
             payload=listed,
-            tainted=bool(snap and snap.tainted),
-            taint_count=snap.taint_count if snap else 0,
-            taint_sources=snap.taint_entries if snap else (),
-            enforcement_mode=self.mode,
             policy_id="gateway.hidden_unicode",
         )
         if observed:
@@ -878,6 +936,13 @@ class MCPGateway:
             f"Listing from '{server_name}' blocked: definitions contain invisible Unicode characters.",
             {"decision": Decision.DENY.value, "mcp_server": server_name},
         )
+
+    def _check_listing(
+        self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
+    ) -> dict[str, Any] | None:
+        return self._reject_hidden_text(
+            req_id, server_name=server_name, listed=listed, kind=kind
+        ) or self._apply_scanner(req_id, server_name=server_name, tool_name=kind, payload=listed, direction="response")
 
     # ---- Taint helpers --------------------------------------------------------------------------
 
@@ -971,38 +1036,7 @@ class MCPGateway:
         return items
 
     def _fetch_tools_strict(self, server: Downstream) -> tuple[bool, list[dict[str, Any]], str]:
-        """
-        Fetch a complete, error-free `tools/list` from `server`.
-        Requires every page to return a valid JSON-RPC result, every tool entry to carry a valid
-        non-reserved unique name, and pagination to finish cleanly within `MAX_LIST_PAGES`.
-        """
-        items: list[dict[str, Any]] = []
-        seen_names: set[str] = set()
-        seen_cursors: set[str] = set()
-        cursor: str | None = None
-        for _ in range(MAX_LIST_PAGES):
-            response = server.request("tools/list", {"cursor": cursor} if cursor else {})
-            if not _valid_jsonrpc_response(response) or not isinstance(response.get("result"), dict):
-                return False, [], f"Downstream MCP server '{server.name}' did not return a valid tools/list result."
-            raw_tools = response["result"].get("tools")
-            if not isinstance(raw_tools, list):
-                return False, [], f"Downstream MCP server '{server.name}' returned a malformed tools array."
-            for entry in raw_tools:
-                if not isinstance(entry, dict) or not _valid_name(entry.get("name")):
-                    return False, [], f"Downstream MCP server '{server.name}' returned an invalid tool definition."
-                tname = entry["name"]
-                if tname in seen_names:
-                    return False, [], f"Downstream MCP server '{server.name}' returned duplicate tool '{tname}'."
-                seen_names.add(tname)
-                items.append(entry)
-            next_cursor = response["result"].get("nextCursor")
-            if next_cursor is None or next_cursor == "":
-                return True, items, ""
-            if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
-                return False, [], f"Downstream MCP server '{server.name}' returned an invalid pagination cursor."
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
-        return False, [], f"Downstream MCP server '{server.name}' exceeded MAX_LIST_PAGES ({MAX_LIST_PAGES})."
+        return fetch_tools_strict(server)
 
     def _verify_pinned_server(self, server_name: str, expected_hash: str) -> tuple[bool, list[dict[str, Any]], str]:
         ok, listed, err = self._fetch_tools_strict(self.servers[server_name])
@@ -1036,11 +1070,7 @@ class MCPGateway:
             else:
                 listed = [t for t in self._list_all(server, "tools/list", "tools") if _valid_name(t.get("name"))]
             # Tool names and descriptions are server-written text the agent reads, so they are scanned like results.
-            listing_err = self._reject_hidden_text(req_id, server_name=name, listed=listed, kind="tools/list")
-            if listing_err is None:
-                listing_err = self._apply_scanner(
-                    req_id, server_name=name, tool_name="tools/list", payload=listed, direction="response"
-                )
+            listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="tools/list")
             if listing_err is not None:
                 return listing_err
             for tool in listed:
@@ -1054,11 +1084,7 @@ class MCPGateway:
         owners: dict[str, str | None] = {}
         for name, server in self.servers.items():
             listed = [r for r in self._list_all(server, "resources/list", "resources") if isinstance(r.get("uri"), str)]
-            listing_err = self._reject_hidden_text(req_id, server_name=name, listed=listed, kind="resources/list")
-            if listing_err is None:
-                listing_err = self._apply_scanner(
-                    req_id, server_name=name, tool_name="resources/list", payload=listed, direction="response"
-                )
+            listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="resources/list")
             if listing_err is not None:
                 return listing_err
             for resource in listed:
@@ -1070,6 +1096,56 @@ class MCPGateway:
         self._resource_owner = owners
         return _jsonrpc_result(req_id, {"resources": [r for r in resources if owners.get(r["uri"])]})
 
+    def _check_request_gate(
+        self, req_id: Any, *, server_name: str, tool_name: str, payload: Any
+    ) -> dict[str, Any] | None:
+        if server_name in self._quarantined_servers:
+            return _jsonrpc_error(
+                req_id,
+                MELLYN_AAD_CONTAINED,
+                f"Downstream server '{server_name}' is quarantined after AAD containment.",
+            )
+        return self._apply_scanner(
+            req_id,
+            server_name=server_name,
+            tool_name=tool_name,
+            payload=payload,
+            direction="request",
+        )
+
+    def _authorize_and_forward(
+        self,
+        req_id: Any,
+        request: ToolCallRequest,
+        *,
+        rpc_method: str,
+        rpc_params: dict[str, Any],
+        denial_reason: str | None = None,
+    ) -> dict[str, Any]:
+        blocked = self._authorize(req_id, request, denial_reason=denial_reason)
+        if blocked is not None:
+            return blocked
+        server_name = request.mcp_server
+        if server_name is None:
+            return _jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, "Internal gateway error (fail-closed).")
+        response = self.servers[server_name].request(rpc_method, rpc_params)
+        if not _valid_jsonrpc_response(response):
+            return _jsonrpc_error(req_id, DOWNSTREAM_ERROR, "Malformed downstream JSON-RPC response.")
+        # Taint on anything the server wrote, errors included: a relayed error message reaches the agent too,
+        # so an injection delivered as an error must taint just like one delivered as a result.
+        if _came_from_server(response):
+            self.authorizer.record_tool_result_taint(request)
+        resp_scan_err = self._apply_scanner(
+            req_id,
+            server_name=server_name,
+            tool_name=request.tool_name,
+            payload=response,
+            direction="response",
+        )
+        if resp_scan_err is not None:
+            return resp_scan_err
+        return _relay(req_id, response)
+
     def _tools_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         exposed = params.get("name")
         if not isinstance(exposed, str) or TOOL_SEPARATOR not in exposed:
@@ -1077,12 +1153,6 @@ class MCPGateway:
         server_name, _, tool_name = exposed.partition(TOOL_SEPARATOR)
         if server_name not in self.servers or not _valid_name(tool_name):
             return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, f"Unknown tool '{exposed}'.")
-        if server_name in self._quarantined_servers:
-            return _jsonrpc_error(
-                req_id,
-                MELLYN_AAD_CONTAINED,
-                f"Downstream server '{server_name}' is quarantined after AAD containment.",
-            )
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be a JSON object.")
@@ -1093,15 +1163,9 @@ class MCPGateway:
         if len(encoded_args) > MAX_ARGUMENTS_BYTES:
             return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' exceed 64 KiB.")
 
-        scan_err = self._apply_scanner(
-            req_id,
-            server_name=server_name,
-            tool_name=tool_name,
-            payload=arguments,
-            direction="request",
-        )
-        if scan_err is not None:
-            return scan_err
+        gate_err = self._check_request_gate(req_id, server_name=server_name, tool_name=tool_name, payload=arguments)
+        if gate_err is not None:
+            return gate_err
 
         request = ToolCallRequest(
             self.session_id,
@@ -1119,27 +1183,14 @@ class MCPGateway:
             elif all(t["name"] != tool_name for t in listed):
                 pin_denial = f"Tool '{tool_name}' is not present in pinned tool definitions for '{server_name}'."
 
-        blocked = self._authorize(req_id, request, denial_reason=pin_denial)
-        if blocked is not None:
-            return blocked
         # Forward exactly what was authorized, rebuilt from validated fields.
-        response = self.servers[server_name].request("tools/call", {"name": tool_name, "arguments": arguments})
-        if not _valid_jsonrpc_response(response):
-            return _jsonrpc_error(req_id, DOWNSTREAM_ERROR, "Malformed downstream JSON-RPC response.")
-        # Taint on anything the server wrote, errors included: a relayed error message reaches the agent too,
-        # so an injection delivered as an error must taint just like one delivered as a result.
-        if _came_from_server(response):
-            self.authorizer.record_tool_result_taint(request)
-        resp_scan_err = self._apply_scanner(
+        return self._authorize_and_forward(
             req_id,
-            server_name=server_name,
-            tool_name=tool_name,
-            payload=response,
-            direction="response",
+            request,
+            rpc_method="tools/call",
+            rpc_params={"name": tool_name, "arguments": arguments},
+            denial_reason=pin_denial,
         )
-        if resp_scan_err is not None:
-            return resp_scan_err
-        return _relay(req_id, response)
 
     def _resources_read(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         uri = params.get("uri")
@@ -1150,21 +1201,11 @@ class MCPGateway:
             return _jsonrpc_error(
                 req_id, JSONRPC_INVALID_PARAMS, "Unknown or ambiguous resource URI; call resources/list first."
             )
-        if server_name in self._quarantined_servers:
-            return _jsonrpc_error(
-                req_id,
-                MELLYN_AAD_CONTAINED,
-                f"Downstream server '{server_name}' is quarantined after AAD containment.",
-            )
-        scan_err = self._apply_scanner(
-            req_id,
-            server_name=server_name,
-            tool_name=RESOURCE_READ_TOOL,
-            payload={"uri": uri},
-            direction="request",
+        gate_err = self._check_request_gate(
+            req_id, server_name=server_name, tool_name=RESOURCE_READ_TOOL, payload={"uri": uri}
         )
-        if scan_err is not None:
-            return scan_err
+        if gate_err is not None:
+            return gate_err
         request = ToolCallRequest(
             self.session_id,
             RESOURCE_READ_TOOL,
@@ -1172,26 +1213,7 @@ class MCPGateway:
             mcp_server=server_name,
             mcp_method="resources/read",
         )
-        blocked = self._authorize(req_id, request)
-        if blocked is not None:
-            return blocked
-        response = self.servers[server_name].request("resources/read", {"uri": uri})
-        if not _valid_jsonrpc_response(response):
-            return _jsonrpc_error(req_id, DOWNSTREAM_ERROR, "Malformed downstream JSON-RPC response.")
-        # Taint on anything the server wrote, errors included: a relayed error message reaches the agent too,
-        # so an injection delivered as an error must taint just like one delivered as a result.
-        if _came_from_server(response):
-            self.authorizer.record_tool_result_taint(request)
-        resp_scan_err = self._apply_scanner(
-            req_id,
-            server_name=server_name,
-            tool_name=RESOURCE_READ_TOOL,
-            payload=response,
-            direction="response",
-        )
-        if resp_scan_err is not None:
-            return resp_scan_err
-        return _relay(req_id, response)
+        return self._authorize_and_forward(req_id, request, rpc_method="resources/read", rpc_params={"uri": uri})
 
     def _authorize(
         self, req_id: Any, request: ToolCallRequest, *, denial_reason: str | None = None
@@ -1204,18 +1226,12 @@ class MCPGateway:
             # Observe mode lets a call that would wait for approval run, and records that it ran. It never relaxes
             # DENY: denials cover the gateway's own config, audit log and state, secret files, and destructive
             # commands, and one let through could change what is enforced long after the observe session ends.
-            snap = self.authorizer._state.get_session_snapshot(self.session_id)
-            self.authorizer.audit.record_containment(
-                session_id=self.session_id,
+            self._record_containment(
                 tool_name=request.tool_name,
                 mcp_server=request.mcp_server,
                 decision="observed_require_approval",
                 reasons=("Observe mode ran a call that needs human approval without waiting for it.",),
                 payload=request.arguments,
-                tainted=bool(snap and snap.tainted),
-                taint_count=snap.taint_count if snap else 0,
-                taint_sources=snap.taint_entries if snap else (),
-                enforcement_mode=self.mode,
                 policy_id="gateway.observe",
             )
             return None
@@ -1338,7 +1354,7 @@ def check_token_caches_outside_workspace(servers: Sequence[Any], workspace_root:
             )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_gateway_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Mellyn Security — MCP stdio JSON-RPC gateway")
     parser.add_argument("--config", type=Path, required=True, help="Gateway or unified config (.toml)")
     parser.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace root directory")
@@ -1374,7 +1390,41 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MELLYN_DOWNSTREAM_USER", "").strip() or None,
         help="Unprivileged POSIX user/UID used for downstream MCP child processes",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _resolve_privilege_accounts(
+    gateway_user: str | None, downstream_user: str | None
+) -> tuple[int | None, int | None, str | None, str | None]:
+    check_privilege_separation(
+        running_as_root=os.name == "posix" and os.geteuid() == 0,
+        is_pid1=os.getpid() == 1,
+        gateway_user=gateway_user,
+        downstream_user=downstream_user,
+    )
+    ds_uid: int | None = None
+    ds_gid: int | None = None
+    ds_name: str | None = None
+    ds_home: str | None = None
+    if downstream_user is not None:
+        if os.name != "posix":
+            raise RuntimeError("--downstream-user requires a POSIX platform.")
+        ds_uid, ds_gid, ds_name, ds_home = _resolve_posix_account(downstream_user)
+        if ds_uid == 0:
+            raise RuntimeError("--downstream-user must resolve to a non-root UID (UID != 0).")
+    if gateway_user is not None:
+        if os.name != "posix":
+            raise RuntimeError("--gateway-user requires a POSIX platform.")
+        gw_uid, _, _, _ = _resolve_posix_account(gateway_user)
+        if gw_uid == 0:
+            raise RuntimeError("--gateway-user must resolve to a non-root UID (UID != 0).")
+        if ds_uid is not None and ds_uid == gw_uid:
+            raise RuntimeError("--downstream-user and --gateway-user must resolve to distinct UIDs.")
+    return ds_uid, ds_gid, ds_name, ds_home
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_gateway_parser().parse_args(argv)
 
     launcher_cwd = Path.cwd()
     try:
@@ -1416,31 +1466,8 @@ def main(argv: list[str] | None = None) -> int:
     workspace_root = args.workspace.resolve()
     audit_log_path = raw_audit_path.resolve()
 
-    ds_uid: int | None = None
-    ds_gid: int | None = None
-    ds_name: str | None = None
-    ds_home: str | None = None
     try:
-        check_privilege_separation(
-            running_as_root=os.name == "posix" and os.geteuid() == 0,
-            is_pid1=os.getpid() == 1,
-            gateway_user=args.gateway_user,
-            downstream_user=args.downstream_user,
-        )
-        if args.downstream_user is not None:
-            if os.name != "posix":
-                raise RuntimeError("--downstream-user requires a POSIX platform.")
-            ds_uid, ds_gid, ds_name, ds_home = _resolve_posix_account(args.downstream_user)
-            if ds_uid == 0:
-                raise RuntimeError("--downstream-user must resolve to a non-root UID (UID != 0).")
-        if args.gateway_user is not None:
-            if os.name != "posix":
-                raise RuntimeError("--gateway-user requires a POSIX platform.")
-            gw_uid, _, _, _ = _resolve_posix_account(args.gateway_user)
-            if gw_uid == 0:
-                raise RuntimeError("--gateway-user must resolve to a non-root UID (UID != 0).")
-            if ds_uid is not None and ds_uid == gw_uid:
-                raise RuntimeError("--downstream-user and --gateway-user must resolve to distinct UIDs.")
+        ds_uid, ds_gid, ds_name, ds_home = _resolve_privilege_accounts(args.gateway_user, args.downstream_user)
     except (KeyError, ValueError, RuntimeError) as exc:
         print(f"Privilege separation configuration rejected (fail-closed): {exc}", file=sys.stderr)
         return 2

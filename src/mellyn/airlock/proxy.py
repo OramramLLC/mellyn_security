@@ -976,21 +976,61 @@ class AirlockProxy:
             return False, False, "Secret or blocked pattern detected in tools/list nextCursor.", list(scan.findings)
         return True, False, "nextCursor permitted.", []
 
-    async def _handle_oversized_client_frame(self) -> None:
-        sha = hashlib.sha256(b"").hexdigest()
+    async def _block_and_reply(
+        self,
+        *,
+        action: str,
+        rule_id: str,
+        reason: str,
+        artifact_sha256: str,
+        rpc_id: RpcId | None,
+        code: int = JSONRPC_POLICY_VIOLATION,
+        wire_message: str | None = None,
+        wire_data: JsonObject | None = None,
+        tool_name: str | None = None,
+        redactions: Sequence[RedactionRecord] = (),
+        metadata: JsonObject | None = None,
+        record_request_id: bool = True,
+    ) -> None:
         self._record_event(
-            action="client/frame",
+            action=action,
             verdict_allow=False,
             severity="BLOCK",
-            rule_id="airlock.client_frame_too_large",
-            reason="Client JSON-RPC frame exceeded max_payload_bytes and was discarded.",
-            artifact_sha256=sha,
-            metadata={"max_payload_bytes": self._policy.max_payload_bytes},
+            rule_id=rule_id,
+            reason=reason,
+            artifact_sha256=artifact_sha256,
+            tool_name=tool_name,
+            request_id=rpc_id if record_request_id else None,
+            redactions=redactions,
+            metadata=metadata,
         )
         await self._emit_client_error(
+            rpc_id=rpc_id,
+            code=code,
+            message=f"Policy violation ({rule_id}): {reason}" if wire_message is None else wire_message,
+            data=wire_data,
+        )
+
+    async def _forward_in_flight(self, req: InFlightRequest, wire_bytes: bytes) -> None:
+        self._add_in_flight(req)
+        if not await self._write_downstream_bytes(wire_bytes):
+            self._pop_in_flight(req.rpc_id)
+            await self._emit_client_error(
+                rpc_id=req.rpc_id,
+                code=JSONRPC_POLICY_VIOLATION,
+                message="Downstream server stdin is closed.",
+            )
+
+    async def _handle_oversized_client_frame(self) -> None:
+        await self._block_and_reply(
+            action="client/frame",
+            rule_id="airlock.client_frame_too_large",
+            reason="Client JSON-RPC frame exceeded max_payload_bytes and was discarded.",
+            artifact_sha256=_EMPTY_SHA256,
             rpc_id=None,
-            code=JSONRPC_POLICY_VIOLATION,
-            message="Policy violation: client JSON-RPC frame exceeds max_payload_bytes.",
+            wire_message="Policy violation: client JSON-RPC frame exceeds max_payload_bytes.",
+            metadata={"max_payload_bytes": self._policy.max_payload_bytes},
+            record_request_id=False,
         )
 
     async def _handle_client_frame(self, frame: bytes) -> None:
@@ -1003,18 +1043,15 @@ class AirlockProxy:
             # cannot be encoded back to UTF-8. Such a frame is malformed, not a reason to crash the client pump.
             wire_bytes = exact_json_bytes(cast(JsonObject, msg.model_dump(mode="json"))) + b"\n"
         except (UnicodeDecodeError, ValueError, ValidationError):
-            self._record_event(
+            await self._block_and_reply(
                 action="client/frame",
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.malformed_client_frame",
                 reason="Malformed JSON-RPC 2.0 frame received from client.",
                 artifact_sha256=frame_sha,
-            )
-            await self._emit_client_error(
                 rpc_id=None,
                 code=JSONRPC_PARSE_ERROR,
-                message="Parse error: malformed JSON-RPC 2.0 frame.",
+                wire_message="Parse error: malformed JSON-RPC 2.0 frame.",
+                record_request_id=False,
             )
             return
 
@@ -1052,125 +1089,101 @@ class AirlockProxy:
         Returns True if the request should be forwarded to downstream, False if blocked/contained.
         """
         if verdict.rule_id in _HARD_ENFORCED_CALL_RULES:
-            self._record_event(
+            await self._block_and_reply(
                 action=action,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id=verdict.rule_id,
                 reason=verdict.reason,
                 artifact_sha256=verdict.artifact_sha256,
-                tool_name=tool_name,
-                request_id=msg.id,
-                redactions=verdict.redactions,
-            )
-            await self._emit_client_error(
                 rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message=f"Policy violation ({verdict.rule_id}): {verdict.reason}",
-                data={"rule_id": verdict.rule_id},
+                wire_data={"rule_id": verdict.rule_id},
+                tool_name=tool_name,
+                redactions=verdict.redactions,
             )
             return False
 
-        if verdict.severity == "AAD_FIRE":
+        unverified = require_verified_tool and (
+            self._verified_tool_names is None or tool_name not in self._verified_tool_names
+        )
+
+        async def _observe_or_block(
+            *,
+            severity: Literal["BLOCK", "AAD_FIRE"],
+            rule_id: str,
+            reason: str,
+            redactions: Sequence[RedactionRecord] = (),
+            metadata: JsonObject | None = None,
+        ) -> bool:
             if self._mode == "observe":
                 self._record_event(
                     action=action,
                     verdict_allow=False,
-                    severity="AAD_FIRE",
-                    rule_id=verdict.rule_id,
-                    reason=verdict.reason,
+                    severity=severity,
+                    rule_id=rule_id,
+                    reason=reason,
                     artifact_sha256=verdict.artifact_sha256,
                     tool_name=tool_name,
                     request_id=msg.id,
-                    redactions=verdict.redactions,
+                    redactions=redactions,
                     metadata=self._with_redacted_payload(
-                        self._observe_metadata(would_terminate=True), verdict.redacted_payload
+                        self._observe_metadata(would_terminate=(severity == "AAD_FIRE")),
+                        verdict.redacted_payload,
                     ),
                 )
                 return True
-            await self._trigger_aad(
-                action=action,
+            if severity == "AAD_FIRE":
+                await self._trigger_aad(
+                    action=action,
+                    rule_id=rule_id,
+                    reason=reason,
+                    artifact_sha256=verdict.artifact_sha256,
+                    rpc_id=msg.id,
+                    tool_name=tool_name,
+                    redactions=redactions,
+                    metadata=metadata,
+                )
+            else:
+                await self._block_and_reply(
+                    action=action,
+                    rule_id=rule_id,
+                    reason=reason,
+                    artifact_sha256=verdict.artifact_sha256,
+                    rpc_id=msg.id,
+                    wire_data={"rule_id": rule_id},
+                    tool_name=tool_name,
+                    redactions=redactions,
+                    metadata=metadata,
+                )
+            return False
+
+        if verdict.severity == "AAD_FIRE":
+            return await _observe_or_block(
+                severity="AAD_FIRE",
                 rule_id=verdict.rule_id,
                 reason=verdict.reason,
-                artifact_sha256=verdict.artifact_sha256,
-                rpc_id=msg.id,
-                tool_name=tool_name,
                 redactions=verdict.redactions,
                 metadata=self._with_redacted_payload(None, verdict.redacted_payload),
             )
-            return False
 
         if not verdict.verdict_allow:
-            if self._mode == "observe":
-                self._record_event(
-                    action=action,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id=verdict.rule_id,
-                    reason=verdict.reason,
-                    artifact_sha256=verdict.artifact_sha256,
-                    tool_name=tool_name,
-                    request_id=msg.id,
-                    redactions=verdict.redactions,
-                    metadata=self._with_redacted_payload(self._observe_metadata(), verdict.redacted_payload),
-                )
-                return True
-            self._record_event(
-                action=action,
-                verdict_allow=False,
+            return await _observe_or_block(
                 severity="BLOCK",
                 rule_id=verdict.rule_id,
                 reason=verdict.reason,
-                artifact_sha256=verdict.artifact_sha256,
-                tool_name=tool_name,
-                request_id=msg.id,
                 redactions=verdict.redactions,
                 metadata=self._with_redacted_payload(None, verdict.redacted_payload),
             )
-            await self._emit_client_error(
-                rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message=f"Policy violation ({verdict.rule_id}): {verdict.reason}",
-                data={"rule_id": verdict.rule_id},
-            )
-            return False
 
-        if require_verified_tool and (self._verified_tool_names is None or tool_name not in self._verified_tool_names):
+        if unverified:
             not_verified_reason = (
                 "No tools/list response has passed AgBOM pin verification in this session yet."
                 if self._verified_tool_names is None
                 else f"Tool '{tool_name}' was not in the verified tools/list manifest."
             )
-            if self._mode == "observe":
-                self._record_event(
-                    action=action,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.tool_not_verified",
-                    reason=not_verified_reason,
-                    artifact_sha256=verdict.artifact_sha256,
-                    tool_name=tool_name,
-                    request_id=msg.id,
-                    metadata=self._with_redacted_payload(self._observe_metadata(), verdict.redacted_payload),
-                )
-                return True
-            self._record_event(
-                action=action,
-                verdict_allow=False,
+            return await _observe_or_block(
                 severity="BLOCK",
                 rule_id="airlock.tool_not_verified",
                 reason=not_verified_reason,
-                artifact_sha256=verdict.artifact_sha256,
-                tool_name=tool_name,
-                request_id=msg.id,
             )
-            await self._emit_client_error(
-                rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message=f"Policy violation (airlock.tool_not_verified): {not_verified_reason}",
-                data={"rule_id": "airlock.tool_not_verified"},
-            )
-            return False
 
         self._record_event(
             action=action,
@@ -1237,25 +1250,61 @@ class AirlockProxy:
             )
             return True
 
-        self._record_event(
+        await self._block_and_reply(
             action=action,
+            rule_id=rule_id,
+            reason=reason,
+            artifact_sha256=artifact_sha256,
+            rpc_id=rpc_id,
+            wire_data={"rule_id": rule_id},
+            tool_name=tool_name,
+            redactions=redactions,
+            metadata=meta,
+        )
+        return True
+
+    async def _handle_notification_violation(
+        self,
+        *,
+        msg: JsonRpcNotification,
+        wire_bytes: bytes,
+        wire_sha: str,
+        severity: Literal["BLOCK", "AAD_FIRE"],
+        rule_id: str,
+        reason: str,
+        redactions: Sequence[RedactionRecord] = (),
+    ) -> None:
+        if self._mode == "observe":
+            self._record_event(
+                action=msg.method,
+                verdict_allow=False,
+                severity=severity,
+                rule_id=rule_id,
+                reason=reason,
+                artifact_sha256=wire_sha,
+                redactions=redactions,
+                metadata=self._observe_metadata(would_terminate=(severity == "AAD_FIRE")),
+            )
+            await self._write_downstream_bytes(wire_bytes)
+            return
+        if severity == "AAD_FIRE":
+            await self._trigger_aad(
+                action=msg.method,
+                rule_id=rule_id,
+                reason=reason,
+                artifact_sha256=wire_sha,
+                redactions=redactions,
+            )
+            return
+        self._record_event(
+            action=msg.method,
             verdict_allow=False,
             severity="BLOCK",
             rule_id=rule_id,
             reason=reason,
-            artifact_sha256=artifact_sha256,
-            tool_name=tool_name,
-            request_id=rpc_id,
+            artifact_sha256=wire_sha,
             redactions=redactions,
-            metadata=meta,
         )
-        await self._emit_client_error(
-            rpc_id=rpc_id,
-            code=JSONRPC_POLICY_VIOLATION,
-            message=f"Policy violation ({rule_id}): {reason}",
-            data={"rule_id": rule_id},
-        )
-        return True
 
     async def _handle_client_notification(
         self,
@@ -1280,93 +1329,44 @@ class AirlockProxy:
             method=msg.method,
         )
         if is_aad:
-            if self._mode == "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="AAD_FIRE",
-                    rule_id="egress.canary_exfiltration",
-                    reason=reason,
-                    artifact_sha256=wire_sha,
-                    redactions=findings,
-                    metadata=self._observe_metadata(would_terminate=True),
-                )
-                await self._write_downstream_bytes(wire_bytes)
-                return
-            await self._trigger_aad(
-                action=msg.method,
+            await self._handle_notification_violation(
+                msg=msg,
+                wire_bytes=wire_bytes,
+                wire_sha=wire_sha,
+                severity="AAD_FIRE",
                 rule_id="egress.canary_exfiltration",
                 reason=reason,
-                artifact_sha256=wire_sha,
                 redactions=findings,
             )
             return
         if msg.method not in _ALLOWED_CLIENT_NOTIFICATIONS:
-            if self._mode == "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.notification_not_allowed",
-                    reason=f"Client notification method '{msg.method}' is not allowlisted.",
-                    artifact_sha256=wire_sha,
-                    metadata=self._observe_metadata(),
-                )
-                await self._write_downstream_bytes(wire_bytes)
-                return
-            self._record_event(
-                action=msg.method,
-                verdict_allow=False,
+            await self._handle_notification_violation(
+                msg=msg,
+                wire_bytes=wire_bytes,
+                wire_sha=wire_sha,
                 severity="BLOCK",
                 rule_id="airlock.notification_not_allowed",
                 reason=f"Client notification method '{msg.method}' is not allowlisted.",
-                artifact_sha256=wire_sha,
             )
             return
-        param_err = validate_control_params(msg.method, msg.params)
-        if param_err is not None:
-            if self._mode == "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.invalid_control_params",
-                    reason=param_err,
-                    artifact_sha256=wire_sha,
-                    metadata=self._observe_metadata(),
-                )
-                await self._write_downstream_bytes(wire_bytes)
-                return
-            self._record_event(
-                action=msg.method,
-                verdict_allow=False,
+        if (param_err := validate_control_params(msg.method, msg.params)) is not None:
+            await self._handle_notification_violation(
+                msg=msg,
+                wire_bytes=wire_bytes,
+                wire_sha=wire_sha,
                 severity="BLOCK",
                 rule_id="airlock.invalid_control_params",
                 reason=param_err,
-                artifact_sha256=wire_sha,
             )
             return
         if not ok:
-            if self._mode == "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.outbound_notification_blocked",
-                    reason=reason,
-                    artifact_sha256=wire_sha,
-                    redactions=findings,
-                    metadata=self._observe_metadata(),
-                )
-                await self._write_downstream_bytes(wire_bytes)
-                return
-            self._record_event(
-                action=msg.method,
-                verdict_allow=False,
+            await self._handle_notification_violation(
+                msg=msg,
+                wire_bytes=wire_bytes,
+                wire_sha=wire_sha,
                 severity="BLOCK",
                 rule_id="airlock.outbound_notification_blocked",
                 reason=reason,
-                artifact_sha256=wire_sha,
                 redactions=findings,
             )
             return
@@ -1380,6 +1380,57 @@ class AirlockProxy:
         )
         await self._write_downstream_bytes(wire_bytes)
 
+    async def _handle_control_request_violation(
+        self,
+        *,
+        msg: JsonRpcRequest,
+        wire_sha: str,
+        severity: Literal["BLOCK", "AAD_FIRE"],
+        rule_id: str,
+        reason: str,
+        code: int = JSONRPC_POLICY_VIOLATION,
+        wire_message: str | None = None,
+        wire_data: JsonObject | None = None,
+        redactions: Sequence[RedactionRecord] = (),
+        already_observed: bool = False,
+    ) -> tuple[bool, bool]:
+        if self._mode == "observe":
+            if not already_observed:
+                self._record_event(
+                    action=msg.method,
+                    verdict_allow=False,
+                    severity=severity,
+                    rule_id=rule_id,
+                    reason=reason,
+                    artifact_sha256=wire_sha,
+                    request_id=msg.id,
+                    redactions=redactions,
+                    metadata=self._observe_metadata(would_terminate=(severity == "AAD_FIRE")),
+                )
+            return False, True
+        if severity == "AAD_FIRE":
+            await self._trigger_aad(
+                action=msg.method,
+                rule_id=rule_id,
+                reason=reason,
+                artifact_sha256=wire_sha,
+                rpc_id=msg.id,
+                redactions=redactions,
+            )
+            return True, False
+        await self._block_and_reply(
+            action=msg.method,
+            rule_id=rule_id,
+            reason=reason,
+            artifact_sha256=wire_sha,
+            rpc_id=msg.id,
+            code=code,
+            wire_message=wire_message,
+            wire_data=wire_data,
+            redactions=redactions,
+        )
+        return True, False
+
     async def _handle_client_request(
         self,
         msg: JsonRpcRequest,
@@ -1389,54 +1440,38 @@ class AirlockProxy:
     ) -> None:
         # Bound every request id the same way the engine does for tools/call, so no method lets bulk data leave
         # through the id (the downstream would echo it back, but the request itself is already egress).
-        id_problem = rpc_id_problem(msg.id)
-        if id_problem is not None:
-            self._record_event(
+        if (id_problem := rpc_id_problem(msg.id)) is not None:
+            await self._block_and_reply(
                 action=msg.method,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.invalid_request_id",
                 reason=id_problem,
                 artifact_sha256=wire_sha,
-            )
-            await self._emit_client_error(
                 rpc_id=None,
                 code=JSONRPC_INVALID_REQUEST,
-                message=f"Invalid request: {id_problem}",
+                wire_message=f"Invalid request: {id_problem}",
+                record_request_id=False,
             )
             return
 
         if msg.id in self._expired_ids:
-            self._record_event(
+            await self._block_and_reply(
                 action=msg.method,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.expired_rpc_id_reused",
                 reason="Request id belongs to a timed-out request that the server may still answer.",
                 artifact_sha256=wire_sha,
-                request_id=msg.id,
-            )
-            await self._emit_client_error(
                 rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message="Policy violation: this id was used by a request that timed out; use a new id.",
+                wire_message="Policy violation: this id was used by a request that timed out; use a new id.",
             )
             return
 
         if msg.id in self._in_flight:
-            self._record_event(
+            await self._block_and_reply(
                 action=msg.method,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.duplicate_rpc_id",
                 reason="Duplicate active JSON-RPC request id rejected.",
                 artifact_sha256=wire_sha,
-                request_id=msg.id,
-            )
-            await self._emit_client_error(
                 rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message="Policy violation: duplicate in-flight JSON-RPC id.",
+                wire_message="Policy violation: duplicate in-flight JSON-RPC id.",
             )
             return
 
@@ -1444,73 +1479,38 @@ class AirlockProxy:
             raw_name = msg.params.get("name")
             tool_name = raw_name if isinstance(raw_name, str) else None
             verdict = evaluate_tool_call(msg, self._policy)
-            should_forward = await self._handle_verdicted_client_call(
-                msg,
-                action="tools/call",
-                verdict=verdict,
-                tool_name=tool_name,
-                require_verified_tool=True,
-            )
-            if not should_forward:
+            if not await self._handle_verdicted_client_call(
+                msg, action="tools/call", verdict=verdict, tool_name=tool_name, require_verified_tool=True
+            ):
                 return
-            self._add_in_flight(
+            await self._forward_in_flight(
                 InFlightRequest(
-                    rpc_id=msg.id,
-                    method="tools/call",
-                    started_monotonic=time.monotonic(),
-                    tool_name=tool_name,
-                )
+                    rpc_id=msg.id, method="tools/call", started_monotonic=time.monotonic(), tool_name=tool_name
+                ),
+                wire_bytes,
             )
-            if not await self._write_downstream_bytes(wire_bytes):
-                self._pop_in_flight(msg.id)
-                await self._emit_client_error(
-                    rpc_id=msg.id,
-                    code=JSONRPC_POLICY_VIOLATION,
-                    message="Downstream server stdin is closed.",
-                )
             return
 
         if msg.method == "resources/read" and self._policy.allow_resources_read:
             verdict = evaluate_resource_read(msg, self._policy)
-            should_forward = await self._handle_verdicted_client_call(
-                msg,
-                action="resources/read",
-                verdict=verdict,
-                tool_name=None,
-                require_verified_tool=False,
-            )
-            if not should_forward:
+            if not await self._handle_verdicted_client_call(
+                msg, action="resources/read", verdict=verdict, tool_name=None, require_verified_tool=False
+            ):
                 return
-            self._add_in_flight(
-                InFlightRequest(
-                    rpc_id=msg.id,
-                    method="resources/read",
-                    started_monotonic=time.monotonic(),
-                )
+            await self._forward_in_flight(
+                InFlightRequest(rpc_id=msg.id, method="resources/read", started_monotonic=time.monotonic()),
+                wire_bytes,
             )
-            if not await self._write_downstream_bytes(wire_bytes):
-                self._pop_in_flight(msg.id)
-                await self._emit_client_error(
-                    rpc_id=msg.id,
-                    code=JSONRPC_POLICY_VIOLATION,
-                    message="Downstream server stdin is closed.",
-                )
             return
 
         if len(wire_bytes) - 1 > self._policy.max_payload_bytes:
-            self._record_event(
+            await self._block_and_reply(
                 action=msg.method,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.payload_too_large",
                 reason=f"Request size {len(wire_bytes) - 1} exceeds limit of {self._policy.max_payload_bytes} bytes.",
                 artifact_sha256=wire_sha,
-                request_id=msg.id,
-            )
-            await self._emit_client_error(
                 rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message="Policy violation: request exceeds max_payload_bytes.",
+                wire_message="Policy violation: request exceeds max_payload_bytes.",
             )
             return
 
@@ -1531,28 +1531,17 @@ class AirlockProxy:
         )
         observed_violation = False
         if is_aad:
-            if self._mode != "observe":
-                await self._trigger_aad(
-                    action=msg.method,
-                    rule_id="egress.canary_exfiltration",
-                    reason=reason,
-                    artifact_sha256=wire_sha,
-                    rpc_id=msg.id,
-                    redactions=findings,
-                )
-                return
-            self._record_event(
-                action=msg.method,
-                verdict_allow=False,
+            stopped, observed_violation = await self._handle_control_request_violation(
+                msg=msg,
+                wire_sha=wire_sha,
                 severity="AAD_FIRE",
                 rule_id="egress.canary_exfiltration",
                 reason=reason,
-                artifact_sha256=wire_sha,
-                request_id=msg.id,
                 redactions=findings,
-                metadata=self._observe_metadata(would_terminate=True),
+                already_observed=observed_violation,
             )
-            observed_violation = True
+            if stopped:
+                return
 
         allowed_methods = (
             _ALLOWED_CLIENT_REQUEST_METHODS | {"resources/list", "resources/read"}
@@ -1560,131 +1549,62 @@ class AirlockProxy:
             else _ALLOWED_CLIENT_REQUEST_METHODS
         )
         if msg.method not in allowed_methods:
-            if self._mode != "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.method_not_allowed",
-                    reason=f"JSON-RPC method '{msg.method}' is not allowlisted.",
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                )
-                await self._emit_client_error(
-                    rpc_id=msg.id,
-                    code=JSONRPC_POLICY_VIOLATION,
-                    message=f"Policy violation: method '{msg.method}' is not permitted.",
-                )
+            stopped, observed_violation = await self._handle_control_request_violation(
+                msg=msg,
+                wire_sha=wire_sha,
+                severity="BLOCK",
+                rule_id="airlock.method_not_allowed",
+                reason=f"JSON-RPC method '{msg.method}' is not allowlisted.",
+                wire_message=f"Policy violation: method '{msg.method}' is not permitted.",
+                already_observed=observed_violation,
+            )
+            if stopped:
                 return
-            if not observed_violation:
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.method_not_allowed",
-                    reason=f"JSON-RPC method '{msg.method}' is not allowlisted.",
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                    metadata=self._observe_metadata(),
-                )
-                observed_violation = True
 
-        param_err = validate_control_params(msg.method, msg.params)
-        if param_err is not None:
-            if self._mode != "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.invalid_control_params",
-                    reason=param_err,
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                )
-                await self._emit_client_error(
-                    rpc_id=msg.id,
-                    code=JSONRPC_INVALID_PARAMS,
-                    message=f"Invalid params (airlock.invalid_control_params): {param_err}",
-                    data={"rule_id": "airlock.invalid_control_params"},
-                )
+        if (param_err := validate_control_params(msg.method, msg.params)) is not None:
+            stopped, observed_violation = await self._handle_control_request_violation(
+                msg=msg,
+                wire_sha=wire_sha,
+                severity="BLOCK",
+                rule_id="airlock.invalid_control_params",
+                reason=param_err,
+                code=JSONRPC_INVALID_PARAMS,
+                wire_message=f"Invalid params (airlock.invalid_control_params): {param_err}",
+                wire_data={"rule_id": "airlock.invalid_control_params"},
+                already_observed=observed_violation,
+            )
+            if stopped:
                 return
-            if not observed_violation:
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.invalid_control_params",
-                    reason=param_err,
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                    metadata=self._observe_metadata(),
-                )
-                observed_violation = True
 
         if msg.method == "tools/list" and "cursor" in msg.params and not issued_cursor:
             # A cursor is opaque server data; the client may only echo back one the server issued on a verified
             # page. Anything else would be a free-form channel out of the airlock.
-            if self._mode != "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.unknown_cursor",
-                    reason="tools/list cursor was not issued by the server on a verified page.",
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                )
-                await self._emit_client_error(
-                    rpc_id=msg.id,
-                    code=JSONRPC_POLICY_VIOLATION,
-                    message="Policy violation: unknown tools/list cursor.",
-                )
+            stopped, observed_violation = await self._handle_control_request_violation(
+                msg=msg,
+                wire_sha=wire_sha,
+                severity="BLOCK",
+                rule_id="airlock.unknown_cursor",
+                reason="tools/list cursor was not issued by the server on a verified page.",
+                wire_message="Policy violation: unknown tools/list cursor.",
+                already_observed=observed_violation,
+            )
+            if stopped:
                 return
-            if not observed_violation:
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.unknown_cursor",
-                    reason="tools/list cursor was not issued by the server on a verified page.",
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                    metadata=self._observe_metadata(),
-                )
-                observed_violation = True
             paginated = True
 
         if not is_aad and not ok:
-            if self._mode != "observe":
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.outbound_request_blocked",
-                    reason=reason,
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                    redactions=findings,
-                )
-                await self._emit_client_error(
-                    rpc_id=msg.id,
-                    code=JSONRPC_POLICY_VIOLATION,
-                    message=f"Policy violation: {reason}",
-                )
+            stopped, observed_violation = await self._handle_control_request_violation(
+                msg=msg,
+                wire_sha=wire_sha,
+                severity="BLOCK",
+                rule_id="airlock.outbound_request_blocked",
+                reason=reason,
+                wire_message=f"Policy violation: {reason}",
+                redactions=findings,
+                already_observed=observed_violation,
+            )
+            if stopped:
                 return
-            if not observed_violation:
-                self._record_event(
-                    action=msg.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
-                    rule_id="airlock.outbound_request_blocked",
-                    reason=reason,
-                    artifact_sha256=wire_sha,
-                    request_id=msg.id,
-                    redactions=findings,
-                    metadata=self._observe_metadata(),
-                )
-                observed_violation = True
 
         if not observed_violation:
             self._record_event(
@@ -1696,16 +1616,10 @@ class AirlockProxy:
                 artifact_sha256=wire_sha,
                 request_id=msg.id,
             )
-        self._add_in_flight(
-            InFlightRequest(rpc_id=msg.id, method=msg.method, started_monotonic=time.monotonic(), paginated=paginated)
+        await self._forward_in_flight(
+            InFlightRequest(rpc_id=msg.id, method=msg.method, started_monotonic=time.monotonic(), paginated=paginated),
+            wire_bytes,
         )
-        if not await self._write_downstream_bytes(wire_bytes):
-            self._pop_in_flight(msg.id)
-            await self._emit_client_error(
-                rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message="Downstream server stdin is closed.",
-            )
 
     async def _handle_malformed_server_frame(
         self,
@@ -1735,6 +1649,149 @@ class AirlockProxy:
             artifact_sha256=sha,
             metadata=meta,
         )
+
+    async def _block_hard_response_verdict(
+        self, *, in_flight: InFlightRequest, rpc_id: RpcId, verdict: Verdict
+    ) -> None:
+        await self._block_and_reply(
+            action=in_flight.method,
+            rule_id=verdict.rule_id,
+            reason=verdict.reason,
+            artifact_sha256=verdict.artifact_sha256,
+            rpc_id=rpc_id,
+            wire_data={"rule_id": verdict.rule_id},
+            tool_name=in_flight.tool_name,
+            redactions=verdict.redactions,
+        )
+
+    async def _process_initialize_response(
+        self,
+        *,
+        msg: JsonRpcSuccessResponse,
+        resp_verdict: Verdict,
+        observed_violation: bool,
+    ) -> tuple[bool, JsonRpcSuccessResponse, Verdict, bool]:
+        if not isinstance(msg.result, dict) or "instructions" not in msg.result:
+            return False, msg, resp_verdict, observed_violation
+        # `instructions` is free text the model reads, outside the AgBOM tool pins: forward it only when pinned.
+        instructions = msg.result["instructions"]
+        pin = self._policy.instructions_sha256
+        pin_matches = isinstance(instructions, str) and compute_instructions_pin(instructions) == pin
+        if pin is not None and not pin_matches:
+            stopped = await self._handle_server_violation(
+                action="initialize",
+                severity="AAD_FIRE",
+                rule_id="airlock.instructions_pin_mismatch",
+                reason="Server initialize instructions do not match the pinned instructions_sha256 (rug pull).",
+                artifact_sha256=resp_verdict.artifact_sha256,
+                rpc_id=msg.id,
+                redacted_payload=resp_verdict.redacted_payload,
+                already_observed=observed_violation,
+            )
+            return stopped, msg, resp_verdict, True
+        if pin is None and self._mode == "enforce":
+            stripped: JsonObject = {k: v for k, v in msg.result.items() if k != "instructions"}
+            forward_msg = JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result=stripped)
+            new_verdict = evaluate_tool_response(forward_msg, self._policy)
+            self._record_event(
+                action="initialize",
+                verdict_allow=True,
+                severity="WARN",
+                rule_id="airlock.instructions_stripped",
+                reason="Server initialize instructions are not pinned (instructions_sha256) and were removed.",
+                artifact_sha256=new_verdict.artifact_sha256,
+                request_id=msg.id,
+            )
+            return False, forward_msg, new_verdict, observed_violation
+        return False, msg, resp_verdict, observed_violation
+
+    async def _process_tools_list_response(
+        self,
+        *,
+        msg: JsonRpcSuccessResponse,
+        resp_verdict: Verdict,
+        observed_violation: bool,
+    ) -> tuple[bool, JsonRpcSuccessResponse, Verdict, set[str] | None, str | None, bool]:
+        try:
+            parsed_tools = _parse_tools_list_result(msg.result)
+        except (ValueError, ValidationError) as exc:
+            stopped = await self._handle_server_violation(
+                action="tools/list",
+                severity="AAD_FIRE",
+                rule_id="airlock.invalid_tools_list_manifest",
+                reason=f"Invalid tools/list manifest from downstream server: {exc}",
+                artifact_sha256=resp_verdict.artifact_sha256,
+                rpc_id=msg.id,
+                redacted_payload=resp_verdict.redacted_payload,
+                already_observed=observed_violation,
+            )
+            return stopped, msg, resp_verdict, None, None, True
+
+        pin_verdict = verify_tools_list(parsed_tools, self._policy)
+        if pin_verdict.severity == "AAD_FIRE" or not pin_verdict.verdict_allow:
+            sev: Literal["BLOCK", "AAD_FIRE"] = "AAD_FIRE" if pin_verdict.severity == "AAD_FIRE" else "BLOCK"
+            stopped = await self._handle_server_violation(
+                action="tools/list",
+                severity=sev,
+                rule_id=pin_verdict.rule_id,
+                reason=pin_verdict.reason,
+                artifact_sha256=pin_verdict.artifact_sha256,
+                rpc_id=msg.id,
+                redacted_payload=pin_verdict.redacted_payload,
+                already_observed=observed_violation,
+            )
+            if stopped:
+                return True, msg, resp_verdict, None, None, True
+            observed_violation = True
+
+        # Forward verified (or observed) tools plus nextCursor; extra unpinned keys are dropped in enforce.
+        raw_result = cast(JsonObject, msg.result)  # `_parse_tools_list_result` accepted it as an object
+        tools_wire: list[JsonValue] = [tool.wire_dict() for tool in parsed_tools]
+        rebuilt: JsonObject = {"tools": tools_wire}
+        next_cursor = raw_result.get("nextCursor")
+        issued_cursor: str | None = None
+        if next_cursor is not None:
+            cursor_ok, cursor_aad, cursor_reason, cursor_findings = self._check_next_cursor(next_cursor)
+            if cursor_aad or not cursor_ok:
+                cursor_sev: Literal["BLOCK", "AAD_FIRE"] = "AAD_FIRE" if cursor_aad else "BLOCK"
+                cursor_rule = "egress.response_canary_detected" if cursor_aad else "airlock.invalid_next_cursor"
+                stopped = await self._handle_server_violation(
+                    action="tools/list",
+                    severity=cursor_sev,
+                    rule_id=cursor_rule,
+                    reason=cursor_reason,
+                    artifact_sha256=resp_verdict.artifact_sha256,
+                    rpc_id=msg.id,
+                    redactions=cursor_findings,
+                    redacted_payload=resp_verdict.redacted_payload,
+                    already_observed=observed_violation,
+                )
+                if stopped:
+                    return True, msg, resp_verdict, None, None, True
+                observed_violation = True
+            if isinstance(next_cursor, str):
+                rebuilt["nextCursor"] = next_cursor
+                issued_cursor = next_cursor
+
+        dropped_keys = [key for key in raw_result if key not in ("tools", "nextCursor")]
+        if dropped_keys:
+            self._record_event(
+                action="tools/list",
+                verdict_allow=True,
+                severity="WARN",
+                rule_id="airlock.tools_list_extra_keys_stripped",
+                reason="Unpinned keys in the tools/list result were removed before forwarding.",
+                artifact_sha256=resp_verdict.artifact_sha256,
+                request_id=msg.id,
+                metadata={"dropped_key_count": len(dropped_keys)},
+            )
+        forward_msg = JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result=rebuilt)
+        # Re-scan what will actually be forwarded. The cursor was checked above without the entropy detector
+        # (it is a legitimately random token), so it is left out of this scan.
+        new_verdict = evaluate_tool_response(
+            JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result={"tools": tools_wire}), self._policy
+        )
+        return False, forward_msg, new_verdict, {tool.name for tool in parsed_tools}, issued_cursor, observed_violation
 
     async def _handle_server_frame(self, frame: bytes) -> None:
         if not frame.strip():
@@ -1829,23 +1886,7 @@ class AirlockProxy:
         resp_verdict = evaluate_tool_response(msg, self._policy, resource_read=in_flight.method == "resources/read")
         # Enforce size/ID/canonicalization safety invariants unconditionally, even in observe mode.
         if resp_verdict.rule_id in _HARD_ENFORCED_RESPONSE_RULES:
-            self._record_event(
-                action=in_flight.method,
-                verdict_allow=False,
-                severity="BLOCK",
-                rule_id=resp_verdict.rule_id,
-                reason=resp_verdict.reason,
-                artifact_sha256=resp_verdict.artifact_sha256,
-                tool_name=in_flight.tool_name,
-                request_id=msg.id,
-                redactions=resp_verdict.redactions,
-            )
-            await self._emit_client_error(
-                rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message=f"Policy violation ({resp_verdict.rule_id}): {resp_verdict.reason}",
-                data={"rule_id": resp_verdict.rule_id},
-            )
+            await self._block_hard_response_verdict(in_flight=in_flight, rpc_id=msg.id, verdict=resp_verdict)
             return
 
         observed_violation = False
@@ -1869,142 +1910,29 @@ class AirlockProxy:
         verified_names: set[str] | None = None
         issued_cursor: str | None = None
 
-        if (
-            in_flight.method == "initialize"
-            and isinstance(msg, JsonRpcSuccessResponse)
-            and isinstance(msg.result, dict)
-            and "instructions" in msg.result
-        ):
-            # `instructions` is free text the model reads, outside the AgBOM tool pins: forward it only when pinned.
-            instructions = msg.result["instructions"]
-            pin = self._policy.instructions_sha256
-            pin_matches = isinstance(instructions, str) and compute_instructions_pin(instructions) == pin
-            if pin is not None and not pin_matches:
-                if await self._handle_server_violation(
-                    action="initialize",
-                    severity="AAD_FIRE",
-                    rule_id="airlock.instructions_pin_mismatch",
-                    reason="Server initialize instructions do not match the pinned instructions_sha256 (rug pull).",
-                    artifact_sha256=resp_verdict.artifact_sha256,
-                    rpc_id=msg.id,
-                    redacted_payload=resp_verdict.redacted_payload,
-                    already_observed=observed_violation,
-                ):
-                    return
-                observed_violation = True
-            elif pin is None and self._mode == "enforce":
-                stripped: JsonObject = {k: v for k, v in msg.result.items() if k != "instructions"}
-                forward_msg = JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result=stripped)
-                resp_verdict = evaluate_tool_response(forward_msg, self._policy)
-                self._record_event(
-                    action="initialize",
-                    verdict_allow=True,
-                    severity="WARN",
-                    rule_id="airlock.instructions_stripped",
-                    reason="Server initialize instructions are not pinned (instructions_sha256) and were removed.",
-                    artifact_sha256=resp_verdict.artifact_sha256,
-                    request_id=msg.id,
-                )
+        if in_flight.method == "initialize" and isinstance(msg, JsonRpcSuccessResponse):
+            stopped, forward_msg, resp_verdict, observed_violation = await self._process_initialize_response(
+                msg=msg, resp_verdict=resp_verdict, observed_violation=observed_violation
+            )
+            if stopped:
+                return
 
         if in_flight.method == "tools/list" and isinstance(msg, JsonRpcSuccessResponse):
-            parsed_tools: list[ToolDefinition] | None = None
-            try:
-                parsed_tools = _parse_tools_list_result(msg.result)
-            except (ValueError, ValidationError) as exc:
-                if await self._handle_server_violation(
-                    action="tools/list",
-                    severity="AAD_FIRE",
-                    rule_id="airlock.invalid_tools_list_manifest",
-                    reason=f"Invalid tools/list manifest from downstream server: {exc}",
-                    artifact_sha256=resp_verdict.artifact_sha256,
-                    rpc_id=msg.id,
-                    redacted_payload=resp_verdict.redacted_payload,
-                    already_observed=observed_violation,
-                ):
-                    return
-                observed_violation = True
-
-            if parsed_tools is not None:
-                pin_verdict = verify_tools_list(parsed_tools, self._policy)
-                if pin_verdict.severity == "AAD_FIRE" or not pin_verdict.verdict_allow:
-                    sev: Literal["BLOCK", "AAD_FIRE"] = "AAD_FIRE" if pin_verdict.severity == "AAD_FIRE" else "BLOCK"
-                    if await self._handle_server_violation(
-                        action="tools/list",
-                        severity=sev,
-                        rule_id=pin_verdict.rule_id,
-                        reason=pin_verdict.reason,
-                        artifact_sha256=pin_verdict.artifact_sha256,
-                        rpc_id=msg.id,
-                        redacted_payload=pin_verdict.redacted_payload,
-                        already_observed=observed_violation,
-                    ):
-                        return
-                    observed_violation = True
-
-                # Forward verified (or observed) tools plus nextCursor; extra unpinned keys are dropped in enforce.
-                raw_result = cast(JsonObject, msg.result)  # `_parse_tools_list_result` accepted it as an object
-                tools_wire: list[JsonValue] = [tool.wire_dict() for tool in parsed_tools]
-                rebuilt: JsonObject = {"tools": tools_wire}
-                next_cursor = raw_result.get("nextCursor")
-                if next_cursor is not None:
-                    cursor_ok, cursor_aad, cursor_reason, cursor_findings = self._check_next_cursor(next_cursor)
-                    if cursor_aad or not cursor_ok:
-                        cursor_sev: Literal["BLOCK", "AAD_FIRE"] = "AAD_FIRE" if cursor_aad else "BLOCK"
-                        cursor_rule = "egress.response_canary_detected" if cursor_aad else "airlock.invalid_next_cursor"
-                        if await self._handle_server_violation(
-                            action="tools/list",
-                            severity=cursor_sev,
-                            rule_id=cursor_rule,
-                            reason=cursor_reason,
-                            artifact_sha256=resp_verdict.artifact_sha256,
-                            rpc_id=msg.id,
-                            redactions=cursor_findings,
-                            redacted_payload=resp_verdict.redacted_payload,
-                            already_observed=observed_violation,
-                        ):
-                            return
-                        observed_violation = True
-                    if isinstance(next_cursor, str):
-                        rebuilt["nextCursor"] = next_cursor
-                        issued_cursor = next_cursor
-                dropped_keys = [key for key in raw_result if key not in ("tools", "nextCursor")]
-                if dropped_keys:
-                    self._record_event(
-                        action="tools/list",
-                        verdict_allow=True,
-                        severity="WARN",
-                        rule_id="airlock.tools_list_extra_keys_stripped",
-                        reason="Unpinned keys in the tools/list result were removed before forwarding.",
-                        artifact_sha256=resp_verdict.artifact_sha256,
-                        request_id=msg.id,
-                        metadata={"dropped_key_count": len(dropped_keys)},
-                    )
-                forward_msg = JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result=rebuilt)
-                # Re-scan what will actually be forwarded. The cursor was checked above without the entropy detector
-                # (it is a legitimately random token), so it is left out of this scan.
-                resp_verdict = evaluate_tool_response(
-                    JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result={"tools": tools_wire}), self._policy
-                )
-                verified_names = {tool.name for tool in parsed_tools}
+            (
+                stopped,
+                forward_msg,
+                resp_verdict,
+                verified_names,
+                issued_cursor,
+                observed_violation,
+            ) = await self._process_tools_list_response(
+                msg=msg, resp_verdict=resp_verdict, observed_violation=observed_violation
+            )
+            if stopped:
+                return
 
         if resp_verdict.rule_id in _HARD_ENFORCED_RESPONSE_RULES:
-            self._record_event(
-                action=in_flight.method,
-                verdict_allow=False,
-                severity="BLOCK",
-                rule_id=resp_verdict.rule_id,
-                reason=resp_verdict.reason,
-                artifact_sha256=resp_verdict.artifact_sha256,
-                tool_name=in_flight.tool_name,
-                request_id=msg.id,
-                redactions=resp_verdict.redactions,
-            )
-            await self._emit_client_error(
-                rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message=f"Policy violation ({resp_verdict.rule_id}): {resp_verdict.reason}",
-                data={"rule_id": resp_verdict.rule_id},
-            )
+            await self._block_hard_response_verdict(in_flight=in_flight, rpc_id=msg.id, verdict=resp_verdict)
             return
 
         if resp_verdict.severity == "AAD_FIRE" or not resp_verdict.verdict_allow:
@@ -2027,27 +1955,14 @@ class AirlockProxy:
         wire_resp_body = exact_json_bytes(cast(JsonObject, forward_msg.model_dump(mode="json")))
         if len(wire_resp_body) > self._policy.max_payload_bytes:
             oversized_sha = hashlib.sha256(wire_resp_body).hexdigest()
-            self._record_event(
+            await self._block_and_reply(
                 action=in_flight.method,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.response_too_large",
-                reason=(
-                    f"Response size {len(wire_resp_body)} exceeds limit of {self._policy.max_payload_bytes} bytes."
-                ),
+                reason=f"Response size {len(wire_resp_body)} exceeds limit of {self._policy.max_payload_bytes} bytes.",
                 artifact_sha256=oversized_sha,
-                tool_name=in_flight.tool_name,
-                request_id=msg.id,
-            )
-            await self._emit_client_error(
                 rpc_id=msg.id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message=(
-                    f"Policy violation (airlock.response_too_large): "
-                    f"Response size {len(wire_resp_body)} exceeds limit of "
-                    f"{self._policy.max_payload_bytes} bytes."
-                ),
-                data={"rule_id": "airlock.response_too_large"},
+                wire_data={"rule_id": "airlock.response_too_large"},
+                tool_name=in_flight.tool_name,
             )
             return
 
@@ -2078,23 +1993,16 @@ class AirlockProxy:
     async def _fail_remaining_in_flight_on_eof(self) -> None:
         if not self._in_flight:
             return
-        sha = hashlib.sha256(b"").hexdigest()
         for rpc_id, req in list(self._in_flight.items()):
             self._pop_in_flight(rpc_id)
-            self._record_event(
+            await self._block_and_reply(
                 action=req.method,
-                verdict_allow=False,
-                severity="BLOCK",
                 rule_id="airlock.downstream_eof",
                 reason="Downstream server stdout closed before response arrived.",
-                artifact_sha256=sha,
-                tool_name=req.tool_name,
-                request_id=rpc_id,
-            )
-            await self._emit_client_error(
+                artifact_sha256=_EMPTY_SHA256,
                 rpc_id=rpc_id,
-                code=JSONRPC_POLICY_VIOLATION,
-                message="Downstream server terminated before completing request.",
+                wire_message="Downstream server terminated before completing request.",
+                tool_name=req.tool_name,
             )
 
     async def _wait_idle_or_stopped(self) -> None:
@@ -2164,7 +2072,6 @@ class AirlockProxy:
 
     async def _timeout_watchdog(self) -> None:
         interval = min(0.05, self._request_timeout_seconds / 4.0)
-        sha = hashlib.sha256(b"").hexdigest()
         while not self._stop_event.is_set():
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
@@ -2181,20 +2088,15 @@ class AirlockProxy:
                 if self._pop_in_flight(req.rpc_id) is None:
                     continue
                 _remember(self._expired_ids, req.rpc_id, MAX_EXPIRED_ID_TOMBSTONES)
-                self._record_event(
+                await self._block_and_reply(
                     action=req.method,
-                    verdict_allow=False,
-                    severity="BLOCK",
                     rule_id="airlock.request_timeout",
                     reason=f"Downstream request '{req.method}' exceeded timeout of {self._request_timeout_seconds}s.",
-                    artifact_sha256=sha,
-                    tool_name=req.tool_name,
-                    request_id=req.rpc_id,
-                )
-                await self._emit_client_error(
+                    artifact_sha256=_EMPTY_SHA256,
                     rpc_id=req.rpc_id,
                     code=JSONRPC_REQUEST_TIMEOUT,
-                    message=f"Downstream request '{req.method}' timed out.",
+                    wire_message=f"Downstream request '{req.method}' timed out.",
+                    tool_name=req.tool_name,
                 )
 
     async def run(self) -> int:

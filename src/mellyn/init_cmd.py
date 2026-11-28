@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from mellyn.core.audit import is_link_or_junction as _is_link_or_junction
 from mellyn.credentials import DIGEST_ENV, PEPPER_ENV, CredentialConfig, Role, key_digest
 from mellyn.egress_proxy import generate_squid_config, validate_egress_domain
 from mellyn.gateway_config import load_gateway_config
@@ -159,13 +160,7 @@ def render_env_file(
     return "\n".join(lines)
 
 
-def render_starter_policy(
-    presets: Sequence[str],
-    *,
-    extra_domains: Sequence[str] = (),
-) -> str:
-    """Render and validate a starter `mellyn-policy.toml` from curated SMB presets."""
-    profiles = _resolve_presets(presets)
+def _collect_starter_domains(profiles: Sequence[ServerPresetProfile], extra_domains: Sequence[str]) -> list[str]:
     domains: list[str] = []
     seen_domains: set[str] = set()
     for prof in profiles:
@@ -182,6 +177,17 @@ def render_starter_policy(
         if norm not in seen_domains:
             seen_domains.add(norm)
             domains.append(norm)
+    return domains
+
+
+def render_starter_policy(
+    presets: Sequence[str],
+    *,
+    extra_domains: Sequence[str] = (),
+) -> str:
+    """Render and validate a starter `mellyn-policy.toml` from curated SMB presets."""
+    profiles = _resolve_presets(presets)
+    domains = _collect_starter_domains(profiles, extra_domains)
 
     allowed_servers = [prof.default_server_name for prof in profiles]
     trusted_servers = [prof.default_server_name for prof in profiles if prof.trusted]
@@ -263,10 +269,6 @@ def render_starter_gateway(
     return "\n".join(lines)
 
 
-def _is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
-
-
 def _sanitize_env_value(raw: str, label: str) -> str:
     if any(ch in raw for ch in ("\r", "\n", "\x00")):
         raise InitError(f"{label} must not contain newline or NUL characters.")
@@ -303,10 +305,6 @@ def _write_atomic_text(path: Path, content: str, *, private: bool = False) -> No
             os.close(fd)
         tmp.unlink(missing_ok=True)
         raise InitError(f"Could not write '{path}': {exc}") from exc
-
-
-def _write_private_text(path: Path, content: str) -> None:
-    _write_atomic_text(path, content, private=True)
 
 
 def init_workspace(
@@ -358,7 +356,7 @@ def init_workspace(
         policy_filename=UNIFIED_CONFIG_FILENAME if unified else POLICY_FILENAME,
         gateway_filename=UNIFIED_CONFIG_FILENAME if unified else GATEWAY_FILENAME,
     )
-    _write_private_text(env_path, env_text)
+    _write_atomic_text(env_path, env_text, private=True)
 
     if unified:
         unified_text = render_unified_config(presets, extra_domains=extra_domains, canary_tokens=canary_tokens)

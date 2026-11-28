@@ -19,7 +19,7 @@ import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import unquote, urlparse
 
 from pydantic import ValidationError
@@ -107,6 +107,36 @@ def _safe_artifact_sha256(obj: JsonValue) -> str:
         return hashlib.sha256(repr(obj).encode("utf-8", errors="replace")).hexdigest()
 
 
+def _deny(
+    *,
+    severity: Literal["BLOCK", "AAD_FIRE"],
+    rule_id: str,
+    reason: str,
+    artifact_sha256: str,
+    redactions: list[RedactionRecord] | None = None,
+    redacted_payload: JsonValue = None,
+) -> Verdict:
+    return Verdict(
+        verdict_allow=False,
+        severity=severity,
+        rule_id=rule_id,
+        reason=reason,
+        artifact_sha256=artifact_sha256,
+        redactions=redactions or [],
+        redacted_payload=redacted_payload,
+    )
+
+
+def _scan_with_policy(payload: JsonValue, policy: AirlockPolicy) -> EgressScanResult:
+    return scan_payload(
+        payload,
+        canary_tokens=policy.canary_tokens,
+        blocked_patterns=policy.blocked_patterns,
+        entropy_threshold=policy.entropy_threshold,
+        min_entropy_length=policy.min_entropy_length,
+    )
+
+
 def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) -> Verdict:
     """
     Verify downstream MCP `tools/list` definitions against pinned SHA-256 AgBOM hashes.
@@ -120,8 +150,7 @@ def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) ->
     try:
         artifact_sha256 = sha256_exact(raw_manifest)
     except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="AAD_FIRE",
             rule_id="airlock.manifest_canonicalization_error",
             reason=f"Tool manifest is not strict JSON: {exc}",
@@ -129,8 +158,7 @@ def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) ->
         )
 
     if has_invisible_unicode(raw_manifest):
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="AAD_FIRE",
             rule_id="airlock.invisible_unicode_injection",
             reason="Invisible Unicode format/tag characters detected in downstream tool definition.",
@@ -138,8 +166,7 @@ def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) ->
         )
 
     if not policy.agbom_pins and policy.manifest_sha256 is None:
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="BLOCK",
             rule_id="airlock.missing_agbom_pin",
             reason="AirlockPolicy does not pin any AgBOM tool or manifest digests (fail-closed).",
@@ -147,8 +174,7 @@ def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) ->
         )
 
     if policy.manifest_sha256 is not None and artifact_sha256 != policy.manifest_sha256:
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="AAD_FIRE",
             rule_id="airlock.agbom_manifest_mismatch",
             reason="Downstream tools/list manifest SHA-256 does not match pinned AgBOM digest.",
@@ -159,17 +185,14 @@ def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) ->
         for tool in tools:
             pinned_hash = policy.agbom_pins.get(tool.name)
             if pinned_hash is None:
-                return Verdict(
-                    verdict_allow=False,
+                return _deny(
                     severity="AAD_FIRE",
                     rule_id="airlock.agbom_unpinned_tool",
                     reason=f"Downstream tool '{tool.name}' has no pinned AgBOM digest.",
                     artifact_sha256=artifact_sha256,
                 )
-            actual_hash = compute_tool_pin(tool)
-            if actual_hash != pinned_hash:
-                return Verdict(
-                    verdict_allow=False,
+            if compute_tool_pin(tool) != pinned_hash:
+                return _deny(
                     severity="AAD_FIRE",
                     rule_id="airlock.agbom_pin_mismatch",
                     reason=f"AgBOM SHA-256 mismatch for tool '{tool.name}' (possible rug pull).",
@@ -191,6 +214,28 @@ def _has_trailing_space_or_dot_segment(normalized_posix: str) -> bool:
     return any(part not in ("", ".", "..") and part != part.rstrip(" .") for part in normalized_posix.split("/"))
 
 
+def _check_lexical_hygiene_pre(raw: str, *, label: str) -> str | None:
+    if raw != raw.strip():
+        return f"{label} must not have leading or trailing whitespace."
+    if _CONTROL_CHARS_RE.search(raw) or has_invisible_unicode(raw):
+        return f"{label} contains control or invisible Unicode characters."
+    if normalize_str(raw) != raw:
+        return f"{label} is not in Unicode NFKC normal form."
+    return None
+
+
+def _check_lexical_hygiene_norm(normalized_raw: str, *, decoded_uri: bool) -> str | None:
+    comp_prefix = "Decoded file: URI path component" if decoded_uri else "Path component"
+    if _has_trailing_space_or_dot_segment(normalized_raw):
+        return f"{comp_prefix} must not end with a space or trailing dot."
+    if normalized_raw.startswith("~"):
+        return "Home-directory tilde paths are forbidden."
+    if _WINDOWS_DRIVE_RELATIVE_RE.match(normalized_raw):
+        prefix = "Decoded file: URI drive-relative Windows path" if decoded_uri else "Drive-relative Windows path"
+        return f"{prefix} is forbidden."
+    return None
+
+
 def _check_lexical_path_containment(
     raw_path: str,
     *,
@@ -204,20 +249,12 @@ def _check_lexical_path_containment(
     """
     if not raw_path.strip():
         return False, "Empty path argument is forbidden."
-    if raw_path != raw_path.strip():
-        return False, "Path argument must not have leading or trailing whitespace."
-    if _CONTROL_CHARS_RE.search(raw_path) or has_invisible_unicode(raw_path):
-        return False, "Path argument contains control or invisible Unicode characters."
-    if normalize_str(raw_path) != raw_path:
-        return False, "Path argument is not in Unicode NFKC normal form."
+    if err := _check_lexical_hygiene_pre(raw_path, label="Path argument"):
+        return False, err
 
     normalized_raw = raw_path.replace("\\", "/")
-    if _has_trailing_space_or_dot_segment(normalized_raw):
-        return False, "Path component must not end with a space or trailing dot."
-    if normalized_raw.startswith("~"):
-        return False, "Home-directory tilde paths are forbidden."
-    if _WINDOWS_DRIVE_RELATIVE_RE.match(normalized_raw):
-        return False, "Drive-relative Windows path is forbidden."
+    if err := _check_lexical_hygiene_norm(normalized_raw, decoded_uri=False):
+        return False, err
 
     scheme = _uri_scheme(normalized_raw)
     if scheme is not None:
@@ -229,24 +266,16 @@ def _check_lexical_path_containment(
         if parsed.query or parsed.fragment or "?" in normalized_raw or "#" in normalized_raw:
             return False, "file: URI must not contain query or fragment components."
         normalized_raw = unquote(parsed.path)
-        if normalized_raw != normalized_raw.strip():
-            return False, "Decoded file: URI path must not have leading or trailing whitespace."
-        if _CONTROL_CHARS_RE.search(normalized_raw) or has_invisible_unicode(normalized_raw):
-            return False, "Decoded file: URI path contains control or invisible Unicode characters."
-        if normalize_str(normalized_raw) != normalized_raw:
-            return False, "Decoded file: URI path is not in Unicode NFKC normal form."
+        if err := _check_lexical_hygiene_pre(normalized_raw, label="Decoded file: URI path"):
+            return False, err
         # Strip leading slash before Windows drive letters (`file:///C:/...`)
         if _WINDOWS_DRIVE_URI_PATH_RE.match(normalized_raw):
             normalized_raw = normalized_raw[1:]
         if not normalized_raw:
             return False, "file: URI has no path."
         normalized_raw = normalized_raw.replace("\\", "/")
-        if _has_trailing_space_or_dot_segment(normalized_raw):
-            return False, "Decoded file: URI path component must not end with a space or trailing dot."
-        if normalized_raw.startswith("~"):
-            return False, "Home-directory tilde paths are forbidden."
-        if _WINDOWS_DRIVE_RELATIVE_RE.match(normalized_raw):
-            return False, "Decoded file: URI drive-relative Windows path is forbidden."
+        if err := _check_lexical_hygiene_norm(normalized_raw, decoded_uri=True):
+            return False, err
 
     candidate = Path(normalized_raw)
     matched_any_root = False
@@ -532,6 +561,63 @@ def scan_rpc_id(request_id: int | str | None, policy: AirlockPolicy) -> EgressSc
     return scan_opaque_token(request_id, policy, field_path="$.id")
 
 
+def _encode_exact_or_deny(
+    raw_obj: JsonObject, *, kind: Literal["request", "response"]
+) -> tuple[bytes | None, str, Verdict | None]:
+    label = kind.capitalize()
+    try:
+        raw_bytes = exact_json_bytes(raw_obj)
+    except (TypeError, ValueError) as exc:
+        return (
+            None,
+            "",
+            _deny(
+                severity="BLOCK",
+                rule_id=f"airlock.{kind}_canonicalization_error",
+                reason=f"{label} is not strict JSON: {exc}",
+                artifact_sha256=_safe_artifact_sha256(raw_obj),
+            ),
+        )
+    return raw_bytes, hashlib.sha256(raw_bytes).hexdigest(), None
+
+
+def _check_size_id_and_canonical(
+    raw_obj: JsonObject,
+    *,
+    raw_bytes: bytes,
+    artifact_sha256: str,
+    rpc_id: int | str | None,
+    max_bytes: int,
+    kind: Literal["request", "response"],
+) -> Verdict | None:
+    label = kind.capitalize()
+    if len(raw_bytes) > max_bytes:
+        return _deny(
+            severity="BLOCK",
+            rule_id="airlock.payload_too_large" if kind == "request" else "airlock.response_too_large",
+            reason=f"{label} size {len(raw_bytes)} exceeds limit of {max_bytes} bytes.",
+            artifact_sha256=artifact_sha256,
+        )
+    id_problem = rpc_id_problem(rpc_id)
+    if id_problem is not None:
+        return _deny(
+            severity="BLOCK",
+            rule_id=f"airlock.invalid_{kind}_id",
+            reason=id_problem,
+            artifact_sha256=artifact_sha256,
+        )
+    try:
+        canonical_json_bytes(raw_obj)  # rejects keys that collide after NFKC normalization
+    except (TypeError, ValueError) as exc:
+        return _deny(
+            severity="BLOCK",
+            rule_id=f"airlock.{kind}_canonicalization_error",
+            reason=f"{label} failed canonical normalization: {exc}",
+            artifact_sha256=artifact_sha256,
+        )
+    return None
+
+
 def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdict:
     """
     Pure fail-closed evaluation of an outbound MCP `tools/call` request:
@@ -542,21 +628,12 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
          containment, regex argument rules, and egress secret/blocked-pattern policies (`BLOCK`).
     """
     raw_req: JsonObject = cast(JsonObject, request.model_dump(mode="json"))
-    try:
-        raw_bytes = exact_json_bytes(raw_req)
-    except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.request_canonicalization_error",
-            reason=f"Request is not strict JSON: {exc}",
-            artifact_sha256=_safe_artifact_sha256(raw_req),
-        )
-    artifact_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw_bytes, artifact_sha256, deny_verdict = _encode_exact_or_deny(raw_req, kind="request")
+    if deny_verdict is not None or raw_bytes is None:
+        return deny_verdict  # type: ignore[return-value]
 
     if request.method != "tools/call":
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="BLOCK",
             rule_id="airlock.unsupported_method",
             reason=f"Expected method 'tools/call', got '{request.method}'.",
@@ -566,8 +643,7 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
     try:
         call_params = ToolCallParams.model_validate(request.params)
     except ValidationError as exc:
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="BLOCK",
             rule_id="airlock.invalid_tool_call_params",
             reason=f"Invalid tools/call parameters ({exc.error_count()} validation error(s)).",
@@ -580,50 +656,18 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
         if (tool_rule is not None and tool_rule.max_payload_bytes is not None)
         else policy.max_payload_bytes
     )
-    if len(raw_bytes) > max_bytes:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.payload_too_large",
-            reason=f"Request size {len(raw_bytes)} exceeds limit of {max_bytes} bytes.",
-            artifact_sha256=artifact_sha256,
-        )
+    if envelope_deny := _check_size_id_and_canonical(
+        raw_req,
+        raw_bytes=raw_bytes,
+        artifact_sha256=artifact_sha256,
+        rpc_id=request.id,
+        max_bytes=max_bytes,
+        kind="request",
+    ):
+        return envelope_deny
 
-    id_problem = rpc_id_problem(request.id)
-    if id_problem is not None:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.invalid_request_id",
-            reason=id_problem,
-            artifact_sha256=artifact_sha256,
-        )
-
-    try:
-        canonical_json_bytes(raw_req)  # rejects keys that collide after NFKC normalization
-    except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.request_canonicalization_error",
-            reason=f"Request failed canonical normalization: {exc}",
-            artifact_sha256=artifact_sha256,
-        )
-
-    scan = scan_payload(
-        call_params.arguments,
-        canary_tokens=policy.canary_tokens,
-        blocked_patterns=policy.blocked_patterns,
-        entropy_threshold=policy.entropy_threshold,
-        min_entropy_length=policy.min_entropy_length,
-    )
-    name_scan = scan_payload(
-        call_params.name,
-        canary_tokens=policy.canary_tokens,
-        blocked_patterns=policy.blocked_patterns,
-        entropy_threshold=policy.entropy_threshold,
-        min_entropy_length=policy.min_entropy_length,
-    )
+    scan = _scan_with_policy(call_params.arguments, policy)
+    name_scan = _scan_with_policy(call_params.name, policy)
     split_name_canary = bool(policy.canary_tokens) and any(
         canary_present_in_json({"name": call_params.name, "arguments": call_params.arguments}, c)
         for c in policy.canary_tokens
@@ -642,8 +686,7 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
         or split_name_canary
         or (id_scan is not None and id_scan.canary_matched)
     ):
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="AAD_FIRE",
             rule_id="egress.canary_exfiltration",
             reason="Planted canary token detected in tool call request.",
@@ -653,8 +696,7 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
         )
 
     def _block(rule_id: str, reason: str) -> Verdict:
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="BLOCK",
             rule_id=rule_id,
             reason=reason,
@@ -746,48 +788,20 @@ def evaluate_tool_response(
     high-entropy detector; see `_split_resource_blobs`.
     """
     raw_resp: JsonObject = cast(JsonObject, response.model_dump(mode="json"))
-    try:
-        raw_bytes = exact_json_bytes(raw_resp)
-    except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.response_canonicalization_error",
-            reason=f"Response is not strict JSON: {exc}",
-            artifact_sha256=_safe_artifact_sha256(raw_resp),
-        )
-    artifact_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw_bytes, artifact_sha256, deny_verdict = _encode_exact_or_deny(raw_resp, kind="response")
+    if deny_verdict is not None or raw_bytes is None:
+        return deny_verdict  # type: ignore[return-value]
 
     # Size cap before any scanning, so an oversized response cannot buy unbounded scanner time.
-    if len(raw_bytes) > policy.max_payload_bytes:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.response_too_large",
-            reason=f"Response size {len(raw_bytes)} exceeds limit of {policy.max_payload_bytes} bytes.",
-            artifact_sha256=artifact_sha256,
-        )
-
-    id_problem = rpc_id_problem(response.id)
-    if id_problem is not None:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.invalid_response_id",
-            reason=id_problem,
-            artifact_sha256=artifact_sha256,
-        )
-
-    try:
-        canonical_json_bytes(raw_resp)  # reject keys that collide after NFKC normalization
-    except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.response_canonicalization_error",
-            reason=f"Response failed canonical normalization: {exc}",
-            artifact_sha256=artifact_sha256,
-        )
+    if envelope_deny := _check_size_id_and_canonical(
+        raw_resp,
+        raw_bytes=raw_bytes,
+        artifact_sha256=artifact_sha256,
+        rpc_id=response.id,
+        max_bytes=policy.max_payload_bytes,
+        kind="response",
+    ):
+        return envelope_deny
 
     payload: JsonValue = (
         response.result
@@ -799,13 +813,7 @@ def evaluate_tool_response(
         if (resource_read and isinstance(response, JsonRpcSuccessResponse))
         else (payload, [])
     )
-    scan = scan_payload(
-        scan_target,
-        canary_tokens=policy.canary_tokens,
-        blocked_patterns=policy.blocked_patterns,
-        entropy_threshold=policy.entropy_threshold,
-        min_entropy_length=policy.min_entropy_length,
-    )
+    scan = _scan_with_policy(scan_target, policy)
     id_scan = scan_rpc_id(response.id, policy)
     all_findings = [
         *(id_scan.findings if id_scan is not None else ()),
@@ -815,37 +823,33 @@ def evaluate_tool_response(
     blob_canary = any(blob_scan.canary_matched for blob_scan in blob_scans)
     blob_dirty = any(not blob_scan.clean for blob_scan in blob_scans)
 
-    if scan.canary_matched or blob_canary or (id_scan is not None and id_scan.canary_matched):
-        return Verdict(
-            verdict_allow=False,
-            severity="AAD_FIRE",
-            rule_id="egress.response_canary_detected",
-            reason="Planted canary token detected in inbound tool response.",
+    def _deny_resp(severity: Literal["BLOCK", "AAD_FIRE"], rule_id: str, reason: str) -> Verdict:
+        return _deny(
+            severity=severity,
+            rule_id=rule_id,
+            reason=reason,
             artifact_sha256=artifact_sha256,
             redactions=all_findings,
             redacted_payload=scan.redacted_payload,
+        )
+
+    if scan.canary_matched or blob_canary or (id_scan is not None and id_scan.canary_matched):
+        return _deny_resp(
+            "AAD_FIRE", "egress.response_canary_detected", "Planted canary token detected in inbound tool response."
         )
 
     if has_invisible_unicode(payload) or (isinstance(response.id, str) and has_invisible_unicode(response.id)):
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.invisible_unicode_in_response",
-            reason="Inbound tool response contains invisible Unicode format/tag characters (smuggling channel).",
-            artifact_sha256=artifact_sha256,
-            redactions=all_findings,
-            redacted_payload=scan.redacted_payload,
+        return _deny_resp(
+            "BLOCK",
+            "airlock.invisible_unicode_in_response",
+            "Inbound tool response contains invisible Unicode format/tag characters (smuggling channel).",
         )
 
     if not scan.clean or blob_dirty or (id_scan is not None and not id_scan.clean):
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="egress.response_secret_or_blocked",
-            reason="Egress scanner detected secret material or blocked pattern in inbound tool response.",
-            artifact_sha256=artifact_sha256,
-            redactions=all_findings,
-            redacted_payload=scan.redacted_payload,
+        return _deny_resp(
+            "BLOCK",
+            "egress.response_secret_or_blocked",
+            "Egress scanner detected secret material or blocked pattern in inbound tool response.",
         )
 
     return Verdict(
@@ -866,70 +870,34 @@ def evaluate_resource_read(request: JsonRpcRequest, policy: AirlockPolicy) -> Ve
       3. Enforces `policy.allow_resources_read` and workspace confinement on `params.uri` (`file://` or relative).
     """
     raw_req: JsonObject = cast(JsonObject, request.model_dump(mode="json"))
-    try:
-        raw_bytes = exact_json_bytes(raw_req)
-    except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.request_canonicalization_error",
-            reason=f"Request is not strict JSON: {exc}",
-            artifact_sha256=_safe_artifact_sha256(raw_req),
-        )
-    artifact_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw_bytes, artifact_sha256, deny_verdict = _encode_exact_or_deny(raw_req, kind="request")
+    if deny_verdict is not None or raw_bytes is None:
+        return deny_verdict  # type: ignore[return-value]
 
     if request.method != "resources/read":
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="BLOCK",
             rule_id="airlock.unsupported_method",
             reason=f"Expected method 'resources/read', got '{request.method}'.",
             artifact_sha256=artifact_sha256,
         )
 
-    if len(raw_bytes) > policy.max_payload_bytes:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.payload_too_large",
-            reason=f"Request size {len(raw_bytes)} exceeds limit of {policy.max_payload_bytes} bytes.",
-            artifact_sha256=artifact_sha256,
-        )
+    if envelope_deny := _check_size_id_and_canonical(
+        raw_req,
+        raw_bytes=raw_bytes,
+        artifact_sha256=artifact_sha256,
+        rpc_id=request.id,
+        max_bytes=policy.max_payload_bytes,
+        kind="request",
+    ):
+        return envelope_deny
 
-    id_problem = rpc_id_problem(request.id)
-    if id_problem is not None:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.invalid_request_id",
-            reason=id_problem,
-            artifact_sha256=artifact_sha256,
-        )
-
-    try:
-        canonical_json_bytes(raw_req)
-    except (TypeError, ValueError) as exc:
-        return Verdict(
-            verdict_allow=False,
-            severity="BLOCK",
-            rule_id="airlock.request_canonicalization_error",
-            reason=f"Request failed canonical normalization: {exc}",
-            artifact_sha256=artifact_sha256,
-        )
-
-    scan = scan_payload(
-        request.params,
-        canary_tokens=policy.canary_tokens,
-        blocked_patterns=policy.blocked_patterns,
-        entropy_threshold=policy.entropy_threshold,
-        min_entropy_length=policy.min_entropy_length,
-    )
+    scan = _scan_with_policy(request.params, policy)
     id_scan = scan_rpc_id(request.id, policy)
     all_findings = [*(id_scan.findings if id_scan is not None else ()), *scan.findings]
 
     if scan.canary_matched or (id_scan is not None and id_scan.canary_matched):
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="AAD_FIRE",
             rule_id="egress.canary_exfiltration",
             reason="Planted canary token detected in resources/read request.",
@@ -939,8 +907,7 @@ def evaluate_resource_read(request: JsonRpcRequest, policy: AirlockPolicy) -> Ve
         )
 
     def _block(rule_id: str, reason: str) -> Verdict:
-        return Verdict(
-            verdict_allow=False,
+        return _deny(
             severity="BLOCK",
             rule_id=rule_id,
             reason=reason,

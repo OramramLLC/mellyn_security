@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from mellyn.core.audit import is_link_or_junction
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import (
     CODE_INJECTION_ENV_NAMES,
@@ -226,12 +227,20 @@ def _parse_scanner_section(raw: Any) -> ScannerConfig:
         raise PolicyLoadError(f"[scanner] configuration invalid: {exc}") from exc
 
 
+def _add_unique_domain(raw_domain: str, seen: set[str], out: list[str], *, error_context: str | None = None) -> None:
+    try:
+        norm = validate_egress_domain(raw_domain)
+    except ValueError as exc:
+        if error_context is not None:
+            raise PolicyLoadError(f"{error_context} '{raw_domain}' invalid: {exc}") from exc
+        raise PolicyLoadError(f"Invalid egress domain '{raw_domain}': {exc}") from exc
+    if norm not in seen:
+        seen.add(norm)
+        out.append(norm)
+
+
 def _add_domain_from_url(url: str, seen_domains: set[str], allowed_domains: list[str]) -> None:
-    host = extract_url_host(url)
-    norm = validate_egress_domain(host)
-    if norm not in seen_domains:
-        seen_domains.add(norm)
-        allowed_domains.append(norm)
+    _add_unique_domain(extract_url_host(url), seen_domains, allowed_domains)
 
 
 def _parse_oauth_section(raw: Any, *, server_idx: int, server_name: str, base_dir: Path) -> OAuthClientConfig:
@@ -275,7 +284,7 @@ def _parse_oauth_section(raw: Any, *, server_idx: int, server_name: str, base_di
         joined = raw_p if raw_p.is_absolute() else (base_dir / raw_p)
         # Do not resolve symlinks here so OAuthTokenProvider's own symlink/junction refusal remains intact.
         for candidate in (joined, joined.parent):
-            if candidate.is_symlink() or bool(getattr(candidate, "is_junction", lambda: False)()):
+            if is_link_or_junction(candidate):
                 raise PolicyLoadError(f"{label}.token_cache_path must not be or sit under a symlink or junction.")
         cache_path = Path(os.path.abspath(str(joined)))
 
@@ -297,6 +306,193 @@ def _parse_oauth_section(raw: Any, *, server_idx: int, server_name: str, base_di
         raise PolicyLoadError(f"servers[{server_idx}] ({server_name}).oauth invalid: {exc}") from exc
 
 
+def _parse_egress_section(egress_raw: Any) -> tuple[list[str], set[str], bool]:
+    allowed_domains: list[str] = []
+    seen_domains: set[str] = set()
+    auto_sync_squid = True
+    if egress_raw is not None:
+        egress_sec = _require_mapping(egress_raw, "egress")
+        unknown_egress = set(egress_sec) - _EGRESS_KEYS
+        if unknown_egress:
+            raise PolicyLoadError(f"[egress] contains unknown key(s): {sorted(unknown_egress)}")
+        auto_sync_squid = _require_bool(egress_sec, "auto_sync_squid", True, "egress")
+        for dom in _require_str_list(egress_sec, "allowed_domains", "egress"):
+            _add_unique_domain(dom, seen_domains, allowed_domains, error_context="[egress].allowed_domains entry")
+    return allowed_domains, seen_domains, auto_sync_squid
+
+
+def _parse_stdio_server(entry: Mapping[str, Any], idx: int, name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if "url" in entry or "oauth" in entry:
+        raise PolicyLoadError(f"servers[{idx}] ({name}) with transport='stdio' must not specify 'url' or 'oauth'.")
+    if "command" not in entry:
+        raise PolicyLoadError(f"servers[{idx}] ({name}) requires 'command'.")
+    command = entry["command"]
+    argv_ok, argv_reason = validate_argv({"argv": command})
+    if not argv_ok:
+        raise PolicyLoadError(f"Server '{name}' command rejected: {argv_reason}")
+    pass_env_tuple: tuple[str, ...] = ()
+    if "pass_env" in entry:
+        raw_pass_env = _require_str_list(entry, "pass_env", f"servers[{idx}] ({name})")
+        validated_env: list[str] = []
+        for var_name in raw_pass_env:
+            if not _ENV_VAR_NAME_RE.fullmatch(var_name):
+                raise PolicyLoadError(f"servers[{idx}] ({name}).pass_env contains invalid env var name {var_name!r}.")
+            upper_name = var_name.upper()
+            if upper_name.startswith(_FORBIDDEN_PASS_ENV_PREFIXES) or upper_name in CODE_INJECTION_ENV_NAMES:
+                raise PolicyLoadError(f"servers[{idx}] ({name}).pass_env cannot pass protected variable {var_name!r}.")
+            if var_name not in validated_env:
+                validated_env.append(var_name)
+        pass_env_tuple = tuple(validated_env)
+    return tuple(command), pass_env_tuple
+
+
+def _parse_http_server(
+    entry: Mapping[str, Any],
+    idx: int,
+    name: str,
+    *,
+    base_dir: Path,
+    seen_gateway_domains: set[str],
+    gateway_domains: list[str],
+) -> tuple[str, OAuthClientConfig | None]:
+    if "command" in entry:
+        raise PolicyLoadError(f"servers[{idx}] ({name}) with transport='streamable-http' must not specify 'command'.")
+    if "pass_env" in entry:
+        raise PolicyLoadError(f"servers[{idx}] ({name}) with transport='streamable-http' must not specify 'pass_env'.")
+    url_raw = entry.get("url")
+    if not isinstance(url_raw, str) or not url_raw.strip():
+        raise PolicyLoadError(f"servers[{idx}] ({name}) with transport='streamable-http' requires 'url'.")
+    try:
+        server_url = validate_outbound_url(url_raw, allow_loopback_http=False)
+    except ValueError as exc:
+        raise PolicyLoadError(f"servers[{idx}] ({name}).url rejected: {exc}") from exc
+    # The gateway connects to remote servers and their authorization servers itself; tools never need
+    # to. In the tool policy, a shared host (github.com, a cloud IdP) would be open to every tool.
+    _add_domain_from_url(server_url, seen_gateway_domains, gateway_domains)
+
+    oauth_cfg: OAuthClientConfig | None = None
+    oauth_raw = entry.get("oauth")
+    if oauth_raw is not None:
+        oauth_cfg = _parse_oauth_section(oauth_raw, server_idx=idx, server_name=name, base_dir=base_dir)
+        for oauth_url in (
+            *oauth_cfg.allowed_authorization_servers,
+            *(u for u in (oauth_cfg.resource, oauth_cfg.token_endpoint, oauth_cfg.authorization_endpoint) if u),
+        ):
+            _add_domain_from_url(oauth_url, seen_gateway_domains, gateway_domains)
+    return server_url, oauth_cfg
+
+
+def _parse_server_entry(
+    entry: Any,
+    idx: int,
+    *,
+    base_dir: Path,
+    seen_names: set[str],
+    seen_domains: set[str],
+    allowed_domains: list[str],
+    seen_gateway_domains: set[str],
+    gateway_domains: list[str],
+    server_presets: dict[str, str],
+    pinned_hashes: dict[str, str],
+    merged_tiers: dict[str, str],
+) -> tuple[ServerSpec, bool]:
+    if not isinstance(entry, Mapping):
+        raise PolicyLoadError(f"servers[{idx}] must be a table/object.")
+    unknown_srv = set(entry) - _SERVER_KEYS
+    if unknown_srv:
+        raise PolicyLoadError(f"servers[{idx}] contains unknown key(s): {sorted(unknown_srv)}")
+
+    name = entry.get("name")
+    if not isinstance(name, str) or not SERVER_NAME.fullmatch(name):
+        raise PolicyLoadError(f"servers[{idx}].name must be lowercase letters, digits and single hyphens.")
+    if name in seen_names:
+        raise PolicyLoadError(f"Duplicate server name '{name}'.")
+    seen_names.add(name)
+
+    transport_raw = entry.get("transport", "stdio")
+    if not isinstance(transport_raw, str) or transport_raw.strip() not in ("stdio", "streamable-http"):
+        raise PolicyLoadError(
+            f"servers[{idx}] ({name}) specifies unsupported transport {transport_raw!r}; "
+            "expected 'stdio' or 'streamable-http'."
+        )
+    transport: Literal["stdio", "streamable-http"] = (
+        "streamable-http" if transport_raw.strip() == "streamable-http" else "stdio"
+    )
+
+    cmd_tuple: tuple[str, ...] = ()
+    server_url: str | None = None
+    oauth_cfg: OAuthClientConfig | None = None
+    pass_env_tuple: tuple[str, ...] = ()
+    if transport == "stdio":
+        cmd_tuple, pass_env_tuple = _parse_stdio_server(entry, idx, name)
+    else:
+        server_url, oauth_cfg = _parse_http_server(
+            entry,
+            idx,
+            name,
+            base_dir=base_dir,
+            seen_gateway_domains=seen_gateway_domains,
+            gateway_domains=gateway_domains,
+        )
+
+    trusted = _require_bool(entry, "trusted", False, f"servers[{idx}]")
+
+    preset_raw = entry.get("preset")
+    if preset_raw is not None:
+        if not isinstance(preset_raw, str) or not preset_raw.strip():
+            raise PolicyLoadError(f"servers[{idx}].preset must be a non-empty string.")
+        preset_name = preset_raw.strip()
+        if preset_name not in SMB_SERVER_PRESETS:
+            raise PolicyLoadError(
+                f"servers[{idx}].preset '{preset_name}' is unknown; known: {sorted(SMB_SERVER_PRESETS)}."
+            )
+        profile = SMB_SERVER_PRESETS[preset_name]
+        server_presets[name] = preset_name
+        for dom in profile.egress_domains:
+            _add_unique_domain(dom, seen_domains, allowed_domains)
+        for tool_name, tier in profile.default_tool_risk_tiers.items():
+            tier_val = tier.value if isinstance(tier, RiskTier) else str(tier)
+            merged_tiers[f"{name}/{tool_name}"] = tier_val
+
+    pin_raw = entry.get("tools_sha256")
+    if pin_raw is not None:
+        if not isinstance(pin_raw, str):
+            raise PolicyLoadError(f"servers[{idx}].tools_sha256 must be a string.")
+        pin_clean = pin_raw.strip()
+        if pin_clean:
+            if not _SHA256_HEX_RE.fullmatch(pin_clean):
+                raise PolicyLoadError(
+                    f"servers[{idx}].tools_sha256 must be a 64-character lowercase hex SHA-256 digest."
+                )
+            pinned_hashes[name] = pin_clean
+
+    spec = ServerSpec(
+        name=name,
+        command=cmd_tuple,
+        transport=transport,
+        url=server_url,
+        oauth=oauth_cfg,
+        pass_env=pass_env_tuple,
+    )
+    return spec, trusted
+
+
+def _merge_policy_section(policy_raw: Any, policy_dict: dict[str, Any], merged_tiers: dict[str, str]) -> None:
+    if policy_raw is None:
+        return
+    policy_sec = _require_mapping(policy_raw, "policy")
+    unknown_pol = set(policy_sec) - _POLICY_SECTION_KEYS
+    if unknown_pol:
+        raise PolicyLoadError(f"[policy] contains unknown key(s): {sorted(unknown_pol)}")
+    for key, value in policy_sec.items():
+        if key == "tool_risk_tiers":
+            if not isinstance(value, Mapping):
+                raise PolicyLoadError("[policy].tool_risk_tiers must be a mapping.")
+            merged_tiers.update(value)
+        else:
+            policy_dict[key] = value
+
+
 def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: Path) -> UnifiedConfig:
     """Validate a `schema_version = 2` unified configuration dictionary and compile Policy/Gateway models."""
     if not isinstance(data, Mapping):
@@ -309,34 +505,16 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
 
     runtime = _parse_runtime_section(data.get("runtime"), base_dir=base_dir)
     scanner = _parse_scanner_section(data.get("scanner"))
-
-    egress_raw = data.get("egress")
-    allowed_domains: list[str] = []
-    seen_domains: set[str] = set()
-    auto_sync_squid = True
-    if egress_raw is not None:
-        egress_sec = _require_mapping(egress_raw, "egress")
-        unknown_egress = set(egress_sec) - _EGRESS_KEYS
-        if unknown_egress:
-            raise PolicyLoadError(f"[egress] contains unknown key(s): {sorted(unknown_egress)}")
-        auto_sync_squid = _require_bool(egress_sec, "auto_sync_squid", True, "egress")
-        for dom in _require_str_list(egress_sec, "allowed_domains", "egress"):
-            try:
-                norm = validate_egress_domain(dom)
-            except ValueError as exc:
-                raise PolicyLoadError(f"[egress].allowed_domains entry '{dom}' invalid: {exc}") from exc
-            if norm not in seen_domains:
-                seen_domains.add(norm)
-                allowed_domains.append(norm)
-
-    gateway_domains: list[str] = []
-    seen_gateway_domains: set[str] = set()
+    allowed_domains, seen_domains, auto_sync_squid = _parse_egress_section(data.get("egress"))
 
     servers_raw = data.get("servers")
     if not isinstance(servers_raw, list) or not servers_raw:
         raise PolicyLoadError("Unified config requires at least one [[servers]] entry.")
 
     server_specs: list[ServerSpec] = []
+    seen_names: set[str] = set()
+    gateway_domains: list[str] = []
+    seen_gateway_domains: set[str] = set()
     allowed_servers: list[str] = []
     trusted_servers: list[str] = []
     server_presets: dict[str, str] = {}
@@ -344,139 +522,23 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
     merged_tiers: dict[str, str] = {}
 
     for idx, entry in enumerate(servers_raw):
-        if not isinstance(entry, Mapping):
-            raise PolicyLoadError(f"servers[{idx}] must be a table/object.")
-        unknown_srv = set(entry) - _SERVER_KEYS
-        if unknown_srv:
-            raise PolicyLoadError(f"servers[{idx}] contains unknown key(s): {sorted(unknown_srv)}")
-
-        name = entry.get("name")
-        if not isinstance(name, str) or not SERVER_NAME.fullmatch(name):
-            raise PolicyLoadError(f"servers[{idx}].name must be lowercase letters, digits and single hyphens.")
-        if any(s.name == name for s in server_specs):
-            raise PolicyLoadError(f"Duplicate server name '{name}'.")
-
-        transport_raw = entry.get("transport", "stdio")
-        if not isinstance(transport_raw, str) or transport_raw.strip() not in ("stdio", "streamable-http"):
-            raise PolicyLoadError(
-                f"servers[{idx}] ({name}) specifies unsupported transport {transport_raw!r}; "
-                "expected 'stdio' or 'streamable-http'."
-            )
-        transport_str = transport_raw.strip()
-        transport: Literal["stdio", "streamable-http"] = (
-            "streamable-http" if transport_str == "streamable-http" else "stdio"
+        spec, trusted = _parse_server_entry(
+            entry,
+            idx,
+            base_dir=base_dir,
+            seen_names=seen_names,
+            seen_domains=seen_domains,
+            allowed_domains=allowed_domains,
+            seen_gateway_domains=seen_gateway_domains,
+            gateway_domains=gateway_domains,
+            server_presets=server_presets,
+            pinned_hashes=pinned_hashes,
+            merged_tiers=merged_tiers,
         )
-
-        cmd_tuple: tuple[str, ...] = ()
-        server_url: str | None = None
-        oauth_cfg: OAuthClientConfig | None = None
-        pass_env_tuple: tuple[str, ...] = ()
-        if transport == "stdio":
-            if "url" in entry or "oauth" in entry:
-                raise PolicyLoadError(
-                    f"servers[{idx}] ({name}) with transport='stdio' must not specify 'url' or 'oauth'."
-                )
-            if "command" not in entry:
-                raise PolicyLoadError(f"servers[{idx}] ({name}) requires 'command'.")
-            command = entry["command"]
-            argv_ok, argv_reason = validate_argv({"argv": command})
-            if not argv_ok:
-                raise PolicyLoadError(f"Server '{name}' command rejected: {argv_reason}")
-            cmd_tuple = tuple(command)
-            if "pass_env" in entry:
-                raw_pass_env = _require_str_list(entry, "pass_env", f"servers[{idx}] ({name})")
-                validated_env: list[str] = []
-                for var_name in raw_pass_env:
-                    if not _ENV_VAR_NAME_RE.fullmatch(var_name):
-                        raise PolicyLoadError(
-                            f"servers[{idx}] ({name}).pass_env contains invalid env var name {var_name!r}."
-                        )
-                    upper_name = var_name.upper()
-                    if upper_name.startswith(_FORBIDDEN_PASS_ENV_PREFIXES) or upper_name in CODE_INJECTION_ENV_NAMES:
-                        raise PolicyLoadError(
-                            f"servers[{idx}] ({name}).pass_env cannot pass protected variable {var_name!r}."
-                        )
-                    if var_name not in validated_env:
-                        validated_env.append(var_name)
-                pass_env_tuple = tuple(validated_env)
-        else:
-            if "command" in entry:
-                raise PolicyLoadError(
-                    f"servers[{idx}] ({name}) with transport='streamable-http' must not specify 'command'."
-                )
-            if "pass_env" in entry:
-                raise PolicyLoadError(
-                    f"servers[{idx}] ({name}) with transport='streamable-http' must not specify 'pass_env'."
-                )
-            url_raw = entry.get("url")
-            if not isinstance(url_raw, str) or not url_raw.strip():
-                raise PolicyLoadError(f"servers[{idx}] ({name}) with transport='streamable-http' requires 'url'.")
-            try:
-                server_url = validate_outbound_url(url_raw, allow_loopback_http=False)
-            except ValueError as exc:
-                raise PolicyLoadError(f"servers[{idx}] ({name}).url rejected: {exc}") from exc
-            # The gateway connects to remote servers and their authorization servers itself; tools never need
-            # to. In the tool policy, a shared host (github.com, a cloud IdP) would be open to every tool.
-            _add_domain_from_url(server_url, seen_gateway_domains, gateway_domains)
-
-            oauth_raw = entry.get("oauth")
-            if oauth_raw is not None:
-                oauth_cfg = _parse_oauth_section(oauth_raw, server_idx=idx, server_name=name, base_dir=base_dir)
-                for oauth_url in (
-                    *oauth_cfg.allowed_authorization_servers,
-                    *([oauth_cfg.resource] if oauth_cfg.resource else ()),
-                    *([oauth_cfg.token_endpoint] if oauth_cfg.token_endpoint else ()),
-                    *([oauth_cfg.authorization_endpoint] if oauth_cfg.authorization_endpoint else ()),
-                ):
-                    _add_domain_from_url(oauth_url, seen_gateway_domains, gateway_domains)
-
-        trusted = _require_bool(entry, "trusted", False, f"servers[{idx}]")
-
-        preset_raw = entry.get("preset")
-        if preset_raw is not None:
-            if not isinstance(preset_raw, str) or not preset_raw.strip():
-                raise PolicyLoadError(f"servers[{idx}].preset must be a non-empty string.")
-            preset_name = preset_raw.strip()
-            if preset_name not in SMB_SERVER_PRESETS:
-                raise PolicyLoadError(
-                    f"servers[{idx}].preset '{preset_name}' is unknown; known: {sorted(SMB_SERVER_PRESETS)}."
-                )
-            profile = SMB_SERVER_PRESETS[preset_name]
-            server_presets[name] = preset_name
-            for dom in profile.egress_domains:
-                norm = validate_egress_domain(dom)
-                if norm not in seen_domains:
-                    seen_domains.add(norm)
-                    allowed_domains.append(norm)
-            for tool_name, tier in profile.default_tool_risk_tiers.items():
-                tier_val = tier.value if isinstance(tier, RiskTier) else str(tier)
-                merged_tiers[f"{name}/{tool_name}"] = tier_val
-
-        pin_raw = entry.get("tools_sha256")
-        if pin_raw is not None:
-            if not isinstance(pin_raw, str):
-                raise PolicyLoadError(f"servers[{idx}].tools_sha256 must be a string.")
-            pin_clean = pin_raw.strip()
-            if pin_clean:
-                if not _SHA256_HEX_RE.fullmatch(pin_clean):
-                    raise PolicyLoadError(
-                        f"servers[{idx}].tools_sha256 must be a 64-character lowercase hex SHA-256 digest."
-                    )
-                pinned_hashes[name] = pin_clean
-
-        server_specs.append(
-            ServerSpec(
-                name=name,
-                command=cmd_tuple,
-                transport=transport,
-                url=server_url,
-                oauth=oauth_cfg,
-                pass_env=pass_env_tuple,
-            )
-        )
-        allowed_servers.append(name)
+        server_specs.append(spec)
+        allowed_servers.append(spec.name)
         if trusted:
-            trusted_servers.append(name)
+            trusted_servers.append(spec.name)
 
     # Two servers sharing a token cache would send each other's tokens; refuse the config instead.
     cache_owner: dict[Path, str] = {}
@@ -500,21 +562,7 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
     }
     if pinned_hashes:
         policy_dict["pinned_tool_hashes"] = pinned_hashes
-
-    policy_raw = data.get("policy")
-    if policy_raw is not None:
-        policy_sec = _require_mapping(policy_raw, "policy")
-        unknown_pol = set(policy_sec) - _POLICY_SECTION_KEYS
-        if unknown_pol:
-            raise PolicyLoadError(f"[policy] contains unknown key(s): {sorted(unknown_pol)}")
-        for key, value in policy_sec.items():
-            if key == "tool_risk_tiers":
-                if not isinstance(value, Mapping):
-                    raise PolicyLoadError("[policy].tool_risk_tiers must be a mapping.")
-                merged_tiers.update(value)
-            else:
-                policy_dict[key] = value
-
+    _merge_policy_section(data.get("policy"), policy_dict, merged_tiers)
     if merged_tiers:
         policy_dict["tool_risk_tiers"] = merged_tiers
 
@@ -572,22 +620,33 @@ def load_mellyn_config(path: Path) -> UnifiedConfig:
     )
 
 
+def _try_load_v2_unified(path: Path) -> UnifiedConfig | None:
+    if path.suffix.lower() != ".toml":
+        return None
+    data = _read_toml_checked(path)
+    if data.get("schema_version") == 2:
+        return parse_unified_dict(data, base_dir=path.parent.resolve(), config_path=path)
+    return None
+
+
 def load_gateway_egress_domains_any(path: Path) -> frozenset[str]:
     """Hosts the gateway itself contacts, from a `schema_version = 2` `mellyn.toml` (empty for v1 policy files)."""
-    if path.suffix.lower() == ".toml":
-        data = _read_toml_checked(path)
-        if data.get("schema_version") == 2:
-            return parse_unified_dict(data, base_dir=path.parent.resolve(), config_path=path).gateway_egress_domains
-    return frozenset()
+    unified = _try_load_v2_unified(path)
+    return unified.gateway_egress_domains if unified is not None else frozenset()
 
 
 def load_policy_any(path: Path) -> PolicyConfig:
     """Load `PolicyConfig` from either a standalone policy file or a `schema_version = 2` `mellyn.toml`."""
-    if path.suffix.lower() == ".toml":
-        data = _read_toml_checked(path)
-        if data.get("schema_version") == 2:
-            return parse_unified_dict(data, base_dir=path.parent.resolve(), config_path=path).policy
-    return load_policy_file(path)
+    unified = _try_load_v2_unified(path)
+    return unified.policy if unified is not None else load_policy_file(path)
+
+
+def load_policy_and_canaries_any(path: Path) -> tuple[PolicyConfig, tuple[str, ...]]:
+    """Load `PolicyConfig` and (for `schema_version = 2` `mellyn.toml`) scanner canary tokens."""
+    unified = _try_load_v2_unified(path)
+    if unified is not None:
+        return unified.policy, unified.scanner.canary_tokens
+    return load_policy_file(path), ()
 
 
 def render_unified_config(
@@ -616,18 +675,9 @@ def render_unified_config(
     seen_domains: set[str] = set()
     for prof in profiles:
         for dom in prof.egress_domains:
-            norm = validate_egress_domain(dom)
-            if norm not in seen_domains:
-                seen_domains.add(norm)
-                domains.append(norm)
+            _add_unique_domain(dom, seen_domains, domains)
     for raw_dom in extra_domains:
-        try:
-            norm = validate_egress_domain(raw_dom)
-        except ValueError as exc:
-            raise PolicyLoadError(f"Invalid egress domain '{raw_dom}': {exc}") from exc
-        if norm not in seen_domains:
-            seen_domains.add(norm)
-            domains.append(norm)
+        _add_unique_domain(raw_dom, seen_domains, domains)
 
     lines = [
         "# Mellyn Security — Unified Configuration (schema_version = 2)",

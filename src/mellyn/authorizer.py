@@ -203,6 +203,24 @@ class Authorizer:
             reason=f"Session tainted by '{taint_entries[-1]}'.",
         )
 
+    def _record_tool_taint_locked(
+        self, request: ToolCallRequest, check_time: datetime
+    ) -> tuple[str, tuple[int, tuple[str, ...]] | None]:
+        origin = self._safe_origin_for_request(request)
+        sanitized, formatted = self._sanitize_taint_source(
+            TaintSource(source_type="tool_result", origin=origin, recorded_at=check_time)
+        )
+        updated = self._state.record_taint(
+            request.session_id,
+            sanitized,
+            formatted,
+            now=check_time,
+            session_ttl_seconds=self.session_ttl_seconds,
+            max_taint_sample=self.max_taint_sample,
+            missing_ok=True,
+        )
+        return origin, updated
+
     def record_tool_result_taint(self, request: ToolCallRequest, *, now: datetime | None = None) -> bool:
         """
         Record taint from an allowed tool call's result AFTER downstream execution succeeds.
@@ -214,20 +232,8 @@ class Authorizer:
         if not self.policy.brings_untrusted_content(request):
             return False
         check_time = now or utc_now()
-        origin = self._safe_origin_for_request(request)
-        sanitized, formatted = self._sanitize_taint_source(
-            TaintSource(source_type="tool_result", origin=origin, recorded_at=check_time)
-        )
         with self._lock:
-            updated = self._state.record_taint(
-                request.session_id,
-                sanitized,
-                formatted,
-                now=check_time,
-                session_ttl_seconds=self.session_ttl_seconds,
-                max_taint_sample=self.max_taint_sample,
-                missing_ok=True,
-            )
+            origin, updated = self._record_tool_taint_locked(request, check_time)
         if updated is None:
             return False
         taint_count, taint_entries = updated
@@ -318,6 +324,96 @@ class Authorizer:
                 denial_reason=denial_reason,
             )
 
+    def _check_hard_boundaries(
+        self,
+        request: ToolCallRequest,
+        risk_tier: RiskTier,
+        reasons: list[str],
+        *,
+        denial_reason: str | None,
+    ) -> tuple[str | None, str]:
+        """Enforce non-negotiable request boundaries (steps 0b–3). Returns `(deny_reason, argv_key)`."""
+        # 0b. Hard boundary: arguments must be a valid RFC 8259 JSON mapping
+        if not isinstance(request.arguments, dict):
+            return "Tool arguments must be a dictionary.", "argv"
+        try:
+            validate_json_value(request.arguments)
+        except (TypeError, ValueError) as exc:
+            return f"Invalid tool arguments: {exc}", "argv"
+
+        # 1. Hard boundary: MCP server allowlist
+        if request.mcp_server is not None and "/" in request.mcp_server:
+            return "Invalid MCP server identifier.", "argv"
+        mcp_ok, mcp_reason = self.policy.check_mcp_server(request.mcp_server)
+        if not mcp_ok:
+            return mcp_reason, "argv"
+
+        # 1b. Hard boundary: MCP operation identity separation (tools/call vs resources/read)
+        op_method = effective_mcp_method(request.tool_name, request.mcp_method)
+        if op_method == "tools/call" and (request.tool_name == RESOURCE_READ_TOOL or "/" in request.tool_name):
+            return "Reserved MCP operation name cannot be invoked via tools/call.", "argv"
+        if op_method == "resources/read" and request.tool_name != RESOURCE_READ_TOOL:
+            return "resources/read requests must use the reserved resource-read operation identity.", "argv"
+
+        # 1c. Hard boundary: caller-detected protocol/pinning denial (e.g. failed pinned_tool_hashes check)
+        if denial_reason is not None:
+            return denial_reason, "argv"
+
+        # 2. Hard boundary: MCP resource reads of file:// URIs
+        if op_method == "resources/read":
+            uri_ok, uri_reason = self._check_resource_uri(request.arguments.get("uri"))
+            if not uri_ok:
+                return uri_reason, "argv"
+            reasons.append(uri_reason)
+
+        # 3. Hard boundary: Capability-bound path, shell, and URL guards
+        capability = self.policy.capability_for(request.tool_name, request.mcp_server)
+        argv_key = (
+            capability.shell_argv_arg if capability is not None and capability.shell_argv_arg is not None else "argv"
+        )
+        if capability is not None:
+            cap_ok, cap_reasons = self._enforce_capability(capability, request.arguments)
+            if not cap_ok:
+                return cap_reasons[0], argv_key
+            reasons.extend(cap_reasons)
+            if request.mcp_server is not None and not self.policy.has_explicit_capability(
+                request.tool_name, request.mcp_server
+            ):
+                bound_args: frozenset[str] = (
+                    frozenset()
+                    if risk_tier == RiskTier.HIGH
+                    else frozenset(
+                        name.lower()
+                        for name in (
+                            *capability.path_read_args,
+                            *capability.optional_path_read_args,
+                            *capability.path_read_list_args,
+                            *capability.path_write_args,
+                        )
+                    )
+                )
+                path_ok, path_reasons = self._guard_unbound_paths(request.arguments, skip_args=bound_args)
+                if not path_ok:
+                    return path_reasons[0], argv_key
+                reasons.extend(path_reasons)
+        else:
+            # No binding: guess path arguments by name and hold them to the write rules (see UNBOUND_PATH_ARG_NAMES).
+            path_ok, path_reasons = self._guard_unbound_paths(request.arguments)
+            if not path_ok:
+                return path_reasons[0], argv_key
+            reasons.extend(path_reasons)
+
+        # Defense in depth: a "url" argument is checked against the egress allowlist on EVERY tool, whatever its
+        # capability says, unless that capability already checked it. A pure or path-only tool must not become
+        # a way to hand a server an internal or metadata URL.
+        if "url" in request.arguments and (capability is None or "url" not in capability.url_args):
+            url_ok, url_reason = self.egress.validate_url(request.arguments.get("url", ""))
+            if not url_ok:
+                return url_reason, argv_key
+            reasons.append(url_reason)
+
+        return None, argv_key
+
     def _authorize_locked(
         self,
         request: ToolCallRequest,
@@ -354,94 +450,17 @@ class Authorizer:
         policy_id: str | None = None
         grant_id: str | None = None
 
-        def deny(reason: str) -> AuthorizationResult:
+        boundary_deny, argv_key = self._check_hard_boundaries(request, risk_tier, reasons, denial_reason=denial_reason)
+        if boundary_deny is not None:
             return self._finalize(
                 request,
                 Decision.DENY,
                 risk_tier,
                 tainted,
                 taint_entries,
-                [*reasons, reason],
+                [*reasons, boundary_deny],
                 taint_count=taint_count,
             )
-
-        # 0b. Hard boundary: arguments must be a valid RFC 8259 JSON mapping
-        if not isinstance(request.arguments, dict):
-            return deny("Tool arguments must be a dictionary.")
-        try:
-            validate_json_value(request.arguments)
-        except (TypeError, ValueError) as exc:
-            return deny(f"Invalid tool arguments: {exc}")
-
-        # 1. Hard boundary: MCP server allowlist
-        if request.mcp_server is not None and "/" in request.mcp_server:
-            return deny("Invalid MCP server identifier.")
-        mcp_ok, mcp_reason = self.policy.check_mcp_server(request.mcp_server)
-        if not mcp_ok:
-            return deny(mcp_reason)
-
-        # 1b. Hard boundary: MCP operation identity separation (tools/call vs resources/read)
-        op_method = effective_mcp_method(request.tool_name, request.mcp_method)
-        if op_method == "tools/call" and (request.tool_name == RESOURCE_READ_TOOL or "/" in request.tool_name):
-            return deny("Reserved MCP operation name cannot be invoked via tools/call.")
-        if op_method == "resources/read" and request.tool_name != RESOURCE_READ_TOOL:
-            return deny("resources/read requests must use the reserved resource-read operation identity.")
-
-        # 1c. Hard boundary: caller-detected protocol/pinning denial (e.g. failed pinned_tool_hashes check)
-        if denial_reason is not None:
-            return deny(denial_reason)
-
-        # 2. Hard boundary: MCP resource reads of file:// URIs
-        if op_method == "resources/read":
-            uri_ok, uri_reason = self._check_resource_uri(request.arguments.get("uri"))
-            if not uri_ok:
-                return deny(uri_reason)
-            reasons.append(uri_reason)
-
-        # 3. Hard boundary: Capability-bound path, shell, and URL guards
-        capability = self.policy.capability_for(request.tool_name, request.mcp_server)
-        argv_key = (
-            capability.shell_argv_arg if capability is not None and capability.shell_argv_arg is not None else "argv"
-        )
-        if capability is not None:
-            cap_ok, cap_reasons = self._enforce_capability(capability, request.arguments)
-            if not cap_ok:
-                return deny(cap_reasons[0])
-            reasons.extend(cap_reasons)
-            if request.mcp_server is not None and not self.policy.has_explicit_capability(
-                request.tool_name, request.mcp_server
-            ):
-                bound_args: frozenset[str] = (
-                    frozenset()
-                    if risk_tier == RiskTier.HIGH
-                    else frozenset(
-                        name.lower()
-                        for name in (
-                            *capability.path_read_args,
-                            *capability.optional_path_read_args,
-                            *capability.path_read_list_args,
-                            *capability.path_write_args,
-                        )
-                    )
-                )
-                path_ok, path_reasons = self._guard_unbound_paths(request.arguments, skip_args=bound_args)
-                if not path_ok:
-                    return deny(path_reasons[0])
-                reasons.extend(path_reasons)
-        else:
-            # No binding: guess path arguments by name and hold them to the write rules (see UNBOUND_PATH_ARG_NAMES).
-            path_ok, path_reasons = self._guard_unbound_paths(request.arguments)
-            if not path_ok:
-                return deny(path_reasons[0])
-            reasons.extend(path_reasons)
-        # Defense in depth: a "url" argument is checked against the egress allowlist on EVERY tool, whatever its
-        # capability says, unless that capability already checked it. A pure or path-only tool must not become
-        # a way to hand a server an internal or metadata URL.
-        if "url" in request.arguments and (capability is None or "url" not in capability.url_args):
-            url_ok, url_reason = self.egress.validate_url(request.arguments.get("url", ""))
-            if not url_ok:
-                return deny(url_reason)
-            reasons.append(url_reason)
 
         # 4. Evaluate scoped policy rules (explicit DENY always wins)
         matched_rule = self.policy.match_scoped_rule(request, argv_key=argv_key)
@@ -497,19 +516,7 @@ class Authorizer:
             # The result of this call will enter the agent's context: taint the session (the gateway defers
             # this to record_tool_result_taint, once it knows whether the server actually replied).
             if record_taint_on_allow and self.policy.brings_untrusted_content(request):
-                origin = self._safe_origin_for_request(request)
-                sanitized, formatted = self._sanitize_taint_source(
-                    TaintSource(source_type="tool_result", origin=origin, recorded_at=check_time)
-                )
-                updated = self._state.record_taint(
-                    request.session_id,
-                    sanitized,
-                    formatted,
-                    now=check_time,
-                    session_ttl_seconds=self.session_ttl_seconds,
-                    max_taint_sample=self.max_taint_sample,
-                    missing_ok=True,
-                )
+                origin, updated = self._record_tool_taint_locked(request, check_time)
                 if updated is not None:
                     taint_count, taint_entries = updated
                 reasons.append(f"Session tainted by the result of '{origin}'.")

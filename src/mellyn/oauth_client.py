@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal
 
+from mellyn.core.audit import is_link_or_junction
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.egress import EgressValidator
 from mellyn.egress_proxy import validate_egress_domain
@@ -312,38 +313,20 @@ class OAuthClientConfig:
             norm_as.append(clean_as)
         object.__setattr__(self, "allowed_authorization_servers", tuple(norm_as))
 
-        if self.client_id_env is not None:
-            object.__setattr__(self, "client_id_env", _validate_env_var_name(self.client_id_env, "oauth.client_id_env"))
-        if self.client_secret_env is not None:
-            object.__setattr__(
-                self,
-                "client_secret_env",
-                _validate_env_var_name(self.client_secret_env, "oauth.client_secret_env"),
-            )
-        if self.bearer_token_env is not None:
-            object.__setattr__(
-                self,
-                "bearer_token_env",
-                _validate_env_var_name(self.bearer_token_env, "oauth.bearer_token_env"),
-            )
+        for field_name in ("client_id_env", "client_secret_env", "bearer_token_env"):
+            raw_val = getattr(self, field_name)
+            if raw_val is not None:
+                object.__setattr__(self, field_name, _validate_env_var_name(raw_val, f"oauth.{field_name}"))
 
         if self.client_id is not None and not self.client_id.strip():
             raise ValueError("oauth.client_id must be non-empty when set.")
         if self.client_id is not None and self.client_id_env is not None:
             raise ValueError("Specify either oauth.client_id or oauth.client_id_env, not both.")
 
-        if self.resource is not None:
-            object.__setattr__(self, "resource", validate_outbound_url(self.resource, allow_loopback_http=allow_lb))
-        if self.token_endpoint is not None:
-            object.__setattr__(
-                self, "token_endpoint", validate_outbound_url(self.token_endpoint, allow_loopback_http=allow_lb)
-            )
-        if self.authorization_endpoint is not None:
-            object.__setattr__(
-                self,
-                "authorization_endpoint",
-                validate_outbound_url(self.authorization_endpoint, allow_loopback_http=allow_lb),
-            )
+        for field_name in ("resource", "token_endpoint", "authorization_endpoint"):
+            raw_val = getattr(self, field_name)
+            if raw_val is not None:
+                object.__setattr__(self, field_name, validate_outbound_url(raw_val, allow_loopback_http=allow_lb))
 
         if self.flow == "bearer_env":
             if self.bearer_token_env is None:
@@ -393,6 +376,42 @@ def _http_get_json(
     return parsed
 
 
+def _fetch_first_metadata(
+    candidates: Sequence[str],
+    *,
+    opener: urllib.request.OpenerDirector,
+    timeout: float,
+    failure_msg: str,
+) -> dict[str, Any]:
+    last_err: OAuthError | None = None
+    for idx, candidate in enumerate(candidates):
+        try:
+            return _http_get_json(candidate, opener=opener, timeout=timeout)
+        except OAuthError as exc:
+            last_err = exc
+            if "HTTP 404" in str(exc) and idx < len(candidates) - 1:
+                continue
+            raise
+    raise last_err or OAuthError(failure_msg)
+
+
+def _validate_as_endpoint(
+    raw_url: Any,
+    *,
+    field_name: str,
+    issuer_origin: tuple[str, str],
+    allowed_domains: frozenset[str] | None,
+    allow_loopback_http: bool,
+    require_same_origin: bool,
+) -> str:
+    if not isinstance(raw_url, str):
+        raise OAuthError(f"Authorization server '{field_name}' must be a string.")
+    validated = validate_outbound_url(raw_url, allowed_domains=allowed_domains, allow_loopback_http=allow_loopback_http)
+    if require_same_origin and _origin_tuple(validated) != issuer_origin:
+        raise OAuthError(f"Authorization server '{field_name}' origin does not match issuer.")
+    return validated
+
+
 def discover_protected_resource(
     resource_url: str,
     *,
@@ -436,19 +455,9 @@ def discover_protected_resource(
         if well_known not in candidates:
             candidates.append(well_known)
 
-    metadata: dict[str, Any] | None = None
-    last_err: OAuthError | None = None
-    for candidate in candidates:
-        try:
-            metadata = _http_get_json(candidate, opener=eff_opener, timeout=timeout)
-            break
-        except OAuthError as exc:
-            last_err = exc
-            if "HTTP 404" in str(exc) and candidate != candidates[-1]:
-                continue
-            raise
-    if metadata is None:
-        raise last_err or OAuthError("Protected resource metadata discovery failed.")
+    metadata = _fetch_first_metadata(
+        candidates, opener=eff_opener, timeout=timeout, failure_msg="Protected resource metadata discovery failed."
+    )
 
     meta_resource = metadata.get("resource")
     if not isinstance(meta_resource, str) or canonical_resource_uri(meta_resource) != canonical_res:
@@ -519,19 +528,9 @@ def discover_authorization_server(
     eff_opener = opener or build_safe_opener(bypass_ambient_proxy=allow_loopback_http)
     candidates = _as_well_known_candidates(norm_issuer)
 
-    metadata: dict[str, Any] | None = None
-    last_err: OAuthError | None = None
-    for idx, candidate in enumerate(candidates):
-        try:
-            metadata = _http_get_json(candidate, opener=eff_opener, timeout=timeout)
-            break
-        except OAuthError as exc:
-            last_err = exc
-            if "HTTP 404" in str(exc) and idx < len(candidates) - 1:
-                continue
-            raise
-    if metadata is None:
-        raise last_err or OAuthError("Authorization server metadata discovery failed.")
+    metadata = _fetch_first_metadata(
+        candidates, opener=eff_opener, timeout=timeout, failure_msg="Authorization server metadata discovery failed."
+    )
 
     meta_issuer = metadata.get("issuer")
     if not isinstance(meta_issuer, str) or canonical_resource_uri(meta_issuer).rstrip("/") != norm_issuer:
@@ -540,25 +539,26 @@ def discover_authorization_server(
     token_ep = metadata.get("token_endpoint")
     if not isinstance(token_ep, str):
         raise OAuthError("Authorization server metadata missing string 'token_endpoint'.")
-    validated_token_ep = validate_outbound_url(
-        token_ep, allowed_domains=allowed_domains, allow_loopback_http=allow_loopback_http
-    )
     issuer_origin = _origin_tuple(norm_issuer)
-    if require_same_origin_endpoints and _origin_tuple(validated_token_ep) != issuer_origin:
-        raise OAuthError("Authorization server 'token_endpoint' origin does not match issuer.")
-
     out = dict(metadata)
-    out["token_endpoint"] = validated_token_ep
+    out["token_endpoint"] = _validate_as_endpoint(
+        token_ep,
+        field_name="token_endpoint",
+        issuer_origin=issuer_origin,
+        allowed_domains=allowed_domains,
+        allow_loopback_http=allow_loopback_http,
+        require_same_origin=require_same_origin_endpoints,
+    )
     auth_ep = metadata.get("authorization_endpoint")
     if auth_ep is not None:
-        if not isinstance(auth_ep, str):
-            raise OAuthError("Authorization server 'authorization_endpoint' must be a string.")
-        validated_auth_ep = validate_outbound_url(
-            auth_ep, allowed_domains=allowed_domains, allow_loopback_http=allow_loopback_http
+        out["authorization_endpoint"] = _validate_as_endpoint(
+            auth_ep,
+            field_name="authorization_endpoint",
+            issuer_origin=issuer_origin,
+            allowed_domains=allowed_domains,
+            allow_loopback_http=allow_loopback_http,
+            require_same_origin=require_same_origin_endpoints,
         )
-        if require_same_origin_endpoints and _origin_tuple(validated_auth_ep) != issuer_origin:
-            raise OAuthError("Authorization server 'authorization_endpoint' origin does not match issuer.")
-        out["authorization_endpoint"] = validated_auth_ep
     return out
 
 
@@ -747,36 +747,15 @@ def refresh_access_token(
     )
 
 
-def run_pkce_flow(
-    authorization_endpoint: str,
-    token_endpoint: str,
-    *,
-    client_id: str,
-    client_secret: str | None = None,
-    resource: str | None = None,
-    scopes: Sequence[str] = (),
-    allowed_domains: frozenset[str] | None = None,
-    timeout: float = DEFAULT_PKCE_TIMEOUT_SECONDS,
-    opener: urllib.request.OpenerDirector | None = None,
-    authorize_callback: Callable[[str], None] | None = None,
-    allow_loopback_http: bool = False,
-) -> OAuthToken:
-    """Run an OAuth 2.1 Authorization Code + PKCE (`S256`) flow via an ephemeral loopback callback."""
-    auth_ep = validate_outbound_url(
-        authorization_endpoint, allowed_domains=allowed_domains, allow_loopback_http=allow_loopback_http
-    )
-    verifier, challenge = generate_pkce_pair()
-    expected_state = secrets.token_urlsafe(32)
-    done_event = threading.Event()
-    result_box: dict[str, str] = {}
-
+def _make_pkce_callback_handler(
+    expected_state: str, result_box: dict[str, str], done_event: threading.Event
+) -> type[BaseHTTPRequestHandler]:
     class _CallbackHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             del format, args
 
         def do_GET(self) -> None:  # noqa: N802 - stdlib HTTP method
-            host_hdr = (self.headers.get("Host") or "").strip().lower()
-            host_only = host_hdr.partition(":")[0]
+            host_only = (self.headers.get("Host") or "").strip().lower().partition(":")[0]
             if host_only not in ("127.0.0.1", "localhost"):
                 self.send_response(HTTPStatus.MISDIRECTED_REQUEST)
                 self.end_headers()
@@ -807,7 +786,33 @@ def run_pkce_flow(
             self.wfile.write(b"Mellyn Security authorization complete. You may close this window.")
             done_event.set()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    return _CallbackHandler
+
+
+def run_pkce_flow(
+    authorization_endpoint: str,
+    token_endpoint: str,
+    *,
+    client_id: str,
+    client_secret: str | None = None,
+    resource: str | None = None,
+    scopes: Sequence[str] = (),
+    allowed_domains: frozenset[str] | None = None,
+    timeout: float = DEFAULT_PKCE_TIMEOUT_SECONDS,
+    opener: urllib.request.OpenerDirector | None = None,
+    authorize_callback: Callable[[str], None] | None = None,
+    allow_loopback_http: bool = False,
+) -> OAuthToken:
+    """Run an OAuth 2.1 Authorization Code + PKCE (`S256`) flow via an ephemeral loopback callback."""
+    auth_ep = validate_outbound_url(
+        authorization_endpoint, allowed_domains=allowed_domains, allow_loopback_http=allow_loopback_http
+    )
+    verifier, challenge = generate_pkce_pair()
+    expected_state = secrets.token_urlsafe(32)
+    done_event = threading.Event()
+    result_box: dict[str, str] = {}
+    handler_cls = _make_pkce_callback_handler(expected_state, result_box, done_event)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     server.daemon_threads = True
     port = server.server_port
     redirect_uri = f"http://127.0.0.1:{port}/callback"
@@ -898,15 +903,11 @@ class OAuthTokenProvider:
         self._cache_write_warned = False
         self._token: OAuthToken | None = self._load_cached_token()
 
-    @staticmethod
-    def _is_link_or_junction(path: Path) -> bool:
-        return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
-
     def _load_cached_token(self) -> OAuthToken | None:
         path = self.config.token_cache_path
         if path is None or not path.exists():
             return None
-        if self._is_link_or_junction(path) or self._is_link_or_junction(path.parent) or not path.is_file():
+        if is_link_or_junction(path) or is_link_or_junction(path.parent) or not path.is_file():
             raise OAuthError(f"Refusing unsafe OAuth token cache path '{path}'.")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         try:
@@ -934,10 +935,10 @@ class OAuthTokenProvider:
         finally:
             if fd >= 0:
                 os.close(fd)
+        return self._parse_cached_token_dict(data)
 
-        if not isinstance(data, dict):
-            return None
-        if data.get("binding") != self._cache_binding():
+    def _parse_cached_token_dict(self, data: Any) -> OAuthToken | None:
+        if not isinstance(data, dict) or data.get("binding") != self._cache_binding():
             # Issued for another server, authorization server, client, flow, or scopes:
             # sending it here would hand one server's credential to another or widen scopes.
             return None
@@ -976,7 +977,7 @@ class OAuthTokenProvider:
         path = self.config.token_cache_path
         if path is None:
             return
-        if self._is_link_or_junction(path) or self._is_link_or_junction(path.parent):
+        if is_link_or_junction(path) or is_link_or_junction(path.parent):
             raise OAuthError(f"Refusing symlink or junction OAuth token cache path '{path}'.")
         if token is None:
             if path.is_file():
@@ -1033,22 +1034,22 @@ class OAuthTokenProvider:
                 except OSError:
                     pass
 
+    @staticmethod
+    def _resolve_env_secret(env_name: str, label: str) -> str:
+        val = os.environ.get(env_name, "").strip()
+        if not val:
+            raise OAuthError(f"Missing OAuth {label} environment variable '{env_name}'.")
+        return val
+
     def _resolve_client_id(self) -> str:
         if self.config.client_id is not None:
             return self.config.client_id
-        env_name = self.config.client_id_env or ""
-        val = os.environ.get(env_name, "").strip()
-        if not val:
-            raise OAuthError(f"Missing OAuth client_id environment variable '{env_name}'.")
-        return val
+        return self._resolve_env_secret(self.config.client_id_env or "", "client_id")
 
     def _resolve_client_secret(self) -> str | None:
         if self.config.client_secret_env is None:
             return None
-        val = os.environ.get(self.config.client_secret_env, "").strip()
-        if not val:
-            raise OAuthError(f"Missing OAuth client_secret environment variable '{self.config.client_secret_env}'.")
-        return val
+        return self._resolve_env_secret(self.config.client_secret_env, "client_secret")
 
     def _resolve_endpoints(self, www_authenticate: str | None = None) -> tuple[str | None, str, tuple[str, ...]]:
         if self.config.token_endpoint is not None:
