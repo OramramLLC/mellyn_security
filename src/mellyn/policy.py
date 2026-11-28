@@ -147,9 +147,14 @@ DEFAULT_TOOL_CAPABILITIES: dict[str, ToolCapability] = {
     "shell_exec": ToolCapability(shell_argv_arg="argv"),
 }
 
+
 # Presets for widely deployed off-the-shelf MCP servers (e.g., @modelcontextprotocol/server-filesystem).
 # Recursive directory/content traversal tools (`search_files`, `directory_tree`) are omitted so they cannot
 # be marked LOW/MEDIUM without a per-file secret-filtering implementation.
+def _pure_tools(*names: str) -> dict[str, ToolCapability]:
+    return {name: ToolCapability(pure=True) for name in names}
+
+
 MCP_CAPABILITY_PRESETS: dict[str, dict[str, ToolCapability]] = {
     "mcp-filesystem": {
         "read_file": ToolCapability(path_read_args=("path",)),
@@ -168,46 +173,41 @@ MCP_CAPABILITY_PRESETS: dict[str, dict[str, ToolCapability]] = {
     "mcp-fetch": {
         "fetch": ToolCapability(url_args=("url",)),
     },
-    "github": {
-        "get_issue": ToolCapability(pure=True),
-        "list_issues": ToolCapability(pure=True),
-        "search_issues": ToolCapability(pure=True),
-        "get_pull_request": ToolCapability(pure=True),
-        "list_pull_requests": ToolCapability(pure=True),
-        "get_pull_request_diff": ToolCapability(pure=True),
-        "get_pull_request_files": ToolCapability(pure=True),
-        "get_file_contents": ToolCapability(pure=True),
-        "list_commits": ToolCapability(pure=True),
-        "get_commit": ToolCapability(pure=True),
-        "search_code": ToolCapability(pure=True),
-        "search_repositories": ToolCapability(pure=True),
-        "list_branches": ToolCapability(pure=True),
-    },
-    "linear": {
-        "list_issues": ToolCapability(pure=True),
-        "get_issue": ToolCapability(pure=True),
-        "search_issues": ToolCapability(pure=True),
-        "list_projects": ToolCapability(pure=True),
-        "get_project": ToolCapability(pure=True),
-        "list_teams": ToolCapability(pure=True),
-        "list_issue_statuses": ToolCapability(pure=True),
-        "list_issue_labels": ToolCapability(pure=True),
-        "list_comments": ToolCapability(pure=True),
-    },
-    "slack": {
-        "list_channels": ToolCapability(pure=True),
-        "get_channel_history": ToolCapability(pure=True),
-        "get_thread_replies": ToolCapability(pure=True),
-        "search_messages": ToolCapability(pure=True),
-        "get_user_profile": ToolCapability(pure=True),
-        "list_users": ToolCapability(pure=True),
-    },
-    "postgres": {
-        "query": ToolCapability(pure=True),
-        "list_tables": ToolCapability(pure=True),
-        "describe_table": ToolCapability(pure=True),
-        "list_schemas": ToolCapability(pure=True),
-    },
+    "github": _pure_tools(
+        "get_issue",
+        "list_issues",
+        "search_issues",
+        "get_pull_request",
+        "list_pull_requests",
+        "get_pull_request_diff",
+        "get_pull_request_files",
+        "get_file_contents",
+        "list_commits",
+        "get_commit",
+        "search_code",
+        "search_repositories",
+        "list_branches",
+    ),
+    "linear": _pure_tools(
+        "list_issues",
+        "get_issue",
+        "search_issues",
+        "list_projects",
+        "get_project",
+        "list_teams",
+        "list_issue_statuses",
+        "list_issue_labels",
+        "list_comments",
+    ),
+    "slack": _pure_tools(
+        "list_channels",
+        "get_channel_history",
+        "get_thread_replies",
+        "search_messages",
+        "get_user_profile",
+        "list_users",
+    ),
+    "postgres": _pure_tools("query", "list_tables", "describe_table", "list_schemas"),
 }
 
 

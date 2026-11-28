@@ -20,11 +20,12 @@ import sys
 import time
 import tomllib
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from mellyn.core.audit import is_link_or_junction as _is_link_or_junction
 from mellyn.core.normalize import has_invisible_unicode
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import SERVER_NAME
@@ -145,20 +146,9 @@ def _scan_tool_warnings(tools: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
 def _inspect_downstream_tools(
     server: Any, *, name: str, timeout_seconds: float
 ) -> tuple[tuple[dict[str, Any], ...], str, tuple[str, ...]]:
-    from mellyn.mcp_gateway import (
-        MAX_LIST_PAGES,
-        _valid_jsonrpc_response,
-        _valid_name,
-        compute_tools_hash,
-        initialize_downstream,
-    )
+    from mellyn.mcp_gateway import compute_tools_hash, fetch_tools_strict, initialize_downstream
 
-    tools: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    seen_cursors: set[str] = set()
-    cursor: str | None = None
     deadline = time.monotonic() + timeout_seconds
-
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -168,37 +158,9 @@ def _inspect_downstream_tools(
         except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
             raise GatewayPinError(f"MCP initialize failed for '{name}': {exc}") from exc
 
-        for _ in range(MAX_LIST_PAGES):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise GatewayPinError(f"Timed out fetching tools/list from '{name}'.")
-            response = server.request("tools/list", {"cursor": cursor} if cursor else {}, timeout=remaining)
-            if not _valid_jsonrpc_response(response) or not isinstance(response.get("result"), dict):
-                err = response.get("error") if isinstance(response, dict) else None
-                detail = f" ({err})" if isinstance(err, dict) else ""
-                raise GatewayPinError(f"Server '{name}' did not return a valid tools/list result{detail}.")
-
-            raw_tools = response["result"].get("tools")
-            if not isinstance(raw_tools, list):
-                raise GatewayPinError(f"Server '{name}' returned a malformed tools array.")
-            for entry in raw_tools:
-                if not isinstance(entry, dict) or not _valid_name(entry.get("name")):
-                    raise GatewayPinError(f"Server '{name}' returned an invalid tool definition.")
-                tname = entry["name"]
-                if tname in seen_names:
-                    raise GatewayPinError(f"Server '{name}' returned duplicate tool '{tname}'.")
-                seen_names.add(tname)
-                tools.append(dict(entry))
-
-            next_cursor = response["result"].get("nextCursor")
-            if next_cursor is None or next_cursor == "":
-                break
-            if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
-                raise GatewayPinError(f"Server '{name}' returned an invalid pagination cursor.")
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
-        else:
-            raise GatewayPinError(f"Server '{name}' exceeded MAX_LIST_PAGES ({MAX_LIST_PAGES}).")
+        ok, tools, err = fetch_tools_strict(server, deadline=deadline, label_prefix="Server", include_error_detail=True)
+        if not ok:
+            raise GatewayPinError(err)
     finally:
         try:
             server.kill_now()
@@ -370,6 +332,7 @@ def _toml_value(val: Any) -> str:
     raise GatewayPinError(f"Unsupported TOML value type: {type(val).__name__}")
 
 
+_SERVER_KEY_ORDER: tuple[str, ...] = ("name", "transport", "preset", "trusted", "command", "url", "tools_sha256")
 _OAUTH_KEY_ORDER: tuple[str, ...] = (
     "flow",
     "allowed_authorization_servers",
@@ -389,22 +352,20 @@ def _oauth_dict(oauth: OAuthClientConfig) -> dict[str, Any]:
     out: dict[str, Any] = {"flow": oauth.flow}
     if oauth.allowed_authorization_servers:
         out["allowed_authorization_servers"] = list(oauth.allowed_authorization_servers)
-    if oauth.client_id is not None:
-        out["client_id"] = oauth.client_id
-    if oauth.client_id_env is not None:
-        out["client_id_env"] = oauth.client_id_env
-    if oauth.client_secret_env is not None:
-        out["client_secret_env"] = oauth.client_secret_env
-    if oauth.bearer_token_env is not None:
-        out["bearer_token_env"] = oauth.bearer_token_env
+    for attr in (
+        "client_id",
+        "client_id_env",
+        "client_secret_env",
+        "bearer_token_env",
+        "resource",
+        "token_endpoint",
+        "authorization_endpoint",
+    ):
+        val = getattr(oauth, attr)
+        if val is not None:
+            out[attr] = val
     if oauth.scopes:
         out["scopes"] = list(oauth.scopes)
-    if oauth.resource is not None:
-        out["resource"] = oauth.resource
-    if oauth.token_endpoint is not None:
-        out["token_endpoint"] = oauth.token_endpoint
-    if oauth.authorization_endpoint is not None:
-        out["authorization_endpoint"] = oauth.authorization_endpoint
     if oauth.token_cache_path is not None:
         out["token_cache_path"] = str(oauth.token_cache_path)
     return out
@@ -430,32 +391,46 @@ def _server_entry_dict(result: GatewayPinResult) -> dict[str, Any]:
     return entry
 
 
-def render_server_block(result: GatewayPinResult) -> str:
-    """Render a standalone `[[servers]]` TOML block ready for inclusion in `mellyn.toml`."""
-    entry = _server_entry_dict(result)
-    lines = ["[[servers]]"]
-    for key in ("name", "transport", "preset", "trusted", "command", "url", "tools_sha256"):
-        if key in entry:
-            lines.append(f"{key} = {_toml_value(entry[key])}")
-    if "oauth" in entry and isinstance(entry["oauth"], Mapping):
-        lines.append("")
-        _emit_flat_table(lines, "servers.oauth", entry["oauth"], _OAUTH_KEY_ORDER)
-    return "\n".join(lines).rstrip() + "\n"
+def _emit_ordered_kv(
+    lines: list[str],
+    data: Mapping[str, Any],
+    preferred_order: Sequence[str] = (),
+    *,
+    include_rest: bool = True,
+    skip: Collection[str] = (),
+) -> None:
+    emitted: set[str] = set(skip)
+    for key in preferred_order:
+        if key in data and key not in emitted:
+            lines.append(f"{_toml_key(key)} = {_toml_value(data[key])}")
+            emitted.add(key)
+    if include_rest:
+        for key in sorted(data):
+            if key not in emitted:
+                lines.append(f"{_toml_key(key)} = {_toml_value(data[key])}")
 
 
 def _emit_flat_table(
     lines: list[str], header: str, data: Mapping[str, Any], preferred_order: Sequence[str] = ()
 ) -> None:
     lines.append(f"[{header}]")
-    emitted: set[str] = set()
-    for key in preferred_order:
-        if key in data:
-            lines.append(f"{_toml_key(key)} = {_toml_value(data[key])}")
-            emitted.add(key)
-    for key in sorted(data):
-        if key not in emitted:
-            lines.append(f"{_toml_key(key)} = {_toml_value(data[key])}")
+    _emit_ordered_kv(lines, data, preferred_order)
     lines.append("")
+
+
+def _emit_server_block(lines: list[str], srv: Mapping[str, Any]) -> None:
+    lines.append("[[servers]]")
+    _emit_ordered_kv(lines, srv, _SERVER_KEY_ORDER, skip=("oauth",))
+    lines.append("")
+    if isinstance(srv.get("oauth"), Mapping):
+        _emit_flat_table(lines, "servers.oauth", srv["oauth"], _OAUTH_KEY_ORDER)
+
+
+def render_server_block(result: GatewayPinResult) -> str:
+    """Render a standalone `[[servers]]` TOML block ready for inclusion in `mellyn.toml`."""
+    lines: list[str] = []
+    _emit_server_block(lines, _server_entry_dict(result))
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _serialize_policy_section(lines: list[str], policy: Mapping[str, Any]) -> None:
@@ -467,9 +442,7 @@ def _serialize_policy_section(lines: list[str], policy: Mapping[str, Any]) -> No
         "deny_on_dlp_secret",
     )
     lines.append("[policy]")
-    for key in preferred:
-        if key in policy:
-            lines.append(f"{_toml_key(key)} = {_toml_value(policy[key])}")
+    _emit_ordered_kv(lines, policy, preferred, include_rest=False)
     lines.append("")
 
     risk_tiers = policy.get("tool_risk_tiers")
@@ -490,11 +463,9 @@ def _serialize_policy_section(lines: list[str], policy: Mapping[str, Any]) -> No
             if not isinstance(rule, Mapping):
                 continue
             lines.append("[[policy.scoped_rules]]")
-            for key in rule_order:
-                if key in rule:
-                    lines.append(f"{_toml_key(key)} = {_toml_value(rule[key])}")
-            arg_equals = rule.get("arg_equals")
+            _emit_ordered_kv(lines, rule, rule_order, include_rest=False)
             lines.append("")
+            arg_equals = rule.get("arg_equals")
             if isinstance(arg_equals, Mapping) and arg_equals:
                 _emit_flat_table(lines, "policy.scoped_rules.arg_equals", arg_equals)
 
@@ -524,22 +495,9 @@ def _serialize_unified_toml(data: Mapping[str, Any]) -> str:
 
     servers = data.get("servers", [])
     if isinstance(servers, list):
-        srv_order = ("name", "transport", "preset", "trusted", "command", "url", "tools_sha256")
         for srv in servers:
-            if not isinstance(srv, Mapping):
-                continue
-            lines.append("[[servers]]")
-            emitted: set[str] = set()
-            for key in srv_order:
-                if key in srv:
-                    lines.append(f"{key} = {_toml_value(srv[key])}")
-                    emitted.add(key)
-            for key in sorted(srv):
-                if key not in emitted and key != "oauth":
-                    lines.append(f"{_toml_key(key)} = {_toml_value(srv[key])}")
-            lines.append("")
-            if isinstance(srv.get("oauth"), Mapping):
-                _emit_flat_table(lines, "servers.oauth", srv["oauth"], _OAUTH_KEY_ORDER)
+            if isinstance(srv, Mapping):
+                _emit_server_block(lines, srv)
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -676,10 +634,6 @@ def _splice_server_block(text: str, server_name: str, block: str) -> str:
             body_end -= 1
         return "\n".join([*lines[:start], *block_lines, *lines[body_end:end], *lines[end:]])
     return text.rstrip("\n") + "\n\n" + "\n".join(block_lines) + "\n"
-
-
-def _is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
 
 
 def _write_atomic(path: Path, text: str) -> Path:

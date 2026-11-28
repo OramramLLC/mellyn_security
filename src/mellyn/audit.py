@@ -16,6 +16,7 @@ from mellyn.core.audit import (
 )
 from mellyn.core.audit import (
     CoreAuditLedger,
+    CoreLedgerEntry,
     CoreLedgerVerification,
     LedgerAnchor,
     LedgerIntegrityError,
@@ -289,26 +290,7 @@ class AuditLogger:
         self.rotated_legacy_path: Path | None = self._core.rotated_legacy_path
         self.rotated_legacy_format: str | None = self._core.rotated_legacy_format
         if self._core.rotation_entry is not None:
-            rot = self._core.rotation_entry
-            rot_event = _audit_event_from_core(
-                seq=rot.seq,
-                prev_hash=rot.prev_hash,
-                entry_hash=rot.entry_hash,
-                ev=rot.event,
-            )
-            self._events.append(rot_event)
-            self._lines.append(
-                encode_ledger_line(
-                    {
-                        "schema_version": rot.schema_version,
-                        "seq": rot.seq,
-                        "prev_hash": rot.prev_hash,
-                        "entry_hash": rot.entry_hash,
-                        "source": rot.source,
-                        "event": rot.event,
-                    }
-                ).decode("utf-8")
-            )
+            self._record_core_entry(self._core.rotation_entry)
 
     @classmethod
     def open_chained(
@@ -393,6 +375,28 @@ class AuditLogger:
     def _scrub(self, text: str) -> str:
         return redact_core_secrets(text, canary_tokens=self._canary_tokens)
 
+    def _record_core_entry(self, entry: CoreLedgerEntry) -> AuditEvent:
+        final = _audit_event_from_core(
+            seq=entry.seq,
+            prev_hash=entry.prev_hash,
+            entry_hash=entry.entry_hash,
+            ev=entry.event,
+        )
+        self._events.append(final)
+        self._lines.append(
+            encode_ledger_line(
+                {
+                    "schema_version": entry.schema_version,
+                    "seq": entry.seq,
+                    "prev_hash": entry.prev_hash,
+                    "entry_hash": entry.entry_hash,
+                    "source": entry.source,
+                    "event": entry.event,
+                }
+            ).decode("utf-8")
+        )
+        return final
+
     def _emit(self, event: AuditEvent) -> AuditEvent:
         redacted_reasons = [self._scrub(reason)[:MAX_AUDIT_REASON_CHARS] for reason in event.reasons]
         redacted_taints = [self._scrub(item)[:MAX_TAINT_ENTRY_CHARS] for item in event.taint_sources]
@@ -413,27 +417,7 @@ class AuditLogger:
             core_entry = self._core.append(_gateway_event_payload(draft), source=self._source)
         except (LedgerIntegrityError, OSError) as exc:
             raise AuditChainError(str(exc)) from exc
-
-        final = _audit_event_from_core(
-            seq=core_entry.seq,
-            prev_hash=core_entry.prev_hash,
-            entry_hash=core_entry.entry_hash,
-            ev=core_entry.event,
-        )
-        self._events.append(final)
-        self._lines.append(
-            encode_ledger_line(
-                {
-                    "schema_version": core_entry.schema_version,
-                    "seq": core_entry.seq,
-                    "prev_hash": core_entry.prev_hash,
-                    "entry_hash": core_entry.entry_hash,
-                    "source": core_entry.source,
-                    "event": core_entry.event,
-                }
-            ).decode("utf-8")
-        )
-        return final
+        return self._record_core_entry(core_entry)
 
     def record(
         self,
