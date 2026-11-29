@@ -544,6 +544,44 @@ class AuditLogger:
         )
         return self._emit(event)
 
+    def record_approval_decision(
+        self,
+        *,
+        session_id: str,
+        tool_name: str,
+        mcp_server: str | None,
+        arguments: dict[str, Any],
+        decision: str,
+        risk_tier: str,
+        tainted: bool,
+        taint_sources: tuple[str, ...],
+        reasons: tuple[str, ...],
+        grant_id: str | None = None,
+        policy_id: str = "approvals.human",
+    ) -> AuditEvent:
+        """Emit a redacted, hash-chained record of a human approval or rejection decision."""
+        if decision not in ("approval_granted", "approval_rejected"):
+            raise ValueError("decision must be 'approval_granted' or 'approval_rejected'.")
+        event = AuditEvent(
+            audit_id=f"aud_{secrets.token_hex(12)}",
+            timestamp=utc_now().isoformat(),
+            session_id=session_id,
+            tool_name=tool_name,
+            mcp_server=mcp_server,
+            decision=decision,
+            risk_tier=risk_tier,
+            tainted=tainted,
+            taint_sources=list(taint_sources),
+            args_sha256=hash_arguments(arguments),
+            reasons=list(reasons),
+            policy_id=policy_id,
+            grant_id=grant_id,
+            event_type="approval_decision",
+            taint_count=len(taint_sources),
+            enforcement_mode=self._enforcement_mode,
+        )
+        return self._emit(event)
+
     def to_jsonl(self) -> str:
         """Export all recorded v2 audit entries as newline-delimited JSON."""
         return "\n".join(self._lines)

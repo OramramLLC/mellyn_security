@@ -11,7 +11,14 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from mellyn.audit import MAX_TAINT_ENTRY_CHARS, AuditLogger, format_taint_entry, hash_untrusted_identifier, redact_text
+from mellyn.audit import (
+    MAX_TAINT_ENTRY_CHARS,
+    AuditEvent,
+    AuditLogger,
+    format_taint_entry,
+    hash_untrusted_identifier,
+    redact_text,
+)
 from mellyn.egress import _CONTROL_CHARACTERS, EgressValidator, WorkspacePathGuard
 from mellyn.egress.guards import OwnedFile, owned_file_entries
 from mellyn.models import (
@@ -304,6 +311,36 @@ class Authorizer:
                 session_ttl_seconds=self.session_ttl_seconds,
             )
         return grant
+
+    def record_approval_decision(
+        self,
+        *,
+        session_id: str,
+        tool_name: str,
+        mcp_server: str | None,
+        arguments: dict[str, Any],
+        decision: str,
+        risk_tier: str,
+        tainted: bool,
+        taint_sources: tuple[str, ...],
+        reasons: tuple[str, ...],
+        grant_id: str | None = None,
+        policy_id: str = "approvals.human",
+    ) -> AuditEvent:
+        """Record a redacted, hash-chained human approval or rejection decision in the audit ledger."""
+        return self.audit.record_approval_decision(
+            session_id=session_id,
+            tool_name=tool_name,
+            mcp_server=mcp_server,
+            arguments=arguments,
+            decision=decision,
+            risk_tier=risk_tier,
+            tainted=tainted,
+            taint_sources=taint_sources,
+            reasons=reasons,
+            grant_id=grant_id,
+            policy_id=policy_id,
+        )
 
     # ---- Authorization ---------------------------------------------------------------------------
 

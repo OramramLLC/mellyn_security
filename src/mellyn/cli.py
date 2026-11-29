@@ -50,7 +50,7 @@ Setup & Control Plane:
   presets      List curated SMB MCP server presets (filesystem, fetch, github, linear, slack, postgres)
   up           Validate .env + the containers' policy, sync squid.conf from it, and run docker compose up
   proxy        Run the multi-server MCP stdio security gateway
-  approve      List, approve, or reject held gateway calls (Role.APPROVER)
+  approve      List, approve, batch-review, or reject held gateway calls (Role.APPROVER)
   sync-egress  Regenerate deploy/egress/squid.conf from a policy TOML/JSON file
   version      Print the Mellyn Security version
 
