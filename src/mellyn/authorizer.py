@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,19 @@ MAX_GRANT_USES = 100
 DEFAULT_SESSION_TTL_SECONDS = 86400
 DEFAULT_MAX_SESSIONS = 10_000
 DEFAULT_MAX_TAINT_SAMPLE = 16
+
+
+@dataclass(frozen=True)
+class GrantRequest:
+    """One exact tool call to approve inside `Authorizer.issue_grants`."""
+
+    session_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    mcp_server: str | None = None
+    mcp_method: str | None = None
+    ttl_seconds: int = 900
+    max_uses: int = 1
 
 
 def _declared_owned_files(component: object) -> tuple[OwnedFile, ...]:
@@ -288,29 +302,62 @@ class Authorizer:
         Callers must restrict this to human approvers: the API exposes it only to the approver credential,
         never to the agent credential.
         """
-        if not 0 < ttl_seconds <= MAX_GRANT_TTL_SECONDS:
-            raise ValueError(f"ttl_seconds must be between 1 and {MAX_GRANT_TTL_SECONDS} seconds.")
-        if not 0 < max_uses <= MAX_GRANT_USES:
-            raise ValueError(f"max_uses must be between 1 and {MAX_GRANT_USES}.")
-        issued_at = now or utc_now()
-        grant = ApprovalGrant(
-            grant_id=f"grt_{secrets.token_hex(10)}",
-            session_id=session_id,
-            tool_name=tool_name,
-            mcp_server=mcp_server,
-            arguments_json=canonical_json(arguments),
+        return self.issue_grants(
+            (
+                GrantRequest(
+                    session_id=session_id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    mcp_server=mcp_server,
+                    mcp_method=mcp_method,
+                    ttl_seconds=ttl_seconds,
+                    max_uses=max_uses,
+                ),
+            ),
             approved_by=approved_by,
-            expires_at=issued_at + timedelta(seconds=ttl_seconds),
-            max_uses=max_uses,
-            mcp_method=mcp_method,
-        )
+            now=now,
+        )[0]
+
+    def issue_grants(
+        self,
+        requests: Sequence[GrantRequest],
+        *,
+        approved_by: str,
+        now: datetime | None = None,
+    ) -> list[ApprovalGrant]:
+        """
+        Issue one exact-call grant per request, all or none.
+
+        Every bound is checked before anything is stored, and the state store writes the grants in one step: if
+        any request names an unknown or expired session, it raises `KeyError` and no grant from the batch exists.
+        """
+        for req in requests:
+            if not 0 < req.ttl_seconds <= MAX_GRANT_TTL_SECONDS:
+                raise ValueError(f"ttl_seconds must be between 1 and {MAX_GRANT_TTL_SECONDS} seconds.")
+            if not 0 < req.max_uses <= MAX_GRANT_USES:
+                raise ValueError(f"max_uses must be between 1 and {MAX_GRANT_USES}.")
+        issued_at = now or utc_now()
+        grants = [
+            ApprovalGrant(
+                grant_id=f"grt_{secrets.token_hex(10)}",
+                session_id=req.session_id,
+                tool_name=req.tool_name,
+                mcp_server=req.mcp_server,
+                arguments_json=canonical_json(req.arguments),
+                approved_by=approved_by,
+                expires_at=issued_at + timedelta(seconds=req.ttl_seconds),
+                max_uses=req.max_uses,
+                mcp_method=req.mcp_method,
+            )
+            for req in requests
+        ]
         with self._lock:
-            self._state.issue_grant(
-                grant,
+            self._state.issue_grants(
+                grants,
                 now=issued_at,
                 session_ttl_seconds=self.session_ttl_seconds,
             )
-        return grant
+        return grants
 
     def record_approval_decision(
         self,

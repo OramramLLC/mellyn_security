@@ -6,7 +6,7 @@ import os
 import sqlite3
 import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -200,6 +200,16 @@ class AuthorizerStateStore(Protocol):
         session_ttl_seconds: int | None,
     ) -> None: ...
 
+    def issue_grants(
+        self,
+        grants: Sequence[ApprovalGrant],
+        *,
+        now: datetime,
+        session_ttl_seconds: int | None,
+    ) -> None:
+        """Store every grant or none: raise `KeyError` without storing any if one names an unknown session."""
+        ...
+
     def list_usable_grants(self, session_id: str, *, now: datetime) -> list[ApprovalGrant]: ...
 
     def consume_grant(self, grant_id: str, *, now: datetime) -> bool: ...
@@ -344,15 +354,26 @@ class InMemoryStateStore:
         now: datetime,
         session_ttl_seconds: int | None,
     ) -> None:
+        self.issue_grants((grant,), now=now, session_ttl_seconds=session_ttl_seconds)
+
+    def issue_grants(
+        self,
+        grants: Sequence[ApprovalGrant],
+        *,
+        now: datetime,
+        session_ttl_seconds: int | None,
+    ) -> None:
         with self._lock:
             self._prune_sessions_locked(now, session_ttl_seconds)
-            state = self._sessions.get(grant.session_id)
-            if state is None:
-                raise KeyError(f"Unknown session '{grant.session_id}'.")
-            state.last_seen_at = now
+            # Check every session before storing anything, so a batch is all-or-nothing.
+            for grant in grants:
+                if grant.session_id not in self._sessions:
+                    raise KeyError(f"Unknown session '{grant.session_id}'.")
             self._prune_grants_locked(now)
-            self._grants[grant.grant_id] = grant
-            self._grant_uses[grant.grant_id] = 0
+            for grant in grants:
+                self._sessions[grant.session_id].last_seen_at = now
+                self._grants[grant.grant_id] = grant
+                self._grant_uses[grant.grant_id] = 0
 
     def list_usable_grants(self, session_id: str, *, now: datetime) -> list[ApprovalGrant]:
         with self._lock:
@@ -735,34 +756,45 @@ class SqliteStateStore:
         now: datetime,
         session_ttl_seconds: int | None,
     ) -> None:
+        self.issue_grants((grant,), now=now, session_ttl_seconds=session_ttl_seconds)
+
+    def issue_grants(
+        self,
+        grants: Sequence[ApprovalGrant],
+        *,
+        now: datetime,
+        session_ttl_seconds: int | None,
+    ) -> None:
         now_us = _dt_to_us(now)
-        expires_us = _dt_to_us(grant.expires_at)
+        # One write transaction: a KeyError or database error rolls back every grant in the batch.
         with self._lock, self._write_tx() as conn:
             self._prune_sessions_conn(conn, now, session_ttl_seconds)
-            exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grant.session_id,)).fetchone()
-            if exists is None:
-                raise KeyError(f"Unknown session '{grant.session_id}'.")
-            conn.execute(
-                "UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?",
-                (now_us, grant.session_id),
-            )
+            for grant in grants:
+                exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grant.session_id,)).fetchone()
+                if exists is None:
+                    raise KeyError(f"Unknown session '{grant.session_id}'.")
             conn.execute("DELETE FROM grants WHERE expires_at_us <= ?", (now_us,))
-            conn.execute(
-                "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                "arguments_json, approved_by, expires_at_us, max_uses, uses) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                (
-                    grant.grant_id,
-                    grant.session_id,
-                    grant.tool_name,
-                    grant.mcp_server,
-                    grant.mcp_method,
-                    grant.arguments_json,
-                    grant.approved_by,
-                    expires_us,
-                    grant.max_uses,
-                ),
-            )
+            for grant in grants:
+                conn.execute(
+                    "UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?",
+                    (now_us, grant.session_id),
+                )
+                conn.execute(
+                    "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
+                    "arguments_json, approved_by, expires_at_us, max_uses, uses) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    (
+                        grant.grant_id,
+                        grant.session_id,
+                        grant.tool_name,
+                        grant.mcp_server,
+                        grant.mcp_method,
+                        grant.arguments_json,
+                        grant.approved_by,
+                        _dt_to_us(grant.expires_at),
+                        grant.max_uses,
+                    ),
+                )
 
     @staticmethod
     def _row_to_grant(row: tuple[Any, ...]) -> ApprovalGrant:

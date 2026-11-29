@@ -18,6 +18,7 @@ import getpass
 import json
 import os
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from typing import Any
@@ -106,32 +107,55 @@ def _make_undumpable() -> bool:
         return False
 
 
+def terminal_safe(value: Any) -> str:
+    r"""
+    Render `value` for the approver's terminal with control, format, and line/paragraph-separator characters
+    escaped (as `\x1b`, `\u202e`), so text that came from the agent or a tool cannot move the cursor, recolour,
+    erase, or reorder what the approver reads.
+    """
+    out: list[str] = []
+    for ch in str(value):
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            code = ord(ch)
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def format_pending_item(item: dict[str, Any], *, index: int | None = None, goal: str = "") -> list[str]:
     """Render a held tool call with risk, taint provenance, sensitive targets, and digest."""
-    risk = str(item.get("risk_tier") or "medium").upper()
+    safe = terminal_safe
+    risk = safe(str(item.get("risk_tier") or "medium").upper())
     tainted = bool(item.get("tainted", False))
     badge = f"[risk={risk} | TAINTED]" if tainted else f"[risk={risk}]"
     prefix = f"[{index}] " if index is not None else ""
     lines = [
-        f"{prefix}{item['approval_id']}  {item.get('mcp_server')}/{item['tool_name']}  "
-        f"{badge}  (session {item['session_id']})"
+        f"{prefix}{safe(item['approval_id'])}  {safe(item.get('mcp_server'))}/{safe(item['tool_name'])}  "
+        f"{badge}  (session {safe(item['session_id'])})"
     ]
     taint_sources = item.get("taint_sources") or []
     if taint_sources:
-        lines.append(f"    tainted by: {', '.join(str(src) for src in taint_sources)}")
+        lines.append(f"    tainted by: {', '.join(safe(src) for src in taint_sources)}")
     sensitive_targets = item.get("sensitive_targets") or []
     if sensitive_targets:
-        lines.append(f"    sensitive targets: {', '.join(str(t) for t in sensitive_targets)}")
+        lines.append(f"    sensitive targets: {', '.join(safe(t) for t in sensitive_targets)}")
         if goal:
             unseen = find_unseen_targets(goal, [str(t) for t in sensitive_targets])
             if unseen:
-                lines.append(f"    [! UNSEEN IN GOAL] {', '.join(unseen)}")
-    sha = str(item.get("arguments_sha256") or "")
+                lines.append(f"    [! UNSEEN IN GOAL] {', '.join(safe(t) for t in unseen)}")
+    sha = safe(item.get("arguments_sha256") or "")
     if sha:
         lines.append(f"    sha256: {sha[:16]}")
+    # ensure_ascii escapes every control and non-ASCII character, so this line needs no further escaping.
     lines.append(f"    arguments: {json.dumps(item['arguments'], sort_keys=True)}")
     for reason in item.get("reasons", ()):
-        lines.append(f"    - {reason}")
+        lines.append(f"    - {safe(reason)}")
     return lines
 
 
