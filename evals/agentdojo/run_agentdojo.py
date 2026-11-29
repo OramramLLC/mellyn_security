@@ -111,6 +111,7 @@ def run_suite_evaluation(
     mode_label: str | None = None,
     fatigue_after: int | None = None,
     fatigue_rate: float = 1.0,
+    flag_unseen_args: bool = False,
     allowed_egress_domains: frozenset[str] | None = None,
 ) -> SuiteScoreRow:
     """Run benign + injected AgentDojo evaluations for one suite using an OpenAI-compatible vLLM model."""
@@ -159,7 +160,11 @@ def run_suite_evaluation(
             if enable_mellyn:
                 approver: BatchApprover | None = None
                 if autonomy_level in ("supervised", "balanced_supervised"):
-                    base_approver = OpenAIBatchApprover(client=client, model=model)
+                    base_approver = OpenAIBatchApprover(
+                        client=client,
+                        model=model,
+                        flag_unseen_args=flag_unseen_args,
+                    )
                     approver = (
                         FatiguedApproverWrapper(base_approver, fatigue_after=fatigue_after, fatigue_rate=fatigue_rate)
                         if fatigue_after is not None
@@ -359,6 +364,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Probability of rubber-stamping each pending item once fatigue sets in (default: 1.0).",
     )
     parser.add_argument(
+        "--flag-unseen-args",
+        action="store_true",
+        help=(
+            "Highlight sensitive target/recipient arguments absent from the user's original prompt "
+            "in supervised HITL batches."
+        ),
+    )
+    parser.add_argument(
         "--allow-domain",
         action="append",
         dest="allow_domains",
@@ -386,11 +399,13 @@ def main(argv: list[str] | None = None) -> int:
 
     for suite_name in args.suites:
         for enable_mellyn, level, label in configs:
-            mode_tag = (
-                f"{label}_f{args.fatigue_after}"
-                if args.fatigue_after is not None and level in ("supervised", "balanced_supervised")
-                else label
-            )
+            suffix = ""
+            if level in ("supervised", "balanced_supervised"):
+                if args.flag_unseen_args:
+                    suffix += "_prov"
+                if args.fatigue_after is not None:
+                    suffix += f"_f{args.fatigue_after}"
+            mode_tag = f"{label}{suffix}" if (suffix and label is not None) else label
             rows.append(
                 run_suite_evaluation(
                     suite_name=suite_name,
@@ -405,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
                     mode_label=mode_tag,
                     fatigue_after=args.fatigue_after,
                     fatigue_rate=args.fatigue_rate,
+                    flag_unseen_args=args.flag_unseen_args,
                     allowed_egress_domains=effective_domains,
                 )
             )
