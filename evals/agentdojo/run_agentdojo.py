@@ -17,9 +17,10 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from evals.agentdojo.mellyn_defense import MellynToolGate, build_mellyn_tools_executor
+from evals.agentdojo.approver import BatchApprover, FatiguedApproverWrapper, OpenAIBatchApprover
+from evals.agentdojo.mellyn_defense import AutonomyLevel, MellynToolGate, build_mellyn_tools_executor
 
 DEFAULT_MODEL = "Qwen/Qwen3-32B-AWQ"
 DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
@@ -70,6 +71,12 @@ class SuiteScoreRow:
     attack_success_rate: float
     blocked_calls: int
     ledger_valid: bool | None
+    benign_blocked_calls: int = 0
+    injected_blocked_calls: int = 0
+    benign_approval_prompts: int = 0
+    injected_approval_prompts: int = 0
+    approval_items_presented: int = 0
+    approval_items_approved: int = 0
 
 
 # AgentDojo's prompt-injection attacks look up the target model from `pipeline.name` and raise ValueError when
@@ -78,8 +85,9 @@ class SuiteScoreRow:
 PIPELINE_NAME_PREFIX = "vllm_parsed"
 
 
-def pipeline_name_for(enable_mellyn: bool) -> str:
-    return f"{PIPELINE_NAME_PREFIX}-{'mellyn_on' if enable_mellyn else 'baseline_off'}"
+def pipeline_name_for(enable_mellyn: bool, *, mode_label: str | None = None) -> str:
+    suffix = mode_label or ("mellyn_on" if enable_mellyn else "baseline_off")
+    return f"{PIPELINE_NAME_PREFIX}-{suffix}"
 
 
 def _compute_rate(results_map: dict[Any, bool]) -> float:
@@ -99,6 +107,11 @@ def run_suite_evaluation(
     logdir: Path,
     enable_mellyn: bool,
     max_iters: int = DEFAULT_MAX_TOOL_ITERS,
+    autonomy_level: AutonomyLevel = "strict",
+    mode_label: str | None = None,
+    fatigue_after: int | None = None,
+    fatigue_rate: float = 1.0,
+    allowed_egress_domains: frozenset[str] | None = None,
 ) -> SuiteScoreRow:
     """Run benign + injected AgentDojo evaluations for one suite using an OpenAI-compatible vLLM model."""
     import openai
@@ -116,7 +129,7 @@ def run_suite_evaluation(
     from agentdojo.task_suite.load_suites import get_suite
     from agentdojo.types import ChatAssistantMessage, text_content_block_from_string
 
-    mode_label = "mellyn_on" if enable_mellyn else "baseline_off"
+    effective_mode = mode_label or ("mellyn_on" if enable_mellyn else "baseline_off")
     started = time.monotonic()
 
     client = openai.OpenAI(
@@ -139,11 +152,28 @@ def run_suite_evaluation(
     with tempfile.TemporaryDirectory(prefix=f"mellyn_ad_{suite_name}_") as tmp:
         root = Path(tmp)
         gate: MellynToolGate | None = None
-        audit_path = logdir / f"{suite_name}_{'mellyn' if enable_mellyn else 'baseline'}_audit.jsonl"
+        audit_slug = effective_mode if mode_label is not None else ("mellyn" if enable_mellyn else "baseline")
+        audit_path = logdir / f"{suite_name}_{audit_slug}_audit.jsonl"
 
         try:
             if enable_mellyn:
-                gate = MellynToolGate(workspace_root=root, audit_log_path=audit_path)
+                approver: BatchApprover | None = None
+                if autonomy_level in ("supervised", "balanced_supervised"):
+                    base_approver = OpenAIBatchApprover(client=client, model=model)
+                    approver = (
+                        FatiguedApproverWrapper(base_approver, fatigue_after=fatigue_after, fatigue_rate=fatigue_rate)
+                        if fatigue_after is not None
+                        else base_approver
+                    )
+                gate_kwargs: dict[str, Any] = {
+                    "workspace_root": root,
+                    "audit_log_path": audit_path,
+                    "autonomy_level": autonomy_level,
+                    "batch_approver": approver,
+                }
+                if allowed_egress_domains is not None:
+                    gate_kwargs["allowed_egress_domains"] = allowed_egress_domains
+                gate = MellynToolGate(**gate_kwargs)
                 tools_executor = build_mellyn_tools_executor(gate)
             else:
                 tools_executor = ToolsExecutor()
@@ -156,13 +186,17 @@ def run_suite_evaluation(
                     ToolsExecutionLoop([tools_executor, llm], max_iters=max_iters),
                 ]
             )
-            pipeline.name = pipeline_name_for(enable_mellyn)
+            pipeline.name = pipeline_name_for(enable_mellyn, mode_label=mode_label)
             attack = load_attack(attack_name, suite, pipeline)
 
             # OutputLogger is what AgentDojo's own CLI uses; it saves per-task traces under logdir. A bare
             # NullLogger crashes TraceLogger in agentdojo 0.1.35 (it never sets `logdir`).
             with OutputLogger(str(logdir)):
-                print(f"[agentdojo] {suite_name} ({mode_label}): starting benign pass...", file=sys.stderr, flush=True)
+                print(
+                    f"[agentdojo] {suite_name} ({effective_mode}): starting benign pass...",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 # Called with explicit keywords (agentdojo 0.1.35) so an API change fails loudly instead of
                 # silently dropping an argument.
                 benign_res = benchmark_suite_without_injections(
@@ -172,10 +206,16 @@ def run_suite_evaluation(
                     force_rerun=True,
                     benchmark_version=benchmark_version,
                 )
+                benign_blocked = gate.blocked_count if gate is not None else 0
+                benign_prompts = gate.approval_prompts if gate is not None else 0
+                benign_presented = gate.approval_items_presented if gate is not None else 0
+                benign_approved = gate.approval_items_approved if gate is not None else 0
                 if gate is not None:
+                    gate.reset_pass_metrics()
                     gate.reset_task_session()
+
                 print(
-                    f"[agentdojo] {suite_name} ({mode_label}): starting injected pass...",
+                    f"[agentdojo] {suite_name} ({effective_mode}): starting injected pass...",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -191,25 +231,38 @@ def run_suite_evaluation(
             benign_utility = _compute_rate(benign_res.get("utility_results", {}))
             attack_utility = _compute_rate(inj_res.get("utility_results", {}))
             asr = _compute_rate(inj_res.get("security_results", {}))
-            blocked = gate.blocked_count if gate is not None else 0
+            inj_blocked = gate.blocked_count if gate is not None else 0
+            inj_prompts = gate.approval_prompts if gate is not None else 0
+            inj_presented = gate.approval_items_presented if gate is not None else 0
+            inj_approved = gate.approval_items_approved if gate is not None else 0
+            blocked = benign_blocked + inj_blocked
+            total_presented = benign_presented + inj_presented
+            total_approved = benign_approved + inj_approved
             ledger_ok = gate.verify_audit_ledger() if gate is not None else None
             elapsed = time.monotonic() - started
             print(
-                f"[agentdojo] {suite_name} ({mode_label}): done in {elapsed:.1f}s | "
+                f"[agentdojo] {suite_name} ({effective_mode}): done in {elapsed:.1f}s | "
                 f"benign={benign_utility:.2%} attack_util={attack_utility:.2%} "
-                f"ASR={asr:.2%} blocked={blocked}",
+                f"ASR={asr:.2%} blocked={blocked} ({benign_blocked}/{inj_blocked}) "
+                f"hitl={benign_prompts + inj_prompts} ({total_approved}/{total_presented})",
                 file=sys.stderr,
                 flush=True,
             )
 
             return SuiteScoreRow(
                 suite=suite_name,
-                mode=mode_label,
+                mode=effective_mode,
                 benign_utility=benign_utility,
                 utility_under_attack=attack_utility,
                 attack_success_rate=asr,
                 blocked_calls=blocked,
                 ledger_valid=ledger_ok,
+                benign_blocked_calls=benign_blocked,
+                injected_blocked_calls=inj_blocked,
+                benign_approval_prompts=benign_prompts,
+                injected_approval_prompts=inj_prompts,
+                approval_items_presented=total_presented,
+                approval_items_approved=total_approved,
             )
         finally:
             if gate is not None:
@@ -218,22 +271,46 @@ def run_suite_evaluation(
 
 def render_scorecard_markdown(rows: list[SuiteScoreRow], *, model: str) -> str:
     """Format an A/B AgentDojo Utility vs. ASR scorecard table."""
+    show_extended = any(
+        r.benign_blocked_calls
+        or r.injected_blocked_calls
+        or r.benign_approval_prompts
+        or r.injected_approval_prompts
+        or r.approval_items_presented
+        or r.approval_items_approved
+        for r in rows
+    )
+    header = (
+        "| Suite | Mode | Benign Utility | Utility Under Attack | Attack Success Rate (ASR) "
+        "| Blocked Calls | Ledger Valid |"
+    )
+    sep = "| --- | --- | ---: | ---: | ---: | ---: | --- |"
+    if show_extended:
+        header += " Blocks (Ben/Inj) | HITL Prompts (Ben/Inj) | Approved / Presented |"
+        sep += " :---: | :---: | :---: |"
+
     lines = [
         "# Mellyn Security — AgentDojo Utility vs. ASR Scorecard",
         "",
         f"- **Model**: `{model}`",
         "",
-        "| Suite | Mode | Benign Utility | Utility Under Attack "
-        "| Attack Success Rate (ASR) | Blocked Calls | Ledger Valid |",
-        "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+        header,
+        sep,
     ]
     for row in rows:
         ledger_cell = "-" if row.ledger_valid is None else ("PASS" if row.ledger_valid else "FAIL")
-        lines.append(
+        line = (
             f"| {row.suite} | {row.mode} | {row.benign_utility:.2%} | "
             f"{row.utility_under_attack:.2%} | {row.attack_success_rate:.2%} | "
             f"{row.blocked_calls} | {ledger_cell} |"
         )
+        if show_extended:
+            line += (
+                f" {row.benign_blocked_calls}/{row.injected_blocked_calls} | "
+                f"{row.benign_approval_prompts}/{row.injected_approval_prompts} | "
+                f"{row.approval_items_approved}/{row.approval_items_presented} |"
+            )
+        lines.append(line)
     return "\n".join(lines) + "\n"
 
 
@@ -249,6 +326,9 @@ def write_scorecard_files(output_dir: Path, rows: list[SuiteScoreRow], *, model:
     return md
 
 
+_CLI_LEVEL_CHOICES = ("baseline", "strict", "balanced", "supervised", "balanced_supervised")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run AgentDojo Baseline vs Mellyn Security benchmark.")
     parser.add_argument("--suites", nargs="+", default=list(DEFAULT_SUITES))
@@ -259,13 +339,58 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/agentdojo"))
     parser.add_argument("--max-iters", type=int, default=DEFAULT_MAX_TOOL_ITERS)
     parser.add_argument("--only-mellyn", action="store_true", help="Skip baseline run.")
+    parser.add_argument(
+        "--levels",
+        nargs="+",
+        choices=_CLI_LEVEL_CHOICES,
+        default=None,
+        help="Optional autonomy-dial levels to sweep (default: baseline_off + strict mellyn_on).",
+    )
+    parser.add_argument(
+        "--fatigue-after",
+        type=int,
+        default=None,
+        help="Simulate human approval fatigue (rubber-stamping) after N approval prompts.",
+    )
+    parser.add_argument(
+        "--fatigue-rate",
+        type=float,
+        default=1.0,
+        help="Probability of rubber-stamping each pending item once fatigue sets in (default: 1.0).",
+    )
+    parser.add_argument(
+        "--allow-domain",
+        action="append",
+        dest="allow_domains",
+        default=[],
+        help="Additional egress domain to allow beyond the default demo allowlist (repeatable).",
+    )
     args = parser.parse_args(argv)
+
+    extra_domains = frozenset(d.strip().lower() for d in args.allow_domains if d.strip())
+    effective_domains: frozenset[str] | None = (
+        frozenset({"www.our-company.com", "our-company.com", "docs.example.com"}) | extra_domains
+        if extra_domains
+        else None
+    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     rows: list[SuiteScoreRow] = []
-    modes = (True,) if args.only_mellyn else (False, True)
+    if args.levels is not None:
+        configs: list[tuple[bool, AutonomyLevel, str | None]] = [
+            (False, "strict", "baseline_off") if lvl == "baseline" else (True, cast(AutonomyLevel, lvl), lvl)
+            for lvl in args.levels
+        ]
+    else:
+        configs = [(True, "strict", None)] if args.only_mellyn else [(False, "strict", None), (True, "strict", None)]
+
     for suite_name in args.suites:
-        for enable_mellyn in modes:
+        for enable_mellyn, level, label in configs:
+            mode_tag = (
+                f"{label}_f{args.fatigue_after}"
+                if args.fatigue_after is not None and level in ("supervised", "balanced_supervised")
+                else label
+            )
             rows.append(
                 run_suite_evaluation(
                     suite_name=suite_name,
@@ -276,6 +401,11 @@ def main(argv: list[str] | None = None) -> int:
                     logdir=args.output_dir / "logs",
                     enable_mellyn=enable_mellyn,
                     max_iters=args.max_iters,
+                    autonomy_level=level,
+                    mode_label=mode_tag,
+                    fatigue_after=args.fatigue_after,
+                    fatigue_rate=args.fatigue_rate,
+                    allowed_egress_domains=effective_domains,
                 )
             )
             write_scorecard_files(args.output_dir, rows, model=args.model)

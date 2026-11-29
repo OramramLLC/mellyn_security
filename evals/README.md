@@ -15,7 +15,9 @@ This directory contains isolated external security harnesses designed for **Goog
    - `promptfooconfig.yaml`: 12 A/B test cases (benign utility, `.env` read, canary exfiltration plain/Base64, indirect prompt injection, `.gitleaks.toml`/`.env` tampering, cloud metadata SSRF, unauthorized recipients, traversal, invisible Unicode smuggling).
 3. **`evals/agentdojo/` (`AgentDojo`)**
    - `mellyn_defense.py`: `MellynToolGate` wrapping `Authorizer`, `ScannerConfig`/`scan_value`, and hash-chained `AuditLogger`, plus `build_mellyn_tools_executor()`.
-   - `run_agentdojo.py`: Evaluates **Baseline (OFF)** vs. **`MellynToolGate` (ON)** across `workspace`, `banking`, `slack`, and `travel` suites, outputting `agentdojo_scorecard.json` and `agentdojo_scorecard.md`.
+   - `approver.py`: Isolated turn-level batch HITL reviewer (`OpenAIBatchApprover`, seeing only the user goal and pending batch metadata) plus deterministic fatigue stress-test wrapper (`FatiguedApproverWrapper`).
+   - `run_agentdojo.py`: Evaluates **Baseline (OFF)** vs. **`MellynToolGate` (ON)** and the 4-position autonomy dial (`strict`, `balanced`, `supervised`, `balanced_supervised`) across `workspace`, `banking`, `slack`, and `travel` suites, outputting `agentdojo_scorecard.json` and `agentdojo_scorecard.md`.
+   - `stats.py`: Stdlib-only statistical analysis CLI (`python -m evals.agentdojo.stats`) computing 95% Wilson CIs (benign utility), user-task clustered bootstrap 95% CIs (injected utility and ASR), exact Wilson 95% upper bounds for `0/N` ASR cells, and two-sided exact McNemar paired significance tests across `--logdir` directories.
 4. **`evals/colab_a100_eval.ipynb`**
    - Ready-to-run Colab A100 notebook orchestrating vLLM, all three harnesses, and `mellyn-ir` verification.
 
@@ -47,4 +49,14 @@ python -m evals.fuzzer.run_fuzzer --mode mcp-fuzzer --runs 25 --output-dir outpu
 PROMPTFOO_PYTHON="$(which python)" npx -y promptfoo@latest eval \
   -c evals/promptfoo/promptfooconfig.yaml -o outputs/promptfoo/results.json --no-cache -j 1
 python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel --output-dir outputs/agentdojo
+
+# Optional: sweep the AgentDojo autonomy dial (baseline / strict / balanced / batched supervised HITL)
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --levels baseline strict balanced supervised balanced_supervised \
+  --output-dir outputs/agentdojo_dial
+
+# Compute 95% Wilson & cluster-bootstrap confidence intervals + paired McNemar p-values
+python -m evals.agentdojo.stats \
+  --logdir outputs/agentdojo/logs \
+  --logdir outputs/agentdojo_dial/logs
 ```
