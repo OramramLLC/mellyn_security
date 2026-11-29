@@ -918,7 +918,7 @@ class OAuthTokenProvider:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise OAuthError(f"Refusing non-regular OAuth token cache '{path}'.")
-            if os.name == "posix" and (st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0):
+            if sys.platform != "win32" and (st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0):
                 raise OAuthError(f"Refusing insecure permissions or ownership on OAuth token cache '{path}'.")
             if st.st_size > 65_536:
                 return None
@@ -993,7 +993,7 @@ class OAuthTokenProvider:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(tmp_path, flags, 0o600)
             try:
-                if os.name == "posix":
+                if sys.platform != "win32":
                     os.fchmod(fd, 0o600)
                 payload = (
                     json.dumps(

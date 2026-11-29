@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -314,7 +314,9 @@ def program_name(argv0: str) -> str:
     return re.sub(r"\.(exe|cmd|bat|com)$", "", name).rstrip(". ")
 
 
-def _short_option_clusters(rest: tuple[str, ...], value_letters: str, long_with_value: frozenset[str]):
+def _short_option_clusters(
+    rest: tuple[str, ...], value_letters: str, long_with_value: frozenset[str]
+) -> Iterator[tuple[str, str]]:
     """
     Yield (letter, cluster) for each short option letter before the first operand, the way getopt reads
     them: `-Ic` is `-I -c`; a letter in `value_letters` takes the rest of its cluster (`-Wignore`) or, when

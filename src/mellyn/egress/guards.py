@@ -90,6 +90,9 @@ def owned_file_entries(workspace_root: Path, owned: Iterable[OwnedFile]) -> tupl
 # split HTTP headers and log lines).
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+# WHATWG "ends in a number": a final label of digits or 0x-hex makes clients and inet_aton() parse the host as
+# legacy IPv4 (`0177.0.0.1`, `0x7f.0.0.1`, `127.1`), even if such a string was misconfigured into the allowlist.
+_NUMERIC_FINAL_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
 _STRICT_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 
@@ -123,6 +126,9 @@ class EgressValidator:
         if parsed.scheme.lower() != "https":
             return False, "Disallowed URL scheme; only https is permitted."
 
+        if not stripped.lower().startswith("https://"):
+            return False, "URL must use explicit https:// authority syntax."
+
         # Reject backslashes anywhere in the authority so WHATWG clients (`fetch`, `undici`, modern `curl`)
         # cannot split `evil.com\.allowed.example` into host `evil.com` and path `/.allowed.example`.
         raw_authority = stripped.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
@@ -148,7 +154,7 @@ class EgressValidator:
         if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".local"):
             return False, "Loopback or local hostname is forbidden."
 
-        if self._is_ip_literal(hostname):
+        if self._is_ip_literal(hostname) or _NUMERIC_FINAL_LABEL_RE.fullmatch(hostname.rsplit(".", 1)[-1]):
             return False, "Direct IP literals are forbidden; use an allowlisted domain."
 
         if not _STRICT_HOSTNAME_RE.fullmatch(hostname):
@@ -171,8 +177,8 @@ class EgressValidator:
     def _is_ip_literal(hostname: str) -> bool:
         """
         Detect IPv4 and IPv6 literals (including IPv4-mapped IPv6). Every literal is rejected, public or
-        private, so no range check is needed here. Numeric forms such as '2130706433' are not parsed as
-        IPs, but they also never match a domain in the allowlist, so they are rejected there.
+        private, so no range check is needed here. Legacy numeric forms such as '2130706433' or '127.1' are
+        not parsed as IPs here; validate_url rejects them with _NUMERIC_FINAL_LABEL_RE.
         """
         try:
             ipaddress.ip_address(hostname)
@@ -254,6 +260,13 @@ class WorkspacePathGuard:
             return False, "Path contains control characters (for example a NUL byte)."
         if _WINDOWS_DRIVE_RELATIVE_RE.match(raw_path.strip()):
             return False, "Drive-relative Windows path is forbidden."
+
+        # Check the spelling before resolve() loses trailing dots/spaces on existing Windows paths.
+        segments = raw_path.replace("\\", "/").split("/")
+        if any(part not in (".", "..") and part.endswith((" ", ".")) for part in segments):
+            return False, "Path segment ends with a dot or space."
+        if os.sep == "/" and "\\" in raw_path and ".." in segments:
+            return False, "Windows-style parent traversal is ambiguous on this filesystem."
 
         candidate = Path(raw_path)
         try:

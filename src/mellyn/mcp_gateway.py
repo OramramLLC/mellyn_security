@@ -247,6 +247,8 @@ def _resolve_executable(argv0: str, env: Mapping[str, str], launcher_cwd: Path) 
 
 def _resolve_posix_account(spec: str) -> tuple[int, int, str, str]:
     """Return `(uid, gid, username, home_dir)` for a POSIX account name or numeric UID."""
+    if sys.platform == "win32":  # `sys.platform`, not `os.name`, so mypy checks each platform's branch
+        raise RuntimeError("POSIX account lookup requires a POSIX platform.")
     import pwd
 
     pw = pwd.getpwuid(int(spec)) if spec.isdigit() else pwd.getpwnam(spec)
@@ -293,8 +295,8 @@ def _drop_gateway_privileges(gateway_user: str) -> None:
     Permanently set real, effective, and saved UID/GID (and clear supplementary groups) to `gateway_user`.
     Transitioning from UID 0 on Linux clears permitted and effective capabilities (`CAP_SETUID`, `CAP_SETGID`).
     """
-    if os.name != "posix":
-        raise RuntimeError("--gateway-user privilege separation requires a POSIX platform.")
+    if sys.platform == "win32" or sys.platform == "darwin":  # macOS has no setresuid()/setresgid()
+        raise RuntimeError("--gateway-user privilege separation requires a POSIX platform with setresuid().")
     uid, gid, uname, home = _resolve_posix_account(gateway_user)
     if os.geteuid() == uid and os.getuid() == uid and os.getegid() == gid and os.getgid() == gid:
         return
@@ -309,7 +311,7 @@ def _drop_gateway_privileges(gateway_user: str) -> None:
 
 
 def iter_bounded_frames(
-    stream: BinaryIO | TextIO, *, max_line_bytes: int = MAX_LINE_BYTES
+    stream: IO[bytes] | TextIO, *, max_line_bytes: int = MAX_LINE_BYTES
 ) -> Iterator[tuple[bytes | None, bool]]:
     """
     Yield `(frame_bytes, oversized)` from a newline-delimited stream without unbounded buffering.
@@ -486,23 +488,19 @@ class StdioDownstream:
             child_env["LOGNAME"] = child_username
 
         resolved_argv = [_resolve_executable(argv[0], child_env, launcher_cwd or Path.cwd()), *argv[1:]]
-        popen_kwargs: dict[str, Any] = {}
-        if cwd is not None:
-            popen_kwargs["cwd"] = str(cwd)
-        if user is not None:
-            popen_kwargs["user"] = user
-        if group is not None:
-            popen_kwargs["group"] = group
-        if user is not None or group is not None:
-            popen_kwargs["extra_groups"] = []
-
+        drops_privileges = user is not None or group is not None
+        # Every keyword is explicit (no **kwargs splat), so tests/test_architecture_invariants.py can prove no
+        # spawn ever receives shell= or an inherited environment. None matches Popen's own defaults.
         self.proc = subprocess.Popen(  # noqa: S603 - argv list validated by gateway_config; never a shell
             resolved_argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr if stderr is not None else sys.stderr,
             env=child_env,
-            **popen_kwargs,
+            cwd=None if cwd is None else str(cwd),
+            user=user,
+            group=group,
+            extra_groups=[] if drops_privileges else None,
         )
         self._reader = threading.Thread(target=self._read_loop, name=f"mcp-{name}-reader", daemon=True)
         self._reader.start()
@@ -838,7 +836,7 @@ class MCPGateway:
         decision: str,
         reasons: tuple[str, ...],
         payload: Any,
-        policy_id: str | None = None,
+        policy_id: str = "scanner.egress",
     ) -> None:
         snap = self.authorizer._state.get_session_snapshot(self.session_id)
         self.authorizer.audit.record_containment(
@@ -1397,7 +1395,7 @@ def _resolve_privilege_accounts(
     gateway_user: str | None, downstream_user: str | None
 ) -> tuple[int | None, int | None, str | None, str | None]:
     check_privilege_separation(
-        running_as_root=os.name == "posix" and os.geteuid() == 0,
+        running_as_root=sys.platform != "win32" and os.geteuid() == 0,
         is_pid1=os.getpid() == 1,
         gateway_user=gateway_user,
         downstream_user=downstream_user,

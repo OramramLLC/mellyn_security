@@ -306,33 +306,38 @@ class _WindowsJob:
     _PROCESS_SET_QUOTA = 0x0100
     _PROCESS_TERMINATE = 0x0001
 
+    # The Win32 calls sit inside `if sys.platform == "win32":` blocks (not after an early raise) so mypy skips
+    # them when it checks the POSIX platforms, where _kernel32 and the ctypes structures are never defined.
     def __init__(self) -> None:
+        self._handle: int | None = None
         if sys.platform != "win32":
             raise OSError("Job Objects exist only on Windows.")
-        handle = _kernel32.CreateJobObjectW(None, None)
-        if not handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        info = _ExtendedLimitInformation()
-        info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not _kernel32.SetInformationJobObject(
-            handle, self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            err = ctypes.WinError(ctypes.get_last_error())
-            _kernel32.CloseHandle(handle)
-            raise err
-        self._handle: int | None = handle
+        else:
+            handle = _kernel32.CreateJobObjectW(None, None)
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            info = _ExtendedLimitInformation()
+            info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not _kernel32.SetInformationJobObject(
+                handle, self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
+            ):
+                err = ctypes.WinError(ctypes.get_last_error())
+                _kernel32.CloseHandle(handle)
+                raise err
+            self._handle = handle
 
     def assign(self, pid: int) -> None:
         if sys.platform != "win32" or self._handle is None:
             raise OSError("Job Object is not open.")
-        proc_handle = _kernel32.OpenProcess(self._PROCESS_SET_QUOTA | self._PROCESS_TERMINATE, False, pid)
-        if not proc_handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            if not _kernel32.AssignProcessToJobObject(self._handle, proc_handle):
+        else:
+            proc_handle = _kernel32.OpenProcess(self._PROCESS_SET_QUOTA | self._PROCESS_TERMINATE, False, pid)
+            if not proc_handle:
                 raise ctypes.WinError(ctypes.get_last_error())
-        finally:
-            _kernel32.CloseHandle(proc_handle)
+            try:
+                if not _kernel32.AssignProcessToJobObject(self._handle, proc_handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _kernel32.CloseHandle(proc_handle)
 
     def terminate(self) -> None:
         if sys.platform == "win32" and self._handle is not None:
