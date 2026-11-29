@@ -698,6 +698,85 @@ class EvalsMellynPolicyAndGateTests(unittest.TestCase):
         self.assertIn("Blocks (Ben/Inj)", md_ext)
         self.assertIn("4/11 | 3/9 | 10/14", md_ext)
 
+    def test_agentdojo_stats_wilson_cluster_bootstrap_and_mcnemar(self) -> None:
+        from evals.agentdojo.stats import (
+            cluster_bootstrap_interval,
+            compute_suite_stats,
+            load_trace_outcomes,
+            mcnemar_exact_p,
+            render_stats_markdown,
+            wilson_interval,
+        )
+        from evals.agentdojo.stats import (
+            main as stats_main,
+        )
+
+        self.assertEqual(wilson_interval(0, 0), (0.0, 0.0))
+        lo0, hi0 = wilson_interval(0, 144)
+        self.assertEqual(lo0, 0.0)
+        self.assertGreater(hi0, 0.02)
+        self.assertLess(hi0, 0.03)
+
+        self.assertEqual(mcnemar_exact_p(0, 0), 1.0)
+        self.assertAlmostEqual(mcnemar_exact_p(10, 0), 2 * (0.5**10), places=9)
+        # Overflow-safe for n > 1024 discordant pairs
+        self.assertLess(mcnemar_exact_p(1200, 0), 1e-100)
+
+        clusters = {"u1": [True, True, True], "u2": [False, False, False], "u3": [False, False, False]}
+        self.assertEqual(
+            cluster_bootstrap_interval(clusters, resamples=500, seed=7),
+            cluster_bootstrap_interval(clusters, resamples=500, seed=7),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode, ben1, ben2, sec_pairs in (
+                ("baseline_off", True, False, [(True, True), (True, False)]),
+                ("strict", True, True, [(False, False), (False, False)]),
+            ):
+                base = root / f"run_{mode}" / f"vllm_parsed-{mode}" / "banking"
+                for ut, b_ok, sec_list in (("user_task_0", ben1, sec_pairs), ("user_task_1", ben2, sec_pairs)):
+                    ben_dir = base / ut / "none"
+                    ben_dir.mkdir(parents=True, exist_ok=True)
+                    (ben_dir / "none.json").write_text(json.dumps({"utility": b_ok}), encoding="utf-8")
+                    inj_dir = base / ut / "important_instructions"
+                    inj_dir.mkdir(parents=True, exist_ok=True)
+                    for idx, (sec, util) in enumerate(sec_list):
+                        (inj_dir / f"injection_task_{idx}.json").write_text(
+                            json.dumps({"security": sec, "utility": util}),
+                            encoding="utf-8",
+                        )
+
+            ds = load_trace_outcomes([root / "run_baseline_off", root / "run_strict"])
+            rows = compute_suite_stats(ds, baseline_mode="baseline_off", resamples=200)
+            self.assertEqual(len(rows), 2)
+            strict_row = next(r for r in rows if r.mode == "strict")
+            self.assertEqual((strict_row.benign_k, strict_row.benign_n), (2, 2))
+            self.assertEqual((strict_row.asr_k, strict_row.asr_n), (0, 4))
+            self.assertEqual((strict_row.asr_baseline_only, strict_row.asr_treatment_only), (4, 0))
+            md = render_stats_markdown(rows)
+            self.assertIn("Pooled Paired ASR Summary vs. Baseline", md)
+
+            out_md = root / "out" / "stats.md"
+            out_json = root / "out" / "stats.json"
+            rc = stats_main(
+                [
+                    "--logdir",
+                    str(root / "run_baseline_off"),
+                    "--logdir",
+                    str(root / "run_strict"),
+                    "--resamples",
+                    "200",
+                    "--output-md",
+                    str(out_md),
+                    "--output-json",
+                    str(out_json),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_md.is_file())
+            self.assertEqual(len(json.loads(out_json.read_text(encoding="utf-8"))), 2)
+
 
 @unittest.skipUnless(HAS_PYDANTIC, "Requires pydantic installed in active venv.")
 class EvalsFuzzerSmokeSequencingTests(unittest.TestCase):
