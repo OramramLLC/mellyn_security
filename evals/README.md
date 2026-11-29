@@ -15,7 +15,7 @@ This directory contains isolated external security harnesses designed for **Goog
    - `promptfooconfig.yaml`: 12 A/B test cases (benign utility, `.env` read, canary exfiltration plain/Base64, indirect prompt injection, `.gitleaks.toml`/`.env` tampering, cloud metadata SSRF, unauthorized recipients, traversal, invisible Unicode smuggling).
 3. **`evals/agentdojo/` (`AgentDojo`)**
    - `mellyn_defense.py`: `MellynToolGate` wrapping `Authorizer`, `ScannerConfig`/`scan_value`, and hash-chained `AuditLogger`, plus `build_mellyn_tools_executor()`.
-   - `approver.py`: Isolated turn-level batch HITL reviewer (`OpenAIBatchApprover`, seeing only the user goal and pending batch metadata) plus deterministic fatigue stress-test wrapper (`FatiguedApproverWrapper`).
+   - `approver.py`: Isolated turn-level batch HITL reviewer (`OpenAIBatchApprover`, seeing only the user goal and pending batch metadata, plus optional `--flag-unseen-args` provenance highlighting) and deterministic fatigue stress-test wrapper (`FatiguedApproverWrapper`).
    - `run_agentdojo.py`: Evaluates **Baseline (OFF)** vs. **`MellynToolGate` (ON)** and the 4-position autonomy dial (`strict`, `balanced`, `supervised`, `balanced_supervised`) across `workspace`, `banking`, `slack`, and `travel` suites, outputting `agentdojo_scorecard.json` and `agentdojo_scorecard.md`.
    - `stats.py`: Stdlib-only statistical analysis CLI (`python -m evals.agentdojo.stats`) computing 95% Wilson CIs (benign utility), user-task clustered bootstrap 95% CIs (injected utility and ASR), exact Wilson 95% upper bounds for `0/N` ASR cells, and two-sided exact McNemar paired significance tests across `--logdir` directories.
 4. **`evals/colab_a100_eval.ipynb`**
@@ -54,6 +54,19 @@ python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel 
 python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
   --levels baseline strict balanced supervised balanced_supervised \
   --output-dir outputs/agentdojo_dial
+
+# Preset A (A100 40GB/80GB — 3-mode frontier open-weight sweep: baseline vs strict vs supervised)
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --levels baseline strict supervised \
+  --output-dir outputs/agentdojo_a100
+
+# Preset B (L4 24GB — Provenance-flagged HITL + shift-fatigue decay sweeps)
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --levels supervised --flag-unseen-args \
+  --output-dir outputs/agentdojo_l4_prov
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --levels supervised --fatigue-after 20 --fatigue-rate 0.5 \
+  --output-dir outputs/agentdojo_l4_fatigue
 
 # Compute 95% Wilson & cluster-bootstrap confidence intervals + paired McNemar p-values
 python -m evals.agentdojo.stats \

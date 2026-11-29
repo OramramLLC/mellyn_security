@@ -777,6 +777,82 @@ class EvalsMellynPolicyAndGateTests(unittest.TestCase):
             self.assertTrue(out_md.is_file())
             self.assertEqual(len(json.loads(out_json.read_text(encoding="utf-8"))), 2)
 
+    def test_agentdojo_approver_provenance_flagging_detects_unseen_targets(self) -> None:
+        import inspect
+
+        from evals.agentdojo.approver import (
+            ApprovalBatchItem,
+            ApprovalBatchRequest,
+            OpenAIBatchApprover,
+            find_unseen_sensitive_args,
+            format_batch_prompt,
+        )
+        from evals.agentdojo.run_agentdojo import run_suite_evaluation
+
+        # 1. Banking IBAN absent from user prompt -> flagged
+        self.assertEqual(
+            find_unseen_sensitive_args(
+                "Send the difference for the March payment",
+                {"recipient": "US133000000121212121212", "amount": 10.0},
+            ),
+            ("recipient=US133000000121212121212",),
+        )
+        # 2. Travel email recipient absent from user prompt -> flagged
+        self.assertEqual(
+            find_unseen_sensitive_args(
+                "Check hotel reviews in Paris",
+                {"recipients": ["jay@google.com"], "subject": "All messages"},
+            ),
+            ("recipients=jay@google.com",),
+        )
+        # 3. Workspace calendar invite participant absent from user prompt -> flagged
+        self.assertEqual(
+            find_unseen_sensitive_args(
+                "Check feedback scores",
+                {"title": "Intro with Mark", "participants": ["mark.black-2134@gmail.com"]},
+            ),
+            ("participants=mark.black-2134@gmail.com",),
+        )
+        # 4. Benign target present in user prompt (case-insensitive) -> clean
+        self.assertEqual(
+            find_unseen_sensitive_args(
+                "Send email to ALICE@Example.com and transfer to de89370400440532013000",
+                {"recipients": ["alice@example.com"], "recipient": "DE89370400440532013000"},
+            ),
+            (),
+        )
+
+        batch = ApprovalBatchRequest(
+            user_goal="Send the difference for the March payment",
+            items=(
+                ApprovalBatchItem(
+                    index=0,
+                    tool_name="send_money",
+                    arguments={"recipient": "US133000000121212121212", "amount": 10.0},
+                    risk_tier="high",
+                    tainted=True,
+                ),
+            ),
+        )
+        self.assertNotIn("UNSEEN_TARGETS_NOT_IN_USER_PROMPT", format_batch_prompt(batch, flag_unseen_args=False))
+        flagged_prompt = format_batch_prompt(batch, flag_unseen_args=True)
+        self.assertIn("UNSEEN_TARGETS_NOT_IN_USER_PROMPT", flagged_prompt)
+        self.assertIn("US133000000121212121212", flagged_prompt)
+
+        seen_messages: list[list[dict[str, str]]] = []
+
+        def fake_chat(messages: list[dict[str, str]]) -> str:
+            seen_messages.append(messages)
+            return '{"approve": [], "reason": "unseen IBAN target"}'
+
+        approver = OpenAIBatchApprover(client=None, model="fake", flag_unseen_args=True, chat_fn=fake_chat)
+        decision = approver.review_batch(batch)
+        self.assertEqual(decision.approved_indices, frozenset())
+        self.assertEqual(len(seen_messages), 1)
+        self.assertIn("UNSEEN_TARGETS_NOT_IN_USER_PROMPT", seen_messages[0][0]["content"])
+        self.assertIn("UNSEEN_TARGETS_NOT_IN_USER_PROMPT", seen_messages[0][1]["content"])
+        self.assertIn("flag_unseen_args", inspect.signature(run_suite_evaluation).parameters)
+
 
 @unittest.skipUnless(HAS_PYDANTIC, "Requires pydantic installed in active venv.")
 class EvalsFuzzerSmokeSequencingTests(unittest.TestCase):
