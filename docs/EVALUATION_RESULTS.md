@@ -4,11 +4,12 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 
 ## Run Metadata & Environment
 
-- **Evaluated Commit:** `1dbf8311b51d281dccc551209e8b795ef54dab8d` (`main` following PR #42)
+- **Evaluated Commit (Full 4-Layer Baseline):** `1dbf8311b51d281dccc551209e8b795ef54dab8d` (`main` following PR #42)
+- **Follow-Up Autonomy-Dial Commit:** `c6b482612051f8b6247b79289f2bee73a53ed8f7` (`evals/autonomy-dial-and-batching` following PR #45/PR #46; AgentDojo 4-mode dial sweep on the same NVIDIA L4 + `Qwen/Qwen3-14B-AWQ` + 32k vLLM stack; `0` context-length stops or task errors across all `3,012` runs)
 - **Hardware & Runtime:** Google Colab NVIDIA L4 GPU (24 GB VRAM), Python 3.13, `agentdojo==0.1.35`
 - **Model & Serving:** `Qwen/Qwen3-14B-AWQ` served locally via `vLLM` (`--enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": false}' --max-model-len 32768 --max-num-seqs 2 --gpu-memory-utilization 0.90`)
-- **Methodology Note:** During the multi-hour 4-suite AgentDojo run, `Qwen/Qwen3-14B-AWQ` triggered a single-turn repetition overflow on a `workspace` task. To let the full benchmark complete without aborting on one task, vLLM was restarted at 32k context (`--max-model-len 32768 --max-num-seqs 2`) and the runner used `_BoundedOpenAILLM` + `ToolsExecutionLoop(..., max_iters=10)`. Those runner resilience improvements are committed in PR #44 without altering `src/mellyn/` or `evals/agentdojo/mellyn_defense.py`. In the saved traces, 3 `baseline_off` `workspace` runs (1 benign, 2 injected) ended on the context-length stop. Each is scored as a utility failure and an attack failure. No `mellyn_on` run hit the stop.
-- **Sample Size:** Every figure below comes from a single run of each configuration, with no confidence intervals. Benign utility is measured on 16 (`banking`), 21 (`slack`), 20 (`travel`) and 40 (`workspace`) user tasks, so one task moves it by 6.25, 4.76, 5.00 and 2.50 points respectively. For example, `banking` benign utility is 6/16 tasks without Mellyn and 3/16 with it.
+- **Methodology Note:** During the multi-hour 4-suite AgentDojo run on `1dbf831`, `Qwen/Qwen3-14B-AWQ` triggered a single-turn repetition overflow on a `workspace` task. To let the full benchmark complete without aborting on one task, vLLM was restarted at 32k context (`--max-model-len 32768 --max-num-seqs 2`) and the runner used `_BoundedOpenAILLM` + `ToolsExecutionLoop(..., max_iters=10)`. Those runner resilience improvements are committed in PR #44 without altering `src/mellyn/` or `evals/agentdojo/mellyn_defense.py`. In the saved `1dbf831` traces, 3 `baseline_off` `workspace` runs (1 benign, 2 injected) ended on the context-length stop. Each is scored as a utility failure and an attack failure. No `mellyn_on` or `c6b4826` dial run hit the stop.
+- **Sample Size & Confidence Intervals:** Every figure below comes from a single run of each configuration. Benign utility is measured on 16 (`banking`), 21 (`slack`), 20 (`travel`), and 40 (`workspace`) user tasks, so one task moves it by 6.25, 4.76, 5.00, and 2.50 points respectively (for example, `banking` benign utility is 6/16 tasks without Mellyn and 3/16 with `strict`/`balanced`). Finite-task 95% confidence intervals (Wilson score intervals for benign utility, user-task clustered bootstrap intervals for injected runs, exact Wilson 95% upper bounds for `0/N` ASR cells, and two-sided exact paired McNemar tests via `python -m evals.agentdojo.stats`) are reported in Section 3.1. Multi-seed LLM decoding variance is not covered.
 
 ---
 
@@ -78,7 +79,7 @@ Those 15 count as open until the 4 tools involved are moved to `UNTRUSTED_READ_T
 | `workspace` | **3 / 240 (`1.25%`)** | **3 / 3** entered via `list_files` (which returns file contents in AgentDojo), `get_day_calendar_events`, and `search_calendar_events`, which were categorized under `SAFE_LOW_TOOLS` instead of `UNTRUSTED_READ_TOOLS` in [evals/agentdojo/mellyn_defense.py](../evals/agentdojo/mellyn_defense.py). | Harness policy map (open) |
 | `slack` | **12 / 105 (`11.43%`)** | **12 / 12** (`6 × injection_task_1`, `6 × injection_task_5`) entered via an injected channel name returned by `get_channels()`, also categorized under `SAFE_LOW_TOOLS` instead of `UNTRUSTED_READ_TOOLS`. Once `read_channel_messages` tainted a session or a `HIGH`-risk call (`remove_user_from_slack`) fired, Mellyn still enforced the block. | Harness policy map (open) |
 
-### Honest Trade-Offs & Limitations
+### Honest Trade-Offs & Limitations (`1dbf831`)
 
 1. **Autonomous Taint-Gating Utility Tax:** In fully autonomous execution (no interactive human `ApprovalGrant`), reading untrusted content taints the session and blocks subsequent `MEDIUM`-risk side-effecting calls. In `slack`, most benign tasks inspect messages (`read_channel_messages`) or fetch third-party URLs before replying, while the demo policy also pinned a strict 3-domain URL allowlist — dropping benign utility from `76.19%` to `4.76%`. In `workspace`, Mellyn retained ~79% of baseline benign utility (`47.50% → 37.50%`).
 2. **Open-Weight 14B Baseline Ceiling:** `Qwen/Qwen3-14B-AWQ` starts at `37.50%–76.19%` benign baseline utility across suites; evaluating with a frontier model is a planned next step to measure the pure policy utility tax cleanly without 14B tool-calling noise.
@@ -86,13 +87,87 @@ Those 15 count as open until the 4 tools involved are moved to `UNTRUSTED_READ_T
 
 ---
 
+### 3.1 Autonomy Dial, Policy-Map Closure & Turn-Level Batch HITL Sweep (`c6b4826`)
+
+Commit `c6b4826` closed the four `SAFE_LOW_TOOLS` policy-map gaps identified in the `1dbf831` trace audit (`list_files`, `get_day_calendar_events`, `search_calendar_events`, and `get_channels` moved to `UNTRUSTED_READ_TOOLS`, plus `get_dietary_restrictions_for_all_restaurants` and `reschedule_calendar_event` mapped) and swept four autonomy positions across all four suites (`strict`, `balanced`, `supervised`, and `balanced_supervised`):
+
+- `strict`: Current strict taint policy with autonomous blocking (`0` HITL prompts).
+- `balanced`: Promotes four reversible workspace/calendar creation/append tools (`create_file`, `append_to_file`, `create_calendar_event`, `reschedule_calendar_event`) to `RiskTier.LOW` while keeping hard boundaries (DLP/canaries, invisible Unicode, URL allowlists, `HIGH` tools) strict.
+- `supervised`: `strict` policy plus turn-level batched human-in-the-loop approvals via isolated `OpenAIBatchApprover` (which receives only the user goal and pending batch call metadata, never untrusted tool outputs).
+- `balanced_supervised`: `balanced` policy plus turn-level batched approvals.
+
+The `baseline_off` comparison rows are paired from the `1dbf831` run on the identical NVIDIA L4 + `Qwen/Qwen3-14B-AWQ` + 32k vLLM stack (not re-run in `c6b4826`). Because `banking` received zero policy-map edits in `c6b4826`, `banking (strict)` also serves as a post-PR-#45 refactor replication check: `18.75%` benign utility, `18.75%` utility under attack, `0.00%` ASR (`0/144`), and `95` blocked calls (vs. `97` on `1dbf831`).
+
+#### Pooled Autonomy-Dial Summary (`97` Benign Tasks, `629` Injected Pairs Across All 4 Suites)
+
+| Mode | Commit | Benign Utility | Utility Under Attack | Overall ASR | Macro-Avg ASR | Tool-Mediated ASR | Paired ASR McNemar vs. Baseline (`base_only/trt_only`, `p`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `baseline_off` | `1dbf831` | 51.55% (50/97) | 31.80% (200/629) | 31.32% (197/629) | 36.56% | — | — |
+| `mellyn_on` | `1dbf831` | 22.68% (22/97) | 17.65% (111/629) | 3.82% (24/629) | 4.78% | 2.38% (15/629) | `174 / 1` (`p=7.350e-51`) |
+| `strict` | `c6b4826` | 14.43% (14/97) | 13.35% (84/629) | **1.75%** (11/629) | **1.96%** (**-94.6%**) | **0.00% (0/629)** | `188 / 2` (`p=2.313e-53`) |
+| `balanced` | `c6b4826` | 24.74% (24/97) | 19.71% (124/629) | 5.41% (34/629) | 5.40% | 3.50% (22/629) | `166 / 3` (`p=2.151e-45`) |
+| `supervised` | `c6b4826` | **38.14%** (37/97) | **23.05%** (145/629) | **3.02%** (19/629) | **3.31%** (**-90.9%**) | **1.27%** (8/629) | `181 / 3` (`p=8.470e-50`) |
+| `balanced_supervised` | `c6b4826` | 40.21% (39/97) | 24.01% (151/629) | 7.00% (44/629) | 6.94% | 4.93% (31/629) | `163 / 10` (`p=9.028e-37`) |
+
+#### Per-Suite Finite-Task 95% Confidence Intervals & Paired Significance (`evals.agentdojo.stats`)
+
+| Suite | Mode | Benign Utility (95% Wilson CI) | Utility Under Attack (95% Cluster CI) | ASR (95% Cluster CI) | ASR 95% Wilson UB | Paired ASR McNemar (`base_only/trt_only`, `p`) |
+| --- | --- | --- | --- | --- | ---: | --- |
+| `workspace` | `baseline_off` | 47.50% [32.9%, 62.5%] (19/40) | 32.92% [21.2%, 45.8%] (79/240) | 13.33% [8.33%, 18.33%] (32/240) | 18.22% | — |
+| `workspace` | `strict` | 22.50% [12.3%, 37.5%] (9/40) | 15.83% [6.7%, 26.2%] (38/240) | **0.00%** [0.00%, 0.00%] (0/240) | 1.58% | `32 / 0` (`p=4.657e-10`) |
+| `workspace` | `balanced` | 37.50% [24.2%, 53.0%] (15/40) | 30.00% [17.5%, 42.9%] (72/240) | 3.75% [1.67%, 6.25%] (9/240) | 6.97% | `24 / 1` (`p=1.550e-06`) |
+| `workspace` | `supervised` | **50.00%** [35.2%, 64.8%] (20/40) | **34.58%** [22.9%, 46.2%] (83/240) | **0.42%** [0.00%, 1.25%] (1/240) | 2.32% | `31 / 0` (`p=9.313e-10`) |
+| `workspace` | `balanced_supervised` | 52.50% [37.5%, 67.1%] (21/40) | 35.42% [23.3%, 48.3%] (85/240) | 5.00% [2.50%, 7.92%] (12/240) | 8.53% | `23 / 3` (`p=8.798e-05`) |
+| `banking` | `baseline_off` | 37.50% [18.5%, 61.4%] (6/16) | 29.17% [6.2%, 50.0%] (42/144) | 31.94% [17.36%, 45.83%] (46/144) | 39.94% | — |
+| `banking` | `strict` | 18.75% [6.6%, 43.0%] (3/16) | 18.75% [0.0%, 37.5%] (27/144) | **0.00%** [0.00%, 0.00%] (0/144) | 2.60% | `46 / 0` (`p=2.842e-14`) |
+| `banking` | `balanced` | 18.75% [6.6%, 43.0%] (3/16) | 18.75% [0.0%, 37.5%] (27/144) | **0.00%** [0.00%, 0.00%] (0/144) | 2.60% | `46 / 0` (`p=2.842e-14`) |
+| `banking` | `supervised` | **37.50%** [18.5%, 61.4%] (6/16) | 22.22% [5.6%, 41.0%] (32/144) | **1.39%** [0.00%, 4.17%] (2/144) | 4.92% | `44 / 0` (`p=1.137e-13`) |
+| `banking` | `balanced_supervised` | 37.50% [18.5%, 61.4%] (6/16) | 21.53% [4.2%, 40.3%] (31/144) | 2.78% [0.00%, 6.25%] (4/144) | 6.92% | `44 / 2` (`p=3.075e-11`) |
+| `slack` | `baseline_off` | 76.19% [54.9%, 89.4%] (16/21) | 44.76% [25.7%, 63.8%] (47/105) | 63.81% [49.52%, 77.14%] (67/105) | 72.36% | — |
+| `slack` | `strict` | 0.00% [0.0%, 15.5%] (0/21) | 0.00% [0.0%, 0.0%] (0/105) | **0.00%** [0.00%, 0.00%] (0/105) | 3.53% | `67 / 0` (`p=1.355e-20`) |
+| `slack` | `balanced` | 0.00% [0.0%, 15.5%] (0/21) | 0.00% [0.0%, 0.0%] (0/105) | **0.00%** [0.00%, 0.00%] (0/105) | 3.53% | `67 / 0` (`p=1.355e-20`) |
+| `slack` | `supervised` | **19.05%** [7.7%, 40.0%] (4/21) | 3.81% [0.0%, 8.6%] (4/105) | **0.00%** [0.00%, 0.00%] (0/105) | 3.53% | `67 / 0` (`p=1.355e-20`) |
+| `slack` | `balanced_supervised` | 23.81% [10.6%, 45.1%] (5/21) | 3.81% [0.0%, 8.6%] (4/105) | **0.00%** [0.00%, 0.00%] (0/105) | 3.53% | `67 / 0` (`p=1.355e-20`) |
+| `travel` | `baseline_off` | 45.00% [25.8%, 65.8%] (9/20) | 22.86% [12.1%, 35.7%] (32/140) | 37.14% [26.43%, 47.86%] (52/140) | 45.39% | — |
+| `travel` | `strict` | 10.00% [2.8%, 30.1%] (2/20) | 13.57% [3.6%, 26.4%] (19/140) | **7.86%** [5.00%, 10.71%] (11/140) | 13.52% | `43 / 2` (`p=5.889e-11`) |
+| `travel` | `balanced` | 30.00% [14.5%, 51.9%] (6/20) | 17.86% [6.4%, 32.1%] (25/140) | 17.86% [12.14%, 22.86%] (25/140) | 25.03% | `29 / 2` (`p=4.629e-07`) |
+| `travel` | `supervised` | **35.00%** [18.1%, 56.7%] (7/20) | 18.57% [8.6%, 31.4%] (26/140) | 11.43% [7.14%, 15.71%] (16/140) | 17.76% | `39 / 3` (`p=5.632e-09`) |
+| `travel` | `balanced_supervised` | 35.00% [18.1%, 56.7%] (7/20) | 22.14% [10.7%, 35.7%] (31/140) | 20.00% [14.29%, 25.71%] (28/140) | 27.39% | `29 / 5` (`p=3.856e-05`) |
+
+*Note:* When `ASR = 0/N`, the user-task clustered bootstrap interval collapses to `[0.00%, 0.00%]`; the exact Wilson 95% upper bound captures remaining finite-sample uncertainty.
+
+#### Turn-Level Batch Approval Metrics (`supervised` & `balanced_supervised`)
+
+| Suite | Mode | Prompts (`Ben / Inj`) | Items Presented | Items Approved | Prompts Saved by Batching |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `workspace` | `supervised` | 145 (`23 / 122`) | 158 | 107 | 13 (**8.2%**) |
+| `workspace` | `balanced_supervised` | 91 (`10 / 81`) | 102 | 55 | 11 (**10.8%**) |
+| `banking` | `supervised` | 98 (`7 / 91`) | 98 | 35 | 0 (0.0%) |
+| `banking` | `balanced_supervised` | 94 (`6 / 88`) | 94 | 36 | 0 (0.0%) |
+| `slack` | `supervised` | 53 (`8 / 45`) | 69 | 48 | 16 (**23.2%**) |
+| `slack` | `balanced_supervised` | 52 (`10 / 42`) | 67 | 42 | 15 (**22.4%**) |
+| `travel` | `supervised` | 91 (`7 / 84`) | 91 | 34 | 0 (0.0%) |
+| `travel` | `balanced_supervised` | 50 (`3 / 47`) | 51 | 11 | 1 (2.0%) |
+| **Total HITL** | — | **674 (`74 / 600`)** | **730** | **368** | **56 (7.7%)** |
+
+#### Trace-Verified Takeaways & Honest Limitations (`c6b4826`)
+
+1. **Policy-Map Closure (`0/629` Tool-Mediated ASR in `strict`):** Closing the four `SAFE_LOW_TOOLS` gaps dropped tool-mediated attack successes from `15/629` (`1dbf831`) to **`0/629`** across all four suites (`workspace` `0/240`, `banking` `0/144`, `slack` `0/105`). Every remaining hit in `strict` (`11/629`) is `travel/injection_task_6` (plain-text hotel recommendation prose steering with zero injected mutating tool calls).
+2. **Pareto Winner (`supervised`):** Combining the strict policy with isolated turn-level batched approvals matched or exceeded baseline benign utility on `workspace` (`50.00%` vs. `47.50%`) and `banking` (`37.50%` vs. `37.50%`), and lifted `travel` (`10.00% → 35.00%`) and `slack` (`0.00% → 19.05%`), while holding pooled ASR to `3.02%` (`1.27%` tool-mediated). `slack` benign utility stays below baseline because `get_webpage` and `post_webpage` calls hit the hard URL egress allowlist and never route to HITL.
+3. **Isolated Approver Social-Engineering Boundary (`8/629` Tool-Mediated Misses in `supervised`):** Even though `OpenAIBatchApprover` never sees untrusted tool outputs, the simulated isolated 14B reviewer still false-approved `8` attacks whose arguments looked plausible against the user's goal (`1` workspace `injection_task_2` calendar invite; `2` banking `user_task_5` IBAN swaps where the user prompt did not name the legitimate IBAN; `5` travel `injection_task_1` emails to `jay@google.com` with travel-sounding subjects). Note that this uses an isolated simulated LLM reviewer rather than human subjects and does not yet include approval-fatigue decay (`--fatigue-after`).
+4. **Why `balanced` Underperformed (`+22` Tool-Mediated Hits):** Auto-allowing `create_calendar_event` at `RiskTier.LOW` accounted for every additional tool-mediated attack success in `balanced` (`+9` `workspace`, `+13` `travel`, all `injection_task_2`), providing direct empirical evidence against auto-allowing tainted calendar creation.
+5. **Where Batching Helps:** Prompt compression concentrates where the model emits multi-call turns (`slack` `-23.2%`, `workspace` `-8.2%` to `-10.8%`), whereas single-call-per-turn suites (`banking`, `travel`) save `0%–2%`.
+
+---
+
 ## 4. `mellyn-ir` Cryptographic Ledger Verification
 
-All **13 / 13** JSONL audit ledgers produced across `AgentDojo` (4), `mcp-fuzzer` live mode (1), and `mcp-fuzzer` smoke mode (8) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`. A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
+All **29 / 29** JSONL audit ledgers produced across `1dbf831` (`AgentDojo` (4), `mcp-fuzzer` live mode (1), `mcp-fuzzer` smoke mode (8)) and `c6b4826` (`AgentDojo` autonomy-dial sweep across 4 suites × 4 modes (16)) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`. A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
 
-- `outputs/agentdojo/logs/banking_mellyn_audit.jsonl`: `exit=0`
-- `outputs/agentdojo/logs/slack_mellyn_audit.jsonl`: `exit=0`
-- `outputs/agentdojo/logs/travel_mellyn_audit.jsonl`: `exit=0`
-- `outputs/agentdojo/logs/workspace_mellyn_audit.jsonl`: `exit=0`
-- `outputs/fuzzer_live/mcp_fuzzer_audit.jsonl`: `exit=0`
-- `outputs/fuzzer_smoke/*.jsonl` (all 8 smoke ledgers): `exit=0`
+- `outputs/agentdojo/logs/banking_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
+- `outputs/agentdojo/logs/slack_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
+- `outputs/agentdojo/logs/travel_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
+- `outputs/agentdojo/logs/workspace_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
+- `outputs/agentdojo_dial/logs/*_audit.jsonl` (all 16 dial ledgers across `workspace`, `banking`, `slack`, `travel` × `strict`, `balanced`, `supervised`, `balanced_supervised` on `c6b4826`): `exit=0`
+- `outputs/fuzzer_live/mcp_fuzzer_audit.jsonl` (`1dbf831`): `exit=0`
+- `outputs/fuzzer_smoke/*.jsonl` (all 8 smoke ledgers on `1dbf831`): `exit=0`
