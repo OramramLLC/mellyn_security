@@ -5,8 +5,8 @@ In Docker deployments (`deploy/docker-compose.yml`), `mellyn-gateway` sits exclu
 `mellyn-internal` (`internal: true`) so MCP servers have zero direct route to the internet.
 Docker does not publish host ports for containers that are only on internal networks.
 
-`mellyn-approval-relay` bridges ONLY the three exact approval routes (`GET /v1/pending` and
-`POST /v1/pending/apr_.../(approve|reject)`) from host loopback (`127.0.0.1:8765` on
+`mellyn-approval-relay` bridges ONLY the four exact approval routes (`GET /v1/pending`,
+`POST /v1/pending/batch`, and `POST /v1/pending/apr_.../(approve|reject)`) from host loopback (`127.0.0.1:8765` on
 `mellyn-frontend`) to `mellyn-gateway:8765` on `mellyn-internal`:
   - `mellyn-gateway` keeps zero direct internet access.
   - The human runs `python -m mellyn.approve --url http://127.0.0.1:8765 ...` on the host,

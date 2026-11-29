@@ -13,6 +13,7 @@ port (for instance through a shell tool) still cannot approve anything.
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import re
 import secrets
@@ -20,13 +21,15 @@ import socket
 import threading
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.message import Message
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
+from mellyn.audit import hash_arguments
 from mellyn.authorizer import MAX_GRANT_TTL_SECONDS, MAX_GRANT_USES, Authorizer
 from mellyn.core.strict_input import parse_content_length, strict_json_loads
 from mellyn.credentials import CredentialConfig, Role
@@ -51,7 +54,42 @@ APPROVAL_REQUEST_DEADLINE_SECONDS = 30.0
 MAX_CONCURRENT_APPROVAL_CONNECTIONS = 32
 API_KEY_HEADER = "X-Mellyn-API-Key"
 PENDING_LIST_PATH = "/v1/pending"
+PENDING_BATCH_PATH = "/v1/pending/batch"
+MAX_BATCH_DECISIONS = 20
+MAX_TAINT_SOURCES_IN_PENDING = 10
+MAX_SENSITIVE_TARGETS = 12
+_APPROVAL_ID_RE = re.compile(r"^apr_[A-Za-z0-9_-]{8,64}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _APPROVE_PATH = re.compile(r"^/v1/pending/(apr_[A-Za-z0-9_-]{8,64})/(approve|reject)$")
+_SENSITIVE_ARG_KEYS = frozenset(
+    {
+        "recipient",
+        "recipients",
+        "to",
+        "cc",
+        "bcc",
+        "participants",
+        "email",
+        "emails",
+        "iban",
+        "account",
+        "url",
+        "urls",
+        "uri",
+        "path",
+        "file_path",
+        "target",
+        "channel",
+        "channels",
+        "user",
+        "users",
+        "host",
+        "domain",
+    }
+)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{10,30}\b")
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 
 class _ReadableBinaryStream(Protocol):
@@ -93,17 +131,72 @@ def parse_approval_route(method: str, path: str) -> tuple[str | None, str] | Non
     """
     Parse an exact approval HTTP route shared by the approval server and loopback relay.
 
-    Returns `(None, "list")` for `GET /v1/pending`, `(approval_id, "approve" | "reject")`
-    for `POST /v1/pending/apr_.../(approve|reject)`, or `None` for any other method/path.
+    Returns `(None, "list")` for `GET /v1/pending`, `(None, "batch")` for `POST /v1/pending/batch`,
+    `(approval_id, "approve" | "reject")` for `POST /v1/pending/apr_.../(approve|reject)`, or `None`
+    for any other method/path.
     """
     if method == "GET" and path == PENDING_LIST_PATH:
         return (None, "list")
     if method == "POST":
+        if path == PENDING_BATCH_PATH:
+            return (None, "batch")
         match = _APPROVE_PATH.fullmatch(path)
         if match is not None:
             approval_id, action = match.groups()
             return (approval_id, action)
     return None
+
+
+def _collect_sensitive_values(key: str, value: Any, out: list[tuple[str, str]]) -> None:
+    if isinstance(value, dict):
+        for child_k, child_v in value.items():
+            _collect_sensitive_values(str(child_k), child_v, out)
+        return
+    if isinstance(value, (list, tuple)):
+        for elem in value:
+            _collect_sensitive_values(key, elem, out)
+        return
+    if not isinstance(value, str):
+        return
+    stripped = value.strip()
+    if key.lower() in _SENSITIVE_ARG_KEYS and len(stripped) >= 3:
+        out.append((key, stripped))
+    for pattern in (_EMAIL_RE, _IBAN_RE, _URL_RE):
+        for match in pattern.findall(stripped):
+            out.append((key, match))
+
+
+def extract_sensitive_targets(arguments: dict[str, Any], *, max_items: int = MAX_SENSITIVE_TARGETS) -> tuple[str, ...]:
+    """Extract deterministic target/recipient/email/IBAN/URL strings from tool-call arguments."""
+    collected: list[tuple[str, str]] = []
+    _collect_sensitive_values("", arguments, collected)
+    unique = {f"{key}={val}" for key, val in collected if val}
+    return tuple(sorted(unique)[:max_items])
+
+
+def find_unseen_targets(user_goal: str, sensitive_targets: Sequence[str]) -> tuple[str, ...]:
+    """Return `key=val` entries whose value does not appear in `user_goal` (case-insensitive)."""
+    goal_fold = user_goal.casefold()
+    unseen: list[str] = []
+    for entry in sensitive_targets:
+        _, _, val = entry.partition("=")
+        check = val or entry
+        if check and check.casefold() not in goal_fold:
+            unseen.append(entry)
+    return tuple(unseen)
+
+
+def _scrub_json_value(value: Any, scrub_fn: Callable[[str], str]) -> Any:
+    """Recursively scrub strings in a JSON-compatible tree for safe display without mutating `value`."""
+    if isinstance(value, str):
+        return scrub_fn(value)
+    if isinstance(value, dict):
+        return {k: _scrub_json_value(v, scrub_fn) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_json_value(item, scrub_fn) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_json_value(item, scrub_fn) for item in value]
+    return value
 
 
 class ApprovalRedirectError(urllib.error.URLError):
@@ -133,6 +226,37 @@ def build_approval_opener(*extra_handlers: urllib.request.BaseHandler) -> urllib
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler(), *extra_handlers)
 
 
+class BatchNotFoundError(KeyError):
+    """Raised when one or more approval IDs in a batch are unknown or expired."""
+
+
+class BatchConflictError(ValueError):
+    """Raised when an approval item's arguments_sha256 does not match the held call."""
+
+
+@dataclass(frozen=True)
+class BatchDecisionItem:
+    """Single item inside an atomic `POST /v1/pending/batch` request."""
+
+    approval_id: str
+    action: Literal["approve", "reject"]
+    arguments_sha256: str | None = None
+    ttl_seconds: int = 900
+    max_uses: int = 1
+
+
+@dataclass(frozen=True)
+class BatchDecisionResult:
+    """Per-item outcome returned by `PendingApprovals.apply_batch`."""
+
+    approval_id: str
+    action: Literal["approve", "reject"]
+    grant_id: str | None = None
+    max_uses: int | None = None
+    expires_at: str | None = None
+    rejected: bool = False
+
+
 @dataclass(frozen=True)
 class PendingApproval:
     approval_id: str
@@ -144,12 +268,43 @@ class PendingApproval:
     audit_id: str
     created_at: datetime = field(default_factory=utc_now)
     mcp_method: str | None = None
+    risk_tier: str = "medium"
+    tainted: bool = False
+    taint_sources: tuple[str, ...] = ()
+    arguments_sha256: str = ""
+    sensitive_targets: tuple[str, ...] = ()
+    display_arguments: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["reasons"] = list(self.reasons)
-        data["created_at"] = self.created_at.isoformat()
-        return data
+        shown_args = self.display_arguments if self.display_arguments is not None else dict(self.arguments)
+        return {
+            "approval_id": self.approval_id,
+            "session_id": self.session_id,
+            "mcp_server": self.mcp_server,
+            "tool_name": self.tool_name,
+            "arguments": shown_args,
+            "reasons": list(self.reasons),
+            "audit_id": self.audit_id,
+            "created_at": self.created_at.isoformat(),
+            "mcp_method": self.mcp_method,
+            "risk_tier": self.risk_tier,
+            "tainted": self.tainted,
+            "taint_sources": list(self.taint_sources),
+            "arguments_sha256": self.arguments_sha256 or hash_arguments(self.arguments),
+            "sensitive_targets": list(self.sensitive_targets),
+        }
+
+
+def _validate_grant_bounds(approved_by: Any, ttl_seconds: Any, max_uses: Any) -> str:
+    if not isinstance(approved_by, str) or not 0 < len(approved_by.strip()) <= 128:
+        raise ValueError("'approved_by' must be a non-empty string of at most 128 characters.")
+    for name, value, limit in (
+        ("ttl_seconds", ttl_seconds, MAX_GRANT_TTL_SECONDS),
+        ("max_uses", max_uses, MAX_GRANT_USES),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= limit:
+            raise ValueError(f"'{name}' must be an integer between 1 and {limit}.")
+    return approved_by.strip()
 
 
 class PendingApprovals:
@@ -165,6 +320,7 @@ class PendingApprovals:
         self, request: ToolCallRequest, result: AuthorizationResult, *, now: datetime | None = None
     ) -> PendingApproval:
         check_time = now or utc_now()
+        args_sha256 = hash_arguments(request.arguments)
         key = (
             request.session_id,
             request.mcp_server,
@@ -172,6 +328,12 @@ class PendingApprovals:
             request.tool_name,
             canonical_json(request.arguments),
         )
+        scrub = self.authorizer.audit.scrub_text
+        raw_taints = self.authorizer.get_taint_sources(request.session_id)[:MAX_TAINT_SOURCES_IN_PENDING]
+        taint_entries = tuple(scrub(f"{src.source_type}:{src.origin}") for src in raw_taints)
+        sensitive_targets = tuple(scrub(item) for item in extract_sensitive_targets(request.arguments))
+        scrubbed_reasons = tuple(scrub(r) for r in result.reasons)
+        display_args = _scrub_json_value(request.arguments, scrub)
         with self._lock:
             self._expire(check_time)
             for existing in self._pending.values():
@@ -192,10 +354,16 @@ class PendingApprovals:
                 mcp_server=request.mcp_server,
                 tool_name=request.tool_name,
                 arguments=dict(request.arguments),
-                reasons=result.reasons,
+                reasons=scrubbed_reasons,
                 audit_id=result.audit_id,
                 created_at=check_time,
                 mcp_method=request.mcp_method,
+                risk_tier=result.risk_tier.value,
+                tainted=result.tainted,
+                taint_sources=taint_entries,
+                arguments_sha256=args_sha256,
+                sensitive_targets=sensitive_targets,
+                display_arguments=display_args,
             )
             self._pending[pending.approval_id] = pending
             return pending
@@ -205,20 +373,17 @@ class PendingApprovals:
             self._expire(now or utc_now())
             return sorted(self._pending.values(), key=lambda p: p.created_at)
 
-    def approve(
+    def _issue_and_audit(
         self,
-        approval_id: str,
+        pending: PendingApproval,
         *,
         approved_by: str,
-        ttl_seconds: int = 900,
-        max_uses: int = 1,
-        now: datetime | None = None,
+        ttl_seconds: int,
+        max_uses: int,
+        check_time: datetime,
+        batch_id: str | None = None,
     ) -> ApprovalGrant:
-        check_time = now or utc_now()
-        with self._lock:
-            self._expire(check_time)
-            pending = self._pending.pop(approval_id)  # KeyError when unknown or expired
-        return self.authorizer.issue_grant(
+        grant = self.authorizer.issue_grant(
             session_id=pending.session_id,
             tool_name=pending.tool_name,
             mcp_server=pending.mcp_server,
@@ -229,12 +394,175 @@ class PendingApprovals:
             max_uses=max_uses,
             now=check_time,
         )
+        reason = (
+            f"Human approver '{approved_by}' approved {pending.approval_id} in batch {batch_id}."
+            if batch_id is not None
+            else f"Human approver '{approved_by}' approved {pending.approval_id}."
+        )
+        self.authorizer.record_approval_decision(
+            session_id=pending.session_id,
+            tool_name=pending.tool_name,
+            mcp_server=pending.mcp_server,
+            arguments=pending.arguments,
+            decision="approval_granted",
+            risk_tier=pending.risk_tier,
+            tainted=pending.tainted,
+            taint_sources=pending.taint_sources,
+            reasons=(reason,),
+            grant_id=grant.grant_id,
+        )
+        return grant
 
-    def reject(self, approval_id: str, *, now: datetime | None = None) -> None:
+    def _audit_rejection(
+        self,
+        pending: PendingApproval,
+        *,
+        actor: str,
+        batch_id: str | None = None,
+    ) -> None:
+        reason = (
+            f"Human approver '{actor}' rejected {pending.approval_id} in batch {batch_id}."
+            if batch_id is not None
+            else f"Human approver '{actor}' rejected {pending.approval_id}."
+        )
+        self.authorizer.record_approval_decision(
+            session_id=pending.session_id,
+            tool_name=pending.tool_name,
+            mcp_server=pending.mcp_server,
+            arguments=pending.arguments,
+            decision="approval_rejected",
+            risk_tier=pending.risk_tier,
+            tainted=pending.tainted,
+            taint_sources=pending.taint_sources,
+            reasons=(reason,),
+        )
+
+    def approve(
+        self,
+        approval_id: str,
+        *,
+        approved_by: str,
+        ttl_seconds: int = 900,
+        max_uses: int = 1,
+        now: datetime | None = None,
+    ) -> ApprovalGrant:
+        clean_actor = _validate_grant_bounds(approved_by, ttl_seconds, max_uses)
         check_time = now or utc_now()
         with self._lock:
             self._expire(check_time)
-            del self._pending[approval_id]
+            pending = self._pending.pop(approval_id)  # KeyError when unknown or expired
+        return self._issue_and_audit(
+            pending,
+            approved_by=clean_actor,
+            ttl_seconds=ttl_seconds,
+            max_uses=max_uses,
+            check_time=check_time,
+        )
+
+    def reject(
+        self,
+        approval_id: str,
+        *,
+        rejected_by: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        actor = "approver"
+        if rejected_by is not None:
+            if not isinstance(rejected_by, str) or not 0 < len(rejected_by.strip()) <= 128:
+                raise ValueError("'rejected_by' must be a non-empty string of at most 128 characters.")
+            actor = rejected_by.strip()
+        check_time = now or utc_now()
+        with self._lock:
+            self._expire(check_time)
+            pending = self._pending.pop(approval_id)  # KeyError when unknown or expired
+        self._audit_rejection(pending, actor=actor)
+
+    def apply_batch(
+        self,
+        decisions: Sequence[BatchDecisionItem],
+        *,
+        approved_by: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[str, list[BatchDecisionResult]]:
+        """Atomically pre-validate all batch decisions (IDs, expiry, arguments_sha256) before issuing grants."""
+        if not 1 <= len(decisions) <= MAX_BATCH_DECISIONS:
+            raise ValueError(f"'decisions' must contain between 1 and {MAX_BATCH_DECISIONS} items.")
+
+        has_approve = any(item.action == "approve" for item in decisions)
+        clean_actor: str | None = None
+        if approved_by is not None:
+            if not isinstance(approved_by, str) or not 0 < len(approved_by.strip()) <= 128:
+                raise ValueError("'approved_by' must be a non-empty string of at most 128 characters.")
+            clean_actor = approved_by.strip()
+        elif has_approve:
+            raise ValueError("'approved_by' is required when approving items in a batch.")
+
+        seen_ids: set[str] = set()
+        for item in decisions:
+            if not isinstance(item.approval_id, str) or _APPROVAL_ID_RE.fullmatch(item.approval_id) is None:
+                raise ValueError(f"Invalid approval_id '{item.approval_id}'.")
+            if item.approval_id in seen_ids:
+                raise ValueError(f"Duplicate approval_id '{item.approval_id}' in batch.")
+            seen_ids.add(item.approval_id)
+            if item.action not in ("approve", "reject"):
+                raise ValueError(f"Invalid action '{item.action}' for {item.approval_id}.")
+            if item.action == "approve":
+                if (
+                    not isinstance(item.arguments_sha256, str)
+                    or _SHA256_HEX_RE.fullmatch(item.arguments_sha256) is None
+                ):
+                    raise ValueError(
+                        f"'arguments_sha256' must be a 64-char hex digest for approve item {item.approval_id}."
+                    )
+                _validate_grant_bounds(clean_actor, item.ttl_seconds, item.max_uses)
+
+        check_time = now or utc_now()
+        staged: list[tuple[BatchDecisionItem, PendingApproval]] = []
+        with self._lock:
+            self._expire(check_time)
+            for item in decisions:
+                if item.approval_id not in self._pending:
+                    raise BatchNotFoundError(item.approval_id)
+            for item in decisions:
+                pending = self._pending[item.approval_id]
+                if item.action == "approve":
+                    expected_sha = pending.arguments_sha256 or hash_arguments(pending.arguments)
+                    provided_sha = item.arguments_sha256 or ""
+                    if not hmac.compare_digest(expected_sha, provided_sha):
+                        raise BatchConflictError(
+                            f"arguments_sha256 mismatch for {item.approval_id}; re-fetch /v1/pending."
+                        )
+            for item in decisions:
+                staged.append((item, self._pending.pop(item.approval_id)))
+
+        batch_id = f"bat_{secrets.token_urlsafe(12)}"
+        results: list[BatchDecisionResult] = []
+        actor = clean_actor or "approver"
+        for item, pending in staged:
+            if item.action == "approve":
+                if clean_actor is None:
+                    raise ValueError("'approved_by' is required when approving items in a batch.")
+                grant = self._issue_and_audit(
+                    pending,
+                    approved_by=clean_actor,
+                    ttl_seconds=item.ttl_seconds,
+                    max_uses=item.max_uses,
+                    check_time=check_time,
+                    batch_id=batch_id,
+                )
+                results.append(
+                    BatchDecisionResult(
+                        approval_id=pending.approval_id,
+                        action="approve",
+                        grant_id=grant.grant_id,
+                        max_uses=grant.max_uses,
+                        expires_at=grant.expires_at.isoformat(),
+                    )
+                )
+            else:
+                self._audit_rejection(pending, actor=actor, batch_id=batch_id)
+                results.append(BatchDecisionResult(approval_id=pending.approval_id, action="reject", rejected=True))
+        return batch_id, results
 
     def _expire(self, now: datetime | None = None) -> None:
         cutoff = (now or utc_now()) - timedelta(seconds=PENDING_TTL_SECONDS)
@@ -357,35 +685,96 @@ class _ApprovalHandler(DeadlineRequestHandler):
             return
         self._send(HTTPStatus.OK, {"pending": [p.to_json() for p in self.server.approvals.list()]})
 
+    def _handle_batch(self, body: dict[str, Any]) -> None:
+        try:
+            extra_top = set(body.keys()) - {"approved_by", "decisions"}
+            if extra_top:
+                raise ValueError(f"Unexpected keys in batch payload: {sorted(extra_top)}.")
+            raw_decisions = body.get("decisions")
+            if not isinstance(raw_decisions, list):
+                raise ValueError("'decisions' must be a JSON array.")
+            items: list[BatchDecisionItem] = []
+            for entry in raw_decisions:
+                if not isinstance(entry, dict):
+                    raise ValueError("Each item in 'decisions' must be a JSON object.")
+                action = entry.get("action")
+                if action == "approve":
+                    allowed_keys = {"approval_id", "action", "arguments_sha256", "ttl_seconds", "max_uses"}
+                elif action == "reject":
+                    allowed_keys = {"approval_id", "action"}
+                else:
+                    raise ValueError(f"Invalid decision action '{action}'; expected 'approve' or 'reject'.")
+                extra_item = set(entry.keys()) - allowed_keys
+                if extra_item:
+                    raise ValueError(f"Unexpected keys in {action} item: {sorted(extra_item)}.")
+                approval_id = entry.get("approval_id")
+                if not isinstance(approval_id, str):
+                    raise ValueError("'approval_id' must be a string.")
+                items.append(
+                    BatchDecisionItem(
+                        approval_id=approval_id,
+                        action=action,
+                        arguments_sha256=entry.get("arguments_sha256"),
+                        ttl_seconds=entry.get("ttl_seconds", 900),
+                        max_uses=entry.get("max_uses", 1),
+                    )
+                )
+            batch_id, results = self.server.approvals.apply_batch(
+                items,
+                approved_by=body.get("approved_by"),
+            )
+        except BatchConflictError as exc:
+            self._send(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
+        except BatchNotFoundError:
+            self._send(HTTPStatus.NOT_FOUND, {"error": "One or more approval IDs are unknown or expired."})
+            return
+        except ValueError as exc:
+            self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        serialized: list[dict[str, Any]] = []
+        for res in results:
+            entry_out: dict[str, Any] = {"approval_id": res.approval_id, "action": res.action}
+            if res.action == "approve":
+                entry_out.update({"grant_id": res.grant_id, "max_uses": res.max_uses, "expires_at": res.expires_at})
+            else:
+                entry_out["rejected"] = res.rejected
+            serialized.append(entry_out)
+        self._send(HTTPStatus.OK, {"batch_id": batch_id, "results": serialized})
+
     def do_POST(self) -> None:  # noqa: N802 - name fixed by the stdlib
         if not self._authorized():
             return
         parsed_route = parse_approval_route("POST", self.path)
-        if parsed_route is None or parsed_route[0] is None:
+        if parsed_route is None:
             self._send(HTTPStatus.NOT_FOUND, {"error": "Not found."})
             return
         body = self._read_json()
         if body is None:
             return
         approval_id, action = parsed_route
+        if action == "batch":
+            self._handle_batch(body)
+            return
+        if approval_id is None:
+            self._send(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+            return
         try:
             if action == "reject":
-                self.server.approvals.reject(approval_id)
+                rejected_by = body.get("rejected_by")
+                self.server.approvals.reject(approval_id, rejected_by=rejected_by)
                 self._send(HTTPStatus.OK, {"approval_id": approval_id, "rejected": True})
                 return
             approved_by = body.get("approved_by")
             ttl_seconds = body.get("ttl_seconds", 900)
             max_uses = body.get("max_uses", 1)
-            if not isinstance(approved_by, str) or not 0 < len(approved_by.strip()) <= 128:
-                raise ValueError("'approved_by' must be a non-empty string of at most 128 characters.")
-            for name, value, limit in (
-                ("ttl_seconds", ttl_seconds, MAX_GRANT_TTL_SECONDS),
-                ("max_uses", max_uses, MAX_GRANT_USES),
-            ):
-                if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= limit:
-                    raise ValueError(f"'{name}' must be an integer between 1 and {limit}.")
+            clean_actor = _validate_grant_bounds(approved_by, ttl_seconds, max_uses)
             grant = self.server.approvals.approve(
-                approval_id, approved_by=approved_by.strip(), ttl_seconds=ttl_seconds, max_uses=max_uses
+                approval_id,
+                approved_by=clean_actor,
+                ttl_seconds=ttl_seconds,
+                max_uses=max_uses,
             )
         except KeyError:
             self._send(HTTPStatus.NOT_FOUND, {"error": "Unknown or expired approval ID."})

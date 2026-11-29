@@ -238,6 +238,8 @@ _GATEWAY_DECISION_MAP: dict[str, tuple[Severity, bool, bool]] = {
     "observed_require_approval": ("BLOCK", False, True),
     "aad_fire": ("AAD_FIRE", False, False),
     "observed_aad": ("AAD_FIRE", False, True),
+    "approval_granted": ("INFO", True, False),
+    "approval_rejected": ("BLOCK", False, False),
 }
 
 
