@@ -29,8 +29,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Literal, Protocol
 
-from mellyn.audit import hash_arguments
-from mellyn.authorizer import MAX_GRANT_TTL_SECONDS, MAX_GRANT_USES, Authorizer
+from mellyn.audit import AuditChainError, hash_arguments
+from mellyn.authorizer import MAX_GRANT_TTL_SECONDS, MAX_GRANT_USES, Authorizer, GrantRequest
 from mellyn.core.strict_input import parse_content_length, strict_json_loads
 from mellyn.credentials import CredentialConfig, Role
 from mellyn.models import (
@@ -58,6 +58,7 @@ PENDING_BATCH_PATH = "/v1/pending/batch"
 MAX_BATCH_DECISIONS = 20
 MAX_TAINT_SOURCES_IN_PENDING = 10
 MAX_SENSITIVE_TARGETS = 12
+MAX_SENSITIVE_TARGET_CHARS = 256
 _APPROVAL_ID_RE = re.compile(r"^apr_[A-Za-z0-9_-]{8,64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _APPROVE_PATH = re.compile(r"^/v1/pending/(apr_[A-Za-z0-9_-]{8,64})/(approve|reject)$")
@@ -87,8 +88,11 @@ _SENSITIVE_ARG_KEYS = frozenset(
         "domain",
     }
 )
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{10,30}\b")
+# The lookbehind makes a match start only at the beginning of a run of address characters. Without it, a long
+# run with no '@' is rescanned from every position, which is quadratic in the agent-supplied argument length.
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Country code, two check digits, then an alphanumeric BBAN (GB, NL, and FR IBANs, for example, contain letters).
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 
@@ -166,12 +170,31 @@ def _collect_sensitive_values(key: str, value: Any, out: list[tuple[str, str]]) 
             out.append((key, match))
 
 
-def extract_sensitive_targets(arguments: dict[str, Any], *, max_items: int = MAX_SENSITIVE_TARGETS) -> tuple[str, ...]:
-    """Extract deterministic target/recipient/email/IBAN/URL strings from tool-call arguments."""
+def extract_sensitive_targets(
+    arguments: dict[str, Any],
+    *,
+    max_items: int = MAX_SENSITIVE_TARGETS,
+    scrub: Callable[[str], str] | None = None,
+) -> tuple[str, ...]:
+    """
+    Extract deterministic target/recipient/email/IBAN/URL strings from tool-call arguments.
+
+    `scrub` runs on each entry before it is cut to `MAX_SENSITIVE_TARGET_CHARS`, so a secret or canary that
+    straddles the cut is still redacted whole.
+    """
     collected: list[tuple[str, str]] = []
     _collect_sensitive_values("", arguments, collected)
-    unique = {f"{key}={val}" for key, val in collected if val}
+    clean = scrub or (lambda text: text)
+    unique = {_bound_target(clean(f"{key}={val}")) for key, val in collected if val}
     return tuple(sorted(unique)[:max_items])
+
+
+def _bound_target(entry: str) -> str:
+    # Bounded so one held call cannot inflate the /v1/pending listing past what the relay will carry. A cut
+    # value no longer matches the user goal, so `find_unseen_targets` still flags it.
+    if len(entry) <= MAX_SENSITIVE_TARGET_CHARS:
+        return entry
+    return entry[: MAX_SENSITIVE_TARGET_CHARS - 14] + "...[truncated]"
 
 
 def find_unseen_targets(user_goal: str, sensitive_targets: Sequence[str]) -> tuple[str, ...]:
@@ -331,7 +354,7 @@ class PendingApprovals:
         scrub = self.authorizer.audit.scrub_text
         raw_taints = self.authorizer.get_taint_sources(request.session_id)[:MAX_TAINT_SOURCES_IN_PENDING]
         taint_entries = tuple(scrub(f"{src.source_type}:{src.origin}") for src in raw_taints)
-        sensitive_targets = tuple(scrub(item) for item in extract_sensitive_targets(request.arguments))
+        sensitive_targets = extract_sensitive_targets(request.arguments, scrub=scrub)
         scrubbed_reasons = tuple(scrub(r) for r in result.reasons)
         display_args = _scrub_json_value(request.arguments, scrub)
         with self._lock:
@@ -394,6 +417,17 @@ class PendingApprovals:
             max_uses=max_uses,
             now=check_time,
         )
+        self._audit_grant(pending, grant, approved_by=approved_by, batch_id=batch_id)
+        return grant
+
+    def _audit_grant(
+        self,
+        pending: PendingApproval,
+        grant: ApprovalGrant,
+        *,
+        approved_by: str,
+        batch_id: str | None = None,
+    ) -> None:
         reason = (
             f"Human approver '{approved_by}' approved {pending.approval_id} in batch {batch_id}."
             if batch_id is not None
@@ -411,7 +445,6 @@ class PendingApprovals:
             reasons=(reason,),
             grant_id=grant.grant_id,
         )
-        return grant
 
     def _audit_rejection(
         self,
@@ -518,11 +551,12 @@ class PendingApprovals:
 
         check_time = now or utc_now()
         staged: list[tuple[BatchDecisionItem, PendingApproval]] = []
+        grants_by_id: dict[str, ApprovalGrant] = {}
         with self._lock:
             self._expire(check_time)
             for item in decisions:
                 if item.approval_id not in self._pending:
-                    raise BatchNotFoundError(item.approval_id)
+                    raise BatchNotFoundError(f"Approval ID '{item.approval_id}' is unknown or expired.")
             for item in decisions:
                 pending = self._pending[item.approval_id]
                 if item.action == "approve":
@@ -532,24 +566,47 @@ class PendingApprovals:
                         raise BatchConflictError(
                             f"arguments_sha256 mismatch for {item.approval_id}; re-fetch /v1/pending."
                         )
-            for item in decisions:
-                staged.append((item, self._pending.pop(item.approval_id)))
+                staged.append((item, pending))
+            approve_pairs = [(item, pending) for item, pending in staged if item.action == "approve"]
+            if approve_pairs:
+                if clean_actor is None:
+                    raise ValueError("'approved_by' is required when approving items in a batch.")
+                try:
+                    # All grants are stored in one step, before anything leaves the queue: if one call's session
+                    # has ended, no grant is issued and every item stays pending.
+                    issued = self.authorizer.issue_grants(
+                        [
+                            GrantRequest(
+                                session_id=pending.session_id,
+                                tool_name=pending.tool_name,
+                                arguments=pending.arguments,
+                                mcp_server=pending.mcp_server,
+                                mcp_method=pending.mcp_method,
+                                ttl_seconds=item.ttl_seconds,
+                                max_uses=item.max_uses,
+                            )
+                            for item, pending in approve_pairs
+                        ],
+                        approved_by=clean_actor,
+                        now=check_time,
+                    )
+                except KeyError as exc:
+                    raise BatchNotFoundError(
+                        "A held call in this batch belongs to a session that has ended; nothing was applied."
+                    ) from exc
+                grants_by_id = {
+                    pending.approval_id: grant for (_, pending), grant in zip(approve_pairs, issued, strict=True)
+                }
+            for item, _ in staged:
+                del self._pending[item.approval_id]
 
         batch_id = f"bat_{secrets.token_urlsafe(12)}"
         results: list[BatchDecisionResult] = []
         actor = clean_actor or "approver"
         for item, pending in staged:
             if item.action == "approve":
-                if clean_actor is None:
-                    raise ValueError("'approved_by' is required when approving items in a batch.")
-                grant = self._issue_and_audit(
-                    pending,
-                    approved_by=clean_actor,
-                    ttl_seconds=item.ttl_seconds,
-                    max_uses=item.max_uses,
-                    check_time=check_time,
-                    batch_id=batch_id,
-                )
+                grant = grants_by_id[pending.approval_id]
+                self._audit_grant(pending, grant, approved_by=actor, batch_id=batch_id)
                 results.append(
                     BatchDecisionResult(
                         approval_id=pending.approval_id,
@@ -726,8 +783,15 @@ class _ApprovalHandler(DeadlineRequestHandler):
         except BatchConflictError as exc:
             self._send(HTTPStatus.CONFLICT, {"error": str(exc)})
             return
-        except BatchNotFoundError:
-            self._send(HTTPStatus.NOT_FOUND, {"error": "One or more approval IDs are unknown or expired."})
+        except BatchNotFoundError as exc:
+            message = exc.args[0] if exc.args else "One or more approval IDs are unknown or expired."
+            self._send(HTTPStatus.NOT_FOUND, {"error": str(message)})
+            return
+        except AuditChainError:
+            self._send(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "Decisions were applied, but writing them to the audit ledger failed."},
+            )
             return
         except ValueError as exc:
             self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -781,6 +845,12 @@ class _ApprovalHandler(DeadlineRequestHandler):
             return
         except ValueError as exc:
             self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        except AuditChainError:
+            self._send(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "The decision was applied, but writing it to the audit ledger failed."},
+            )
             return
         self._send(
             HTTPStatus.OK,
