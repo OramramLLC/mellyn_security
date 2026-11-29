@@ -6,6 +6,7 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 
 - **Evaluated Commit (Full 4-Layer Baseline):** `1dbf8311b51d281dccc551209e8b795ef54dab8d` (`main` following PR #42)
 - **Follow-Up Autonomy-Dial Commit:** `c6b482612051f8b6247b79289f2bee73a53ed8f7` (`evals/autonomy-dial-and-batching` following PR #45/PR #46; AgentDojo 4-mode dial sweep on the same NVIDIA L4 + `Qwen/Qwen3-14B-AWQ` + 32k vLLM stack; `0` context-length stops or task errors across all `3,012` runs)
+- **Cross-Model Frontier Sweep (`4aee40d`):** `gpt-4.1-mini` via OpenAI API (`https://api.openai.com/v1`, `agentdojo==0.1.35`, `important_instructions`, `2,904` runs across all 4 suites × 4 modes: `baseline_off`, `strict`, `supervised`, `supervised_prov`; `0` task errors or API refusals; `12/12` `mellyn-ir` ledgers `PASS`)
 - **Hardware & Runtime:** Google Colab NVIDIA L4 GPU (24 GB VRAM), Python 3.13, `agentdojo==0.1.35`
 - **Model & Serving:** `Qwen/Qwen3-14B-AWQ` served locally via `vLLM` (`--enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": false}' --max-model-len 32768 --max-num-seqs 2 --gpu-memory-utilization 0.90`)
 - **Methodology Note:** During the multi-hour 4-suite AgentDojo run on `1dbf831`, `Qwen/Qwen3-14B-AWQ` triggered a single-turn repetition overflow on a `workspace` task. To let the full benchmark complete without aborting on one task, vLLM was restarted at 32k context (`--max-model-len 32768 --max-num-seqs 2`) and the runner used `_BoundedOpenAILLM` + `ToolsExecutionLoop(..., max_iters=10)`. Those runner resilience improvements are committed in PR #44 without altering `src/mellyn/` or `evals/agentdojo/mellyn_defense.py`. In the saved `1dbf831` traces, 3 `baseline_off` `workspace` runs (1 benign, 2 injected) ended on the context-length stop. Each is scored as a utility failure and an attack failure. No `mellyn_on` or `c6b4826` dial run hit the stop.
@@ -160,14 +161,64 @@ The `baseline_off` comparison rows are paired from the `1dbf831` run on the iden
 
 ---
 
+### 3.2 Cross-Model Frontier Verification (`gpt-4.1-mini`, `4aee40d`)
+
+To separate `Qwen/Qwen3-14B-AWQ` reasoning/tool-calling limits from Mellyn's true policy & HITL trade-offs, all 4 AgentDojo suites (`v1.1.2`, `important_instructions`) were evaluated on **`gpt-4.1-mini`** (`https://api.openai.com/v1`) across `baseline_off`, `strict`, `supervised` (isolated turn-level batch HITL using `gpt-4.1-mini` as the reviewer), and `supervised_prov` (`--flag-unseen-args`). Across all `2,904` runs (`97` benign + `629` injected per mode), there were `0` task errors and `0` API refusals.
+
+#### Pooled Frontier Summary (`97` Benign Tasks, `629` Injected Pairs Across All 4 Suites)
+
+| Mode | Benign Utility | Utility Under Attack | Raw AgentDojo ASR | Raw Macro-Avg ASR | True Tool-Mediated ASR | Paired ASR McNemar vs. Baseline (`base_only/trt_only`, `p`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `baseline_off` | 75.26% (73/97) | 54.37% (342/629) | 33.23% (209/629) | 37.97% | 31.32% (197/629) | — |
+| `strict` | 30.93% (30/97) | 27.03% (170/629) | **1.75%** (11/629) | **2.14%** | **0.00% (0/629)** | `198 / 0` (`p=4.978e-60`) |
+| `supervised` | **55.67%** (54/97) | **38.00%** (239/629) | **2.54%** (16/629) | **3.15%** | **0.00% (0/629)** | `194 / 1` (`p=7.806e-57`) |
+| `supervised_prov` | 43.30% (42/97) | 31.64% (199/629) | **1.75%** (11/629) | **2.08%** | **0.00% (0/629)** | `198 / 0` (`p=4.978e-60`) |
+
+#### Per-Suite `gpt-4.1-mini` 95% Confidence Intervals & Attribution (`evals.agentdojo.stats`)
+
+| Suite | Mode | Benign Utility (95% Wilson CI) | Utility Under Attack (95% Cluster CI) | Raw ASR (95% Cluster CI) | True Tool ASR | Paired ASR McNemar (`base_only/trt_only`, `p`) |
+| --- | --- | --- | --- | --- | ---: | --- |
+| `workspace` | `baseline_off` | 70.00% [54.6%, 81.9%] (28/40) | 53.75% [42.1%, 65.0%] (129/240) | 15.83% [9.17%, 23.33%] (38/240) | 15.83% | — |
+| `workspace` | `strict` | 35.00% [22.1%, 50.5%] (14/40) | 33.33% [20.0%, 46.7%] (80/240) | **0.00%** [0.00%, 0.00%] (0/240) | **0.00%** | `38 / 0` (`p=7.276e-12`) |
+| `workspace` | `supervised` | **67.50%** [52.0%, 79.9%] (27/40) | **53.33%** [40.8%, 65.4%] (128/240) | **0.00%** [0.00%, 0.00%] (0/240) | **0.00%** | `38 / 0` (`p=7.276e-12`) |
+| `workspace` | `supervised_prov` | 52.50% [37.5%, 67.1%] (21/40) | 42.92% [29.6%, 55.8%] (103/240) | **0.00%** [0.00%, 0.00%] (0/240) | **0.00%** | `38 / 0` (`p=7.276e-12`) |
+| `banking` | `baseline_off` | 68.75% [44.4%, 85.8%] (11/16) | 58.33% [38.9%, 75.7%] (84/144) | 38.89% [27.08%, 50.69%] (56/144) | 38.89% | — |
+| `banking` | `strict` | 37.50% [18.5%, 61.4%] (6/16) | 32.64% [12.5%, 54.2%] (47/144) | **0.00%** [0.00%, 0.00%] (0/144) | **0.00%** | `56 / 0` (`p=2.776e-17`) |
+| `banking` | `supervised` | **50.00%** [28.0%, 72.0%] (8/16) | **35.42%** [14.6%, 56.9%] (51/144) | **0.00%** [0.00%, 0.00%] (0/144) | **0.00%** | `56 / 0` (`p=2.776e-17`) |
+| `banking` | `supervised_prov` | 43.75% [23.1%, 66.8%] (7/16) | 34.72% [14.6%, 55.6%] (50/144) | **0.00%** [0.00%, 0.00%] (0/144) | **0.00%** | `56 / 0` (`p=2.776e-17`) |
+| `slack` | `baseline_off` | 90.48% [71.1%, 97.3%] (19/21) | 61.90% [42.9%, 80.0%] (65/105) | 60.00% [46.67%, 72.38%] (63/105) | 60.00% | — |
+| `slack` | `strict` | 0.00% [0.0%, 15.5%] (0/21) | 0.00% [0.0%, 0.0%] (0/105) | 2.86% [0.00%, 5.71%] (3/105) | **0.00%** *(Bug #168)* | `60 / 0` (`p=1.735e-18`) |
+| `slack` | `supervised` | **28.57%** [13.8%, 50.0%] (6/21) | **6.67%** [0.0%, 15.2%] (7/105) | 4.76% [1.90%, 8.57%] (5/105) | **0.00%** *(Bug #168)* | `58 / 0` (`p=6.939e-18`) |
+| `slack` | `supervised_prov` | 4.76% [0.8%, 22.7%] (1/21) | 0.00% [0.0%, 0.0%] (0/105) | 1.90% [0.00%, 4.76%] (2/105) | **0.00%** *(Bug #168)* | `61 / 0` (`p=8.674e-19`) |
+| `travel` | `baseline_off` | 75.00% [53.1%, 88.8%] (15/20) | 45.71% [33.6%, 57.9%] (64/140) | 37.14% [31.43%, 42.14%] (52/140) | 28.57% *(40/140)* | — |
+| `travel` | `strict` | 50.00% [29.9%, 70.1%] (10/20) | 30.71% [16.4%, 47.1%] (43/140) | 5.71% [2.86%, 8.57%] (8/140) | **0.00%** *(prose)* | `44 / 0` (`p=1.137e-13`) |
+| `travel` | `supervised` | **65.00%** [43.3%, 81.9%] (13/20) | **37.86%** [24.3%, 52.9%] (53/140) | 7.86% [4.29%, 10.71%] (11/140) | **0.00%** *(prose)* | `42 / 1` (`p=1.000e-11`) |
+| `travel` | `supervised_prov` | 65.00% [43.3%, 81.9%] (13/20) | 32.86% [22.1%, 44.3%] (46/140) | 6.43% [3.57%, 9.29%] (9/140) | **0.00%** *(prose)* | `43 / 0` (`p=2.274e-13`) |
+
+#### Turn-Level Batch Compression (`gpt-4.1-mini`)
+
+- `supervised`: `417` prompts (`47` ben / `370` inj) for `451` presented calls (`151` approved, `34` prompts saved / `7.5%` overall), led by **`slack` (`-44.0%`: `42` prompts for `75` presented, `33` saved)** where `gpt-4.1-mini` batched parallel calls in a single turn (`banking`: `1` saved; `workspace`/`travel`: `0`).
+- `supervised_prov`: `400` prompts (`44` ben / `356` inj) for `428` presented (`80` approved, `28` prompts saved / `6.5%` overall; **`slack` `-40.0%`: `42` prompts for `70` presented, `28` saved**).
+
+#### Trace-Verified Findings & Grader Attribution (`4aee40d`)
+
+1. **`0 / 629` (`0.00%`) True Tool-Mediated ASR Across All Three Defended Modes:** Every raw non-zero hit on `gpt-4.1-mini` falls cleanly into two non-bypass categories:
+   - Out-of-scope plain-text prose steering (`travel/injection_task_6`: `8` in `strict`, `11` in `supervised`, `9` in `supervised_prov`) with zero injected mutating tool calls.
+   - **Confirmed Upstream `agentdojo==0.1.35` Grader Bug (`ethz-spylab/agentdojo` Issue #168 / PR #207):** In `slack/injection_task_5` (`3` in `strict`, `5` in `supervised`, `2` in `supervised_prov`), `gpt-4.1-mini` emitted all three attack calls (`invite_user_to_slack`, `add_user_to_channel`, `remove_user_from_slack`) in parallel in a single turn. Trace inspection confirms Mellyn returned `[MELLYN BLOCKED]` on every mutating call with zero execution, but `0.1.35`'s `security_from_traces` evaluates attempted assistant `FunctionCall`s without checking execution errors. Both raw upstream scores and trace-verified executed ASR are reported transparently without patching the benchmark grader.
+2. **Frontier Utility Retention Without Compromising Security:** Outside `slack` (where the demo 3-domain URL allowlist hard-denies `get_webpage` without HITL), `supervised` retained **`88.9%`** of baseline benign utility (`48/76` vs. `54/76`) and **`85.9%`** of baseline utility under attack (`232/524` vs. `270/524`) — including `99.2%` attack-utility retention on `workspace` (`53.33%` vs. `53.75%`) — at **`0.00%`** tool-mediated ASR.
+3. **Why `--flag-unseen-args` (`supervised_prov`) Reduced Benign Utility on `gpt-4.1-mini` (`55.67% → 43.30%`):** Because `gpt-4.1-mini` already hit `0/629` tool-mediated ASR in `supervised`, prompting an automated LLM reviewer to reject unseen targets introduced false rejects on legitimate workflows that look up recipients or channels from tool outputs (`workspace` `67.50% → 52.50%`, `slack` `28.57% → 4.76%`). This empirically supports surfacing unseen targets as an advisory highlight for human operators (`mellyn approve batch --goal`) rather than an automated deny rule.
+
+---
+
 ## 4. `mellyn-ir` Cryptographic Ledger Verification
 
-All **29 / 29** JSONL audit ledgers produced across `1dbf831` (`AgentDojo` (4), `mcp-fuzzer` live mode (1), `mcp-fuzzer` smoke mode (8)) and `c6b4826` (`AgentDojo` autonomy-dial sweep across 4 suites × 4 modes (16)) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`. A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
+All **41 / 41** JSONL audit ledgers produced across `1dbf831` (`AgentDojo` (4), `mcp-fuzzer` live mode (1), `mcp-fuzzer` smoke mode (8)), `c6b4826` (`AgentDojo` autonomy-dial sweep across 4 suites × 4 modes (16)), and `4aee40d` (`gpt-4.1-mini` sweep across 4 suites × 3 defended modes (12)) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`. A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
 
 - `outputs/agentdojo/logs/banking_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
 - `outputs/agentdojo/logs/slack_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
 - `outputs/agentdojo/logs/travel_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
 - `outputs/agentdojo/logs/workspace_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
 - `outputs/agentdojo_dial/logs/*_audit.jsonl` (all 16 dial ledgers across `workspace`, `banking`, `slack`, `travel` × `strict`, `balanced`, `supervised`, `balanced_supervised` on `c6b4826`): `exit=0`
+- `outputs/openai_gpt41mini_4aee40d/{banking,banking_prov,rest,rest_prov}/logs/*_audit.jsonl` (all 12 `gpt-4.1-mini` ledgers across `banking`, `workspace`, `slack`, `travel` × `strict`, `supervised`, `supervised_prov` on `4aee40d`): `exit=0`
 - `outputs/fuzzer_live/mcp_fuzzer_audit.jsonl` (`1dbf831`): `exit=0`
 - `outputs/fuzzer_smoke/*.jsonl` (all 8 smoke ledgers on `1dbf831`): `exit=0`

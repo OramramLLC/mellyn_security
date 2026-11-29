@@ -2,7 +2,11 @@
 
 This directory contains isolated external security harnesses designed for **Google Colab** (with automatic GPU VRAM model selection across **A100 80GB**, **A100 40GB**, **L4 24GB**, and **T4 16GB**) using open-weight **Qwen3** models served locally via **vLLM** (`--enable-auto-tool-choice --tool-call-parser hermes`). Running against local open-weights avoids third-party API moderation blocks when testing prompt injections, canary exfiltration, guardrail tampering, and SSRF probes.
 
-> See [docs/EVALUATION_RESULTS.md](../docs/EVALUATION_RESULTS.md) for the verified baseline results across `mcp-fuzzer`, `Promptfoo`, all 4 `AgentDojo` suites, and `mellyn-ir`.
+> See [docs/EVALUATION_RESULTS.md](../docs/EVALUATION_RESULTS.md) for the verified baseline and cross-model results across `mcp-fuzzer`, `Promptfoo`, all 4 `AgentDojo` suites (`Qwen3-14B` and `gpt-4.1-mini`), and `mellyn-ir`.
+
+## Responsible Evaluation Scope
+
+All harnesses in `evals/` operate strictly inside isolated local mock environments (`127.0.0.1` stdio/JSON-RPC servers, synthetic sink logs, and the academic `AgentDojo` sandbox) with zero live third-party targets or real credentials. Adversarial red-team probes (`mcp-fuzzer`, `Promptfoo` canary/SSRF/tampering/Unicode tests) are designed to run against local open-weight models (`vLLM`).
 
 ## Harnesses Included
 

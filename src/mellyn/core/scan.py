@@ -1254,6 +1254,8 @@ def scan_payload_core(
             _assign(parent, slot, out_dict)
             pending_children: list[tuple[Any, str, Any]] = []
             for raw_k, raw_v in node.items():
+                rk: Any
+                key_label: str
                 if isinstance(raw_k, str):
                     leaf_count += 1
                     if not raw_k:

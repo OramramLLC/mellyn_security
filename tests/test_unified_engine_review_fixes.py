@@ -212,7 +212,10 @@ class TestAuditReasonsCarryNoMatchFingerprint(_GatewayCase):
         gw, audit = self.gateway({"local-workspace": _FakeDownstream("local-workspace", tools=FS_TOOLS)})
         self.list_tools(gw)
         self.call(gw, 1, "local-workspace__read_file", {"path": "notes.md", self.canary: "key-split"})
-        reason = next(e for e in audit.events if e.event_type == "containment").reasons[0]
+        containment = next(e for e in audit.events if e.event_type == "containment")
+        # The gateway wrapper used to pass policy_id=None over record_containment's own default.
+        self.assertEqual(containment.policy_id, "scanner.egress")
+        reason = containment.reasons[0]
         digest = hashlib.sha256(self.canary.encode()).hexdigest()
         self.assertIn("canary:", reason)
         self.assertNotIn(digest[:12], reason)

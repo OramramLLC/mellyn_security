@@ -12,6 +12,7 @@ port (for instance through a shell tool) still cannot approve anything.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import hmac
 import json
@@ -516,7 +517,7 @@ class PendingApprovals:
         *,
         approved_by: str | None = None,
         now: datetime | None = None,
-    ) -> tuple[str, list[BatchDecisionResult]]:
+    ) -> tuple[str, builtins.list[BatchDecisionResult]]:  # `list` is shadowed by the method above
         """Atomically pre-validate all batch decisions (IDs, expiry, arguments_sha256) before issuing grants."""
         if not 1 <= len(decisions) <= MAX_BATCH_DECISIONS:
             raise ValueError(f"'decisions' must contain between 1 and {MAX_BATCH_DECISIONS} items.")

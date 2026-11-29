@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from mellyn.approvals import API_KEY_HEADER, ApprovalRedirectError, build_approval_opener, find_unseen_targets
+from mellyn.core.strict_input import strict_json_loads
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -67,7 +68,15 @@ def _call(
         with active_opener.open(request, timeout=10) as response:
             if 300 <= response.status < 400:
                 raise ApprovalRedirectError(response.status)
-            return json.load(response)
+            # The same strict parser as the server: a duplicate key must not show the reviewer one value and
+            # approve another.
+            try:
+                payload = strict_json_loads(response.read())
+            except ValueError:
+                raise SystemExit("Approval server returned malformed JSON.") from None
+            if not isinstance(payload, dict):
+                raise SystemExit("Approval server returned a non-object JSON response.")
+            return payload
     except ApprovalRedirectError as exc:
         raise SystemExit(f"Approval server returned unexpected redirect ({exc.code}); refusing to follow.") from None
     except urllib.error.HTTPError as exc:
@@ -78,9 +87,10 @@ def _call(
                 ) from None
             raw_err = exc.read()
         try:
-            detail = json.loads(raw_err or b"{}").get("error", exc.reason)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            detail = exc.reason
+            parsed_err = strict_json_loads(raw_err or b"{}")
+        except ValueError:  # UnicodeDecodeError, JSONDecodeError and StrictJsonError
+            parsed_err = None
+        detail = parsed_err.get("error", exc.reason) if isinstance(parsed_err, dict) else exc.reason
         raise SystemExit(f"Approval server refused the request ({exc.code}): {detail}") from None
     except (urllib.error.URLError, OSError):
         raise SystemExit("Approval server is not reachable.") from None
@@ -102,7 +112,8 @@ def _make_undumpable() -> bool:
 
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        return libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+        status: int = libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        return status == 0
     except (OSError, AttributeError):
         return False
 

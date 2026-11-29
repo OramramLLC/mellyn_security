@@ -29,13 +29,37 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise StrictJsonError(f"Duplicate JSON key '{key}' is forbidden.")
+            raise StrictJsonError(f"Duplicate JSON key {key!r} is forbidden.")
         out[key] = value
     return out
 
 
 def _reject_constant(token: str) -> Any:
     raise StrictJsonError(f"Non-standard JSON constant is forbidden: {token!r}.")
+
+
+_INF = float("inf")
+_POSSIBLE_SURROGATE = re.compile(r"\\u[dD]|[\ud800-\udfff]")
+
+
+def _check_unicode_strings(value: Any) -> None:
+    """Decoded keys and values must be encodable on the UTF-8 wire."""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key.encode("utf-8")
+            _check_unicode_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_unicode_strings(item)
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if value != value or value == _INF or value == -_INF:
+        raise StrictJsonError(f"Non-finite JSON number is forbidden: {token!r}.")
+    return value
 
 
 def _check_depth(text: str, max_depth: int) -> None:
@@ -63,7 +87,7 @@ def _check_depth(text: str, max_depth: int) -> None:
 
 
 def strict_json_loads(raw: str | bytes, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
-    """Parse JSON, rejecting duplicate object keys, NaN/Infinity, and nesting deeper than `max_depth`.
+    """Parse JSON, rejecting duplicate keys, lone surrogates, non-finite numbers and excessive nesting.
 
     Raises `StrictJsonError` for those, `json.JSONDecodeError` for malformed JSON, and `UnicodeDecodeError` for
     bytes that are not UTF-8. All three are `ValueError` subclasses.
@@ -71,7 +95,19 @@ def strict_json_loads(raw: str | bytes, *, max_depth: int = MAX_JSON_DEPTH) -> A
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
     _check_depth(text, max_depth)
     try:
-        return json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_constant)
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
+        )
+        # json.loads combines valid escaped surrogate pairs. Check decoded values so a literal
+        # backslash followed by "ud800", or a valid pair, still round-trips.
+        if _POSSIBLE_SURROGATE.search(text):
+            _check_unicode_strings(value)
+        return value
+    except UnicodeEncodeError:
+        raise StrictJsonError("JSON strings cannot contain unpaired surrogate code points.") from None
     except RecursionError:
         raise StrictJsonError("JSON nesting is too deep.") from None
 
