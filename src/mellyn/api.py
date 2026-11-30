@@ -196,7 +196,13 @@ def create_app(
                 if _owned_sink is not None and not _owned_sink.closed:
                     _owned_sink.close()
 
-    app = FastAPI(title="Mellyn Security MCP Tool-Call Authorizer", version="1.0.0", lifespan=_lifespan)
+    # redirect_slashes=False: "/v1/sessions/" is a 404, not a 307 to another route with an empty non-JSON body.
+    app = FastAPI(
+        title="Mellyn Security MCP Tool-Call Authorizer",
+        version="1.0.0",
+        lifespan=_lifespan,
+        redirect_slashes=False,
+    )
     # Unconditional: a missing `add_middleware` must fail loudly rather than silently drop the body limits.
     app.add_middleware(_StrictJsonBodyLimitMiddleware, max_body_bytes=MAX_REQUEST_BODY_BYTES)
     authorizer = Authorizer(

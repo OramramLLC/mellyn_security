@@ -22,7 +22,7 @@ MAX_JSON_DEPTH = 128
 
 
 class StrictJsonError(ValueError):
-    """A JSON document was well-formed but used a forbidden construct (duplicate key, NaN/Infinity, deep nesting)."""
+    """Well-formed JSON using a forbidden construct (duplicate key, NaN/Infinity, overlong integer, deep nesting)."""
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -87,7 +87,7 @@ def _check_depth(text: str, max_depth: int) -> None:
 
 
 def strict_json_loads(raw: str | bytes, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
-    """Parse JSON, rejecting duplicate keys, lone surrogates, non-finite numbers and excessive nesting.
+    """Parse JSON, rejecting duplicate keys, lone surrogates, non-finite numbers, overlong integers and deep nesting.
 
     Raises `StrictJsonError` for those, `json.JSONDecodeError` for malformed JSON, and `UnicodeDecodeError` for
     bytes that are not UTF-8. All three are `ValueError` subclasses.
@@ -110,6 +110,12 @@ def strict_json_loads(raw: str | bytes, *, max_depth: int = MAX_JSON_DEPTH) -> A
         raise StrictJsonError("JSON strings cannot contain unpaired surrogate code points.") from None
     except RecursionError:
         raise StrictJsonError("JSON nesting is too deep.") from None
+    except (StrictJsonError, json.JSONDecodeError):
+        raise
+    except ValueError:
+        # An integer literal longer than `sys.get_int_max_str_digits()` (4300 by default) makes json raise a bare
+        # ValueError. Callers catch the three documented types, so without this a long digit run fails as a 500.
+        raise StrictJsonError("JSON integer literal has too many digits.") from None
 
 
 def parse_content_length(raw: str | bytes) -> int | None:
