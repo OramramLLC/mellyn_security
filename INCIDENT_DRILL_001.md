@@ -96,7 +96,12 @@ Mellyn classifies agentic and MCP-layer incidents by blast radius and containmen
 3. Open 2 attacker connections that each send one header line every 4 s.
 4. Send a real approver request at +14 s and again at +34 s.
 
-The script runs on loopback only and writes nothing to the repo. The pre-patch tree is the maintainer's local copy of the uncommitted change, which was never pushed. The post-patch tree is `2ef9ccd`.
+The script runs on loopback only and writes nothing to the repo. Originally executed on 2026-11-27 against the maintainer's uncommitted pre-patch tree (`replay-pre-patch.jsonl`) and post-patch `2ef9ccd` (`replay-post-patch.jsonl`), **both outcomes are directly reperformable on `HEAD`** via `--simulate-pre-patch` (which removes `DeadlineRequestHandler`'s total connection deadline while keeping `max_connections=2` and the per-read timeout) and optional `--fast` (~3.5 s per pass):
+
+```bash
+python docs/grc/evidence/IR-DRILL-2026-001/replay_slot_exhaustion.py . pre-patch --simulate-pre-patch --fast
+python docs/grc/evidence/IR-DRILL-2026-001/replay_slot_exhaustion.py . post-patch --fast
+```
 
 | Observation | Pre-patch | Post-patch (`2ef9ccd`) |
 | :--- | :--- | :--- |

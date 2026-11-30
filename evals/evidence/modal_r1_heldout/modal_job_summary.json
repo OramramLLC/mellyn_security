@@ -1,0 +1,14 @@
+{
+  "job_id": "r1_heldout-heldout",
+  "gpu": "a100-40gb",
+  "model": "Qwen/Qwen3-32B-AWQ",
+  "output_subdir": "/outputs/r1_heldout/heldout",
+  "cmd_exit_codes": [
+    0,
+    0
+  ],
+  "ledgers_checked": 6,
+  "ledgers_passed": 6,
+  "failed_ledgers": [],
+  "elapsed_seconds": 445.4
+}
