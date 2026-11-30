@@ -58,7 +58,14 @@ if HAS_HYPOTHESIS:
     from mellyn.egress.guards import EgressValidator, WorkspacePathGuard
     from mellyn.egress.scanner import scan_payload
 
-    property_settings = settings(derandomize=True, deadline=None, max_examples=100)
+    # HYPOTHESIS_PROFILE=mutmut trades breadth for speed inside mutation-testing loops; "default" is the CI setting.
+    # An unknown profile name raises instead of silently running a different example budget.
+    PROPERTY_EXAMPLES = {"default": 100, "mutmut": 15}
+    property_settings = settings(
+        derandomize=True,
+        deadline=None,
+        max_examples=PROPERTY_EXAMPLES[os.environ.get("HYPOTHESIS_PROFILE", "default")],
+    )
     text_values = st.text(max_size=24)
     json_values = st.recursive(
         st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False, allow_infinity=False) | text_values,
