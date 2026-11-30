@@ -29,8 +29,10 @@ from mellyn.models import (
 )
 from mellyn.oauth_client import (
     OAuthClientConfig,
-    OAuthError,
     OAuthTokenProvider,
+)
+from mellyn.safe_http import (
+    OAuthError,
     _apply_stream_deadline,
     build_safe_opener,
     read_bounded_bytes,

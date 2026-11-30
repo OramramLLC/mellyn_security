@@ -28,7 +28,7 @@ from mellyn.gateway_config import (
 )
 from mellyn.legacy_env import LEGACY_ENV_PREFIX
 from mellyn.models import RiskTier
-from mellyn.oauth_client import OAuthClientConfig, extract_url_host, validate_outbound_url
+from mellyn.oauth_client import OAuthClientConfig
 from mellyn.policy import (
     SMB_SERVER_PRESETS,
     PolicyConfig,
@@ -36,6 +36,7 @@ from mellyn.policy import (
     validate_argv,
 )
 from mellyn.policy_loader import MAX_POLICY_BYTES, PolicyLoadError, load_policy_file, parse_policy_dict
+from mellyn.safe_http import extract_url_host, validate_outbound_url
 from mellyn.scanner import ScannerConfig
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")

@@ -64,8 +64,8 @@ from mellyn.models import (
     jsonrpc_error,
     local_downstream_error,
 )
-from mellyn.oauth_client import OAuthError
 from mellyn.policy_loader import PolicyLoadError
+from mellyn.safe_http import OAuthError
 from mellyn.scanner import ScannerConfig, ScanResult, invisible_unicode_tools, scan_value
 from mellyn.state_store import SqliteStateStore, StateStoreError
 from mellyn.unified_config import load_mellyn_config
