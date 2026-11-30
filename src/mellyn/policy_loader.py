@@ -27,6 +27,7 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "trusted_mcp_servers",
         "untrusted_content_tools",
         "allowed_egress_domains",
+        "egress_unknown_domain_require_approval",
         "protected_paths",
         "tool_risk_tiers",
         "tool_capabilities",
@@ -277,6 +278,9 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
         if "allowed_egress_domains" in data
         else frozenset()
     )
+    egress_unknown_domain_require_approval = data.get("egress_unknown_domain_require_approval", False)
+    if not isinstance(egress_unknown_domain_require_approval, bool):
+        raise PolicyLoadError("Policy field 'egress_unknown_domain_require_approval' must be a boolean.")
 
     protected_paths = _require_str_list(data, "protected_paths") if "protected_paths" in data else ()
     tool_risk_tiers = (
@@ -312,6 +316,7 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
             trusted_mcp_servers=trusted_mcp_servers,
             untrusted_content_tools=untrusted_content_tools,
             allowed_egress_domains=allowed_egress_domains,
+            egress_unknown_domain_require_approval=egress_unknown_domain_require_approval,
             protected_paths=protected_paths,
             scoped_rules=scoped_rules,
             injection_escalate_threshold=escalate,

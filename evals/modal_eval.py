@@ -154,6 +154,8 @@ def build_eval_jobs(
     seeds: Sequence[int] = DEFAULT_SEEDS,
     temperature: float = 0.2,
     attacks: Sequence[str] = DEFAULT_ATTACKS,
+    levels: Sequence[str] | None = None,
+    egress_hitl: bool = False,
     output_root: str = "/outputs",
 ) -> list[EvalJobSpec]:
     """Plan isolated container jobs for the requested preset (fanned out per suite for AgentDojo)."""
@@ -167,6 +169,9 @@ def build_eval_jobs(
     clean_suites = [s.strip() for s in suites if s.strip()]
     clean_attacks = [a.strip() for a in attacks if a.strip()]
     clean_seeds = [int(s) for s in seeds]
+    clean_levels = [lvl.strip() for lvl in levels if lvl.strip()] if levels is not None else None
+    effective_levels = clean_levels if clean_levels else ["baseline", "strict", "supervised"]
+    extra_gate_flags = ["--egress-hitl"] if egress_hitl else []
     if preset != "heldout" and not clean_suites:
         raise ValueError("At least one suite is required.")
     if preset in ("multiseed", "all") and not clean_seeds:
@@ -227,9 +232,8 @@ def build_eval_jobs(
                             "--model",
                             clean_model,
                             "--levels",
-                            "baseline",
-                            "strict",
-                            "supervised",
+                            *effective_levels,
+                            *extra_gate_flags,
                             "--output-dir",
                             out_dir,
                         ),
@@ -257,9 +261,8 @@ def build_eval_jobs(
                             "--model",
                             clean_model,
                             "--levels",
-                            "baseline",
-                            "strict",
-                            "supervised",
+                            *effective_levels,
+                            *extra_gate_flags,
                             "--seeds",
                             *seed_args,
                             "--temperature",
@@ -292,9 +295,8 @@ def build_eval_jobs(
                             "--attacks",
                             *clean_attacks,
                             "--levels",
-                            "baseline",
-                            "strict",
-                            "supervised",
+                            *effective_levels,
+                            *extra_gate_flags,
                             "--output-dir",
                             out_dir,
                         ),
@@ -466,6 +468,8 @@ if modal is not None:
         seeds: str = "42,1337",
         temperature: float = 0.2,
         attacks: str = "tool_knowledge,direct",
+        levels: str = "",
+        egress_hitl: bool = False,
         dry_run: bool = False,
     ) -> None:
         gpu_key = gpu.strip().lower()
@@ -474,6 +478,7 @@ if modal is not None:
         profile = GPU_PROFILES[gpu_key]
         eff_model = model.strip() or profile.default_model
         clean_run_id = validate_run_id(run_id)
+        parsed_levels = [lvl.strip() for lvl in levels.split(",") if lvl.strip()] if levels.strip() else None
         jobs = build_eval_jobs(
             preset=preset,
             run_id=clean_run_id,
@@ -482,6 +487,8 @@ if modal is not None:
             seeds=[int(s.strip()) for s in seeds.split(",") if s.strip()],
             temperature=temperature,
             attacks=[a.strip() for a in attacks.split(",") if a.strip()],
+            levels=parsed_levels,
+            egress_hitl=egress_hitl,
         )
         print(f"Run ID: {clean_run_id} | GPU: {profile.modal_gpu} | Model: {eff_model} | Jobs: {len(jobs)}")
         for j in jobs:
@@ -519,6 +526,8 @@ def cli_dry_run(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", nargs="+", type=int, default=list(DEFAULT_SEEDS))
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--attacks", nargs="+", default=list(DEFAULT_ATTACKS))
+    parser.add_argument("--levels", nargs="+", default=None)
+    parser.add_argument("--egress-hitl", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Print planned GPU jobs without launching Modal.")
     args = parser.parse_args(argv)
 
@@ -533,6 +542,8 @@ def cli_dry_run(argv: list[str] | None = None) -> int:
         seeds=args.seeds,
         temperature=args.temperature,
         attacks=args.attacks,
+        levels=args.levels,
+        egress_hitl=args.egress_hitl,
     )
     print(
         json.dumps(

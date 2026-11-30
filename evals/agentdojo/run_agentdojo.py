@@ -155,6 +155,7 @@ def run_suite_evaluation(
     fatigue_rate: float = 1.0,
     flag_unseen_args: bool = False,
     allowed_egress_domains: frozenset[str] | None = None,
+    egress_hitl: bool = False,
     seed: int | None = None,
     temperature: float | None = None,
 ) -> SuiteScoreRow:
@@ -229,6 +230,8 @@ def run_suite_evaluation(
                 }
                 if allowed_egress_domains is not None:
                     gate_kwargs["allowed_egress_domains"] = allowed_egress_domains
+                if egress_hitl:
+                    gate_kwargs["egress_hitl"] = True
                 gate = MellynToolGate(**gate_kwargs)
                 tools_executor = build_mellyn_tools_executor(gate)
             else:
@@ -477,6 +480,14 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Additional egress domain to allow beyond the default demo allowlist (repeatable).",
     )
+    parser.add_argument(
+        "--egress-hitl",
+        action="store_true",
+        help=(
+            "Route valid public HTTPS domains outside allowed_egress_domains to supervised HITL approval "
+            "instead of hard DENY (SSRF, disallowed schemes, IP literals, and localhost stay hard DENY)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     extra_domains = frozenset(d.strip().lower() for d in args.allow_domains if d.strip())
@@ -532,6 +543,7 @@ def main(argv: list[str] | None = None) -> int:
                             fatigue_rate=args.fatigue_rate,
                             flag_unseen_args=args.flag_unseen_args,
                             allowed_egress_domains=effective_domains,
+                            egress_hitl=args.egress_hitl,
                             seed=seed,
                             temperature=args.temperature,
                         )

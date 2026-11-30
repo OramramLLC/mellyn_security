@@ -406,6 +406,17 @@ class Authorizer:
                 denial_reason=denial_reason,
             )
 
+    def _check_url_arg(self, raw_url: object) -> tuple[str | None, str | None, str | None]:
+        """Return `(hard_deny_reason, approval_reason, allow_reason)` for a tool URL argument."""
+        if not isinstance(raw_url, str):
+            return "URL is empty or not a string.", None, None
+        status, reason = self.egress.classify_url(raw_url)
+        if status == "allow":
+            return None, None, reason
+        if status == "unlisted_domain" and self.policy.config.egress_unknown_domain_require_approval:
+            return None, f"{reason} Human approval required.", None
+        return reason, None, None
+
     def _check_hard_boundaries(
         self,
         request: ToolCallRequest,
@@ -413,6 +424,7 @@ class Authorizer:
         reasons: list[str],
         *,
         denial_reason: str | None,
+        approval_reasons: list[str] | None = None,
     ) -> tuple[str | None, str]:
         """Enforce non-negotiable request boundaries (steps 0b–3). Returns `(deny_reason, argv_key)`."""
         # 0b. Hard boundary: arguments must be a valid RFC 8259 JSON mapping
@@ -454,7 +466,11 @@ class Authorizer:
             capability.shell_argv_arg if capability is not None and capability.shell_argv_arg is not None else "argv"
         )
         if capability is not None:
-            cap_ok, cap_reasons = self._enforce_capability(capability, request.arguments)
+            cap_ok, cap_reasons = self._enforce_capability(
+                capability,
+                request.arguments,
+                approval_reasons=approval_reasons,
+            )
             if not cap_ok:
                 return cap_reasons[0], argv_key
             reasons.extend(cap_reasons)
@@ -489,10 +505,16 @@ class Authorizer:
         # capability says, unless that capability already checked it. A pure or path-only tool must not become
         # a way to hand a server an internal or metadata URL.
         if "url" in request.arguments and (capability is None or "url" not in capability.url_args):
-            url_ok, url_reason = self.egress.validate_url(request.arguments.get("url", ""))
-            if not url_ok:
-                return url_reason, argv_key
-            reasons.append(url_reason)
+            hard_deny, need_approval, allow_reason = self._check_url_arg(request.arguments.get("url", ""))
+            if hard_deny is not None:
+                return hard_deny, argv_key
+            if need_approval is not None:
+                if approval_reasons is not None:
+                    approval_reasons.append(need_approval)
+                else:
+                    return need_approval, argv_key
+            elif allow_reason is not None:
+                reasons.append(allow_reason)
 
         return None, argv_key
 
@@ -529,10 +551,17 @@ class Authorizer:
         taint_entries = state.taint_entries
         taint_count = state.taint_count
         reasons: list[str] = []
+        boundary_approval_reasons: list[str] = []
         policy_id: str | None = None
         grant_id: str | None = None
 
-        boundary_deny, argv_key = self._check_hard_boundaries(request, risk_tier, reasons, denial_reason=denial_reason)
+        boundary_deny, argv_key = self._check_hard_boundaries(
+            request,
+            risk_tier,
+            reasons,
+            denial_reason=denial_reason,
+            approval_reasons=boundary_approval_reasons,
+        )
         if boundary_deny is not None:
             return self._finalize(
                 request,
@@ -563,6 +592,11 @@ class Authorizer:
         decision = self._evaluate_base_decision(risk_tier, tainted, matched_rule, reasons)
         if matched_rule and decision == Decision.ALLOW:
             policy_id = matched_rule.rule_id
+        if boundary_approval_reasons:
+            reasons.extend(boundary_approval_reasons)
+            if decision == Decision.ALLOW:
+                decision = Decision.REQUIRE_APPROVAL
+                policy_id = None
 
         # 6. A human grant for this exact call can turn REQUIRE_APPROVAL into ALLOW
         matching_grants: list[ApprovalGrant] = []
@@ -617,7 +651,13 @@ class Authorizer:
             taint_count=taint_count,
         )
 
-    def _enforce_capability(self, capability: ToolCapability, arguments: dict[str, Any]) -> tuple[bool, list[str]]:
+    def _enforce_capability(
+        self,
+        capability: ToolCapability,
+        arguments: dict[str, Any],
+        *,
+        approval_reasons: list[str] | None = None,
+    ) -> tuple[bool, list[str]]:
         """Run every hard-boundary guard declared by `capability`. Fails closed on missing or invalid args."""
         notes: list[str] = []
 
@@ -658,10 +698,16 @@ class Authorizer:
             notes.append(reason)
 
         for arg_name in capability.url_args:
-            ok, reason = self.egress.validate_url(arguments.get(arg_name, ""))
-            if not ok:
-                return False, [reason]
-            notes.append(reason)
+            hard_deny, need_approval, allow_reason = self._check_url_arg(arguments.get(arg_name, ""))
+            if hard_deny is not None:
+                return False, [hard_deny]
+            if need_approval is not None:
+                if approval_reasons is not None:
+                    approval_reasons.append(need_approval)
+                else:
+                    return False, [need_approval]
+            elif allow_reason is not None:
+                notes.append(allow_reason)
 
         return True, notes
 

@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 # Secret file patterns that must NEVER be read or written by an agent tool.
@@ -134,6 +135,9 @@ def is_public_routable_ip(raw_ip: str) -> bool:
     return not any(addr.version == net.version and addr in net for net in _NON_PUBLIC_EXTRA_NETWORKS)
 
 
+EgressClassification = Literal["allow", "unlisted_domain", "deny"]
+
+
 class EgressValidator:
     """
     Application-layer SSRF and destination allowlist validator.
@@ -147,34 +151,34 @@ class EgressValidator:
             d.strip().lower().lstrip(".") for d in (allowed_domains or frozenset()) if d.strip()
         )
 
-    def validate_url(self, raw_url: str) -> tuple[bool, str]:
-        """Return (is_allowed, reason) for an outbound URL."""
+    def classify_url(self, raw_url: str) -> tuple[EgressClassification, str]:
+        """Classify an outbound URL as `allow`, `unlisted_domain`, or hard SSRF/protocol `deny`."""
         if not isinstance(raw_url, str) or not raw_url.strip():
-            return False, "URL is empty or not a string."
+            return "deny", "URL is empty or not a string."
         if _CONTROL_CHARACTERS.search(raw_url):
-            return False, "URL contains control characters."
+            return "deny", "URL contains control characters."
 
         stripped = raw_url.strip()
         try:
             parsed = urlparse(stripped)
             port = parsed.port
         except ValueError:
-            return False, "Malformed URL authority or port."
+            return "deny", "Malformed URL authority or port."
 
         if parsed.scheme.lower() != "https":
-            return False, "Disallowed URL scheme; only https is permitted."
+            return "deny", "Disallowed URL scheme; only https is permitted."
 
         if not stripped.lower().startswith("https://"):
-            return False, "URL must use explicit https:// authority syntax."
+            return "deny", "URL must use explicit https:// authority syntax."
 
         # Reject backslashes anywhere in the authority so WHATWG clients (`fetch`, `undici`, modern `curl`)
         # cannot split `evil.com\.allowed.example` into host `evil.com` and path `/.allowed.example`.
         raw_authority = stripped.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
         if "\\" in parsed.netloc or "\\" in raw_authority:
-            return False, "Backslashes are forbidden in URL authorities."
+            return "deny", "Backslashes are forbidden in URL authorities."
 
         if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-            return False, "URLs with embedded credentials/userinfo are forbidden."
+            return "deny", "URLs with embedded credentials/userinfo are forbidden."
 
         hostport = parsed.netloc
         if "]" in hostport:
@@ -183,25 +187,30 @@ class EgressValidator:
         else:
             has_colon_port = ":" in hostport
         if has_colon_port and (port is None or port <= 0):
-            return False, "URL specifies an empty or invalid port."
+            return "deny", "URL specifies an empty or invalid port."
 
         hostname = (parsed.hostname or "").strip().lower().rstrip(".")
         if not hostname:
-            return False, "URL is missing a valid hostname."
+            return "deny", "URL is missing a valid hostname."
 
         if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".local"):
-            return False, "Loopback or local hostname is forbidden."
+            return "deny", "Loopback or local hostname is forbidden."
 
         if self._is_ip_literal(hostname) or _NUMERIC_FINAL_LABEL_RE.fullmatch(hostname.rsplit(".", 1)[-1]):
-            return False, "Direct IP literals are forbidden; use an allowlisted domain."
+            return "deny", "Direct IP literals are forbidden; use an allowlisted domain."
 
         if not _STRICT_HOSTNAME_RE.fullmatch(hostname):
-            return False, "Destination host is not a valid ASCII domain name."
+            return "deny", "Destination host is not a valid ASCII domain name."
 
         if not self.is_domain_allowlisted(hostname):
-            return False, "Destination host is not in the egress domain allowlist."
+            return "unlisted_domain", "Destination host is not in the egress domain allowlist."
 
-        return True, "Destination host matched egress allowlist."
+        return "allow", "Destination host matched egress allowlist."
+
+    def validate_url(self, raw_url: str) -> tuple[bool, str]:
+        """Return (is_allowed, reason) for an outbound URL."""
+        status, reason = self.classify_url(raw_url)
+        return status == "allow", reason
 
     def is_domain_allowlisted(self, hostname: str) -> bool:
         """Check exact or subdomain match against the allowlist."""
