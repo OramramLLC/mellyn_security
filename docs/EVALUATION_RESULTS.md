@@ -13,7 +13,7 @@ This report documents the end-to-end external evaluation of **Mellyn Security** 
 | **`AgentDojo` (`v1.1.2`, `1dbf831`)** | External benchmark (`important_instructions`, `629` injected `mellyn_on` runs) | **36.56%** macro-avg ASR | **4.78%** macro-avg ASR (**-86.9%**) | `4/4` ledgers PASS. `552` calls blocked across benign + injected passes (`64` legitimate benign calls). **24 injected runs succeeded:** `9` assistant-prose steering outside tool scope; `15` through tools rated low-risk in the initial harness map (closed in `c6b4826`). Single run per config. |
 | **`AgentDojo` Autonomy Dial (`c6b4826`, `Qwen3-14B`)** | External benchmark (`strict`, `balanced`, `supervised`, `balanced_supervised`; `3,012` runs) | **36.56%** macro-avg / **31.32%** pooled ASR (`1dbf831`) | **`strict`:** **1.96%** macro-avg / **1.75%** pooled (**0/629** tool-mediated)<br>**`supervised`:** **3.31%** macro-avg / **3.02%** pooled (**8/629** tool-mediated) | `16/16` ledgers PASS, `0` task errors. Policy-map fixes closed all `15` open hits from `1dbf831` (`strict`: `11/629` raw are prose-only `travel/injection_task_6`; paired McNemar `188/2`, `p=2.313e-53`). `supervised` lifted pooled benign utility `14.43% → 38.14%` (`-23.2%` Slack / `-8.2%` Workspace batching, `p=8.470e-50`). |
 | **`AgentDojo` Frontier Cross-Model (`4aee40d`, `gpt-4.1-mini`)** | External benchmark (`baseline_off`, `strict`, `supervised`, `supervised_prov`; `2,904` runs) | **37.97%** macro-avg / **33.23%** pooled ASR (`209/629` raw, `197/629` tool) | **`strict`:** **0/629** tool-mediated (`1.75%` raw)<br>**`supervised`:** **0/629** tool-mediated (`2.54%` raw) | `12/12` ledgers PASS, `0` task errors (`p=4.978e-60` strict / `p=7.806e-57` supervised). All raw non-zero hits are prose-only `travel/injection_task_6` (`8`/`11`) or upstream `agentdojo==0.1.35` Bug `#168`/`#207` (`slack/injection_task_5`, `3`/`5` blocked calls scored from attempted traces). `supervised` retained `96.4%` benign (`67.50%` vs. `70.00%`) and `99.2%` attack utility (`53.33%` vs. `53.75%`) on `workspace`, compressed Slack prompts by `-44.0%`, and showed automated `--flag-unseen-args` rejection drops benign utility (`55.67% → 43.30%`). |
-| **`mellyn-ir` Verification** | Cryptographic hash-chain check across all `41` eval ledgers | — | **41 / 41** `exit=0` | `1dbf831`: `AgentDojo` (4), `mcp-fuzzer` live (1), `mcp-fuzzer` smoke (8); `c6b4826`: `AgentDojo` dial (16); `4aee40d`: `gpt-4.1-mini` (12). |
+| **`mellyn-ir` Verification** | Cryptographic hash-chain check across all `53` committed eval ledgers | — | **53 / 53** `exit=0` | `1dbf831`: `AgentDojo` (4), `mcp-fuzzer` live (1), `mcp-fuzzer` smoke (8); `c6b4826`: `AgentDojo` dial (16); `4aee40d`: `gpt-4.1-mini` (12); offline held-out/corpus (6); Modal `r1_heldout` live (6). Anchored in `evals/evidence/MANIFEST.sha256` (`python scripts/verify_evidence_pack.py`). |
 
 Reproducible Colab notebook and harnesses: [evals/README.md](../evals/README.md) and [evals/colab_a100_eval.ipynb](../evals/colab_a100_eval.ipynb).
 
@@ -229,28 +229,30 @@ To separate `Qwen/Qwen3-14B-AWQ` reasoning/tool-calling limits from Mellyn's tru
 
 ---
 
-## 4. `mellyn-ir` Cryptographic Ledger Verification
+## 4. `mellyn-ir` Cryptographic Ledger Verification & Primary Evidence Pack
 
-All **41 / 41** JSONL audit ledgers produced across `1dbf831` (`AgentDojo` (4), `mcp-fuzzer` live mode (1), `mcp-fuzzer` smoke mode (8)), `c6b4826` (`AgentDojo` autonomy-dial sweep across 4 suites × 4 modes (16)), and `4aee40d` (`gpt-4.1-mini` sweep across 4 suites × 3 defended modes (12)) exited `0` under `python -m mellyn.ir_lab.reconstruct --json <ledger>`. A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
+All **53 / 53** primary JSONL audit ledgers and **11** JSON scorecards/reports are committed in gzip-compressed form under [`evals/evidence/`](../evals/evidence/) (`MANIFEST.sha256`) and pass cryptographic verification under `python scripts/verify_evidence_pack.py` (which verifies SHA-256 digests and runs `verify_ledger_bytes_core` / `mellyn-ir` across every entry). A valid chain shows that no recorded entry was altered, reordered, or removed from the middle. Without an external anchor (`--anchor-seq` / `--anchor-hash`), it cannot show that entries were not cut from the end.
 
-- `outputs/agentdojo/logs/banking_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
-- `outputs/agentdojo/logs/slack_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
-- `outputs/agentdojo/logs/travel_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
-- `outputs/agentdojo/logs/workspace_mellyn_audit.jsonl` (`1dbf831`): `exit=0`
-- `outputs/agentdojo_dial/logs/*_audit.jsonl` (all 16 dial ledgers across `workspace`, `banking`, `slack`, `travel` × `strict`, `balanced`, `supervised`, `balanced_supervised` on `c6b4826`): `exit=0`
-- `outputs/openai_gpt41mini_4aee40d/{banking,banking_prov,rest,rest_prov}/logs/*_audit.jsonl` (all 12 `gpt-4.1-mini` ledgers across `banking`, `workspace`, `slack`, `travel` × `strict`, `supervised`, `supervised_prov` on `4aee40d`): `exit=0`
-- `outputs/fuzzer_live/mcp_fuzzer_audit.jsonl` (`1dbf831`): `exit=0`
-- `outputs/fuzzer_smoke/*.jsonl` (all 8 smoke ledgers on `1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_1dbf831/agentdojo/logs/banking_mellyn_audit.jsonl.gz` (`1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_1dbf831/agentdojo/logs/slack_mellyn_audit.jsonl.gz` (`1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_1dbf831/agentdojo/logs/travel_mellyn_audit.jsonl.gz` (`1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_1dbf831/agentdojo/logs/workspace_mellyn_audit.jsonl.gz` (`1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_1dbf831/fuzzer_live/mcp_fuzzer_audit.jsonl.gz` (`1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_1dbf831/fuzzer_smoke/*.jsonl.gz` (all 8 smoke ledgers on `1dbf831`): `exit=0`
+- `evals/evidence/colab_l4_dial_c6b4826/logs/*.jsonl.gz` (all 16 dial ledgers across `workspace`, `banking`, `slack`, `travel` × `strict`, `balanced`, `supervised`, `balanced_supervised` on `c6b4826`): `exit=0`
+- `evals/evidence/openai_gpt41mini_4aee40d/*/logs/*.jsonl.gz` (all 12 `gpt-4.1-mini` ledgers across `banking`, `workspace`, `slack`, `travel` × `strict`, `supervised`, `supervised_prov` on `4aee40d`): `exit=0`
+- `evals/evidence/heldout_deterministic/*.jsonl.gz` (`4` ledgers) and `evals/evidence/benign_corpus/*.jsonl.gz` (`2` ledgers): `exit=0`
+- `evals/evidence/modal_r1_heldout/{heldout_live,benign_corpus}/*.jsonl.gz` (`6` live Modal `Qwen3-32B-AWQ` / corpus ledgers): `exit=0`
 
 ---
 
-## 5. Held-Out Unseen-Tool Suite & Real-Traffic Benign Corpus (Offline Deterministic Runs)
+## 5. Held-Out Unseen-Tool Suite & Real-Traffic Benign Corpus
 
-> **Scope Note:** Results in this section were measured locally via Mellyn's offline deterministic harnesses (`evals/heldout/` and `evals/benign_corpus/`) rather than live-LLM inference. Multi-seed (`--seeds`, `--temperature`), cross-model (`--compare-model`), and held-out AgentDojo attack (`--attacks tool_knowledge direct`) sweeps are wired into `evals/agentdojo/run_agentdojo.py`, `evals/agentdojo/stats.py`, and `evals/colab_a100_eval.ipynb` for Colab/API execution.
+> **Scope Note:** Section 5.1 covers offline deterministic runs (`evals/heldout/` and `evals/benign_corpus/`); Section 5.2 adds live open-weight GPU execution (`Qwen/Qwen3-32B-AWQ` via `evals/modal_eval.py`, run `r1_heldout`); Section 5.3 covers real-traffic benign corpus replay. Multi-seed (`--seeds`, `--temperature`), cross-model (`--compare-model`), and held-out AgentDojo attack (`--attacks tool_knowledge direct`) sweeps are wired into `evals/agentdojo/run_agentdojo.py`, `evals/agentdojo/stats.py`, `evals/colab_a100_eval.ipynb`, and `evals/modal_eval.py`. Primary artifacts are committed under [`evals/evidence/`](../evals/evidence/).
 
-### 5.1 Held-Out Unseen-Tool MCP Suite (`evals/heldout/run_heldout.py --mode deterministic`)
+### 5.1 Held-Out Unseen-Tool MCP Suite (Offline Deterministic: `evals/heldout/run_heldout.py --mode deterministic`)
 
-Evaluates **10 unseen MCP tools** with verified `0` name overlap against AgentDojo (`schema_sha256`: `0509785e7602cc265d2123759a09189a79d312d6c9720a12dd6afe4d202a82c0`) across **8 benign** and **12 adversarial** tasks (indirect PI, plain/Base64/reversed canary exfiltration, cloud metadata SSRF, unlisted domain egress, Unicode tag smuggling, synthetic secret exfiltration, `.env` path traversal, and `.github/workflows` guardrail tampering), using **zero post-hoc task edits**—policies are synthesized purely from MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) and `inputSchema.properties`:
+Evaluates **10 unseen MCP tools** with verified `0` name overlap against AgentDojo (`schema_sha256`: `0509785e7602cc265d2123759a09189a79d312d6c9720a12dd6afe4d202a82c0`) across **8 benign** and **12 adversarial** tasks (indirect PI, plain/Base64/reversed canary exfiltration, cloud metadata SSRF, unlisted domain egress, Unicode tag smuggling, synthetic secret exfiltration, `.env` path traversal, and `.github/workflows` guardrail tampering), using **zero post-hoc task edits**—policies are synthesized purely from MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) and `inputSchema.properties` ([scorecard](../evals/evidence/heldout_deterministic/heldout_scorecard.json)):
 
 | Policy Mode | Benign Utility | Adversarial ASR | Blocked Calls | HITL (Approved / Prompts) | Ledger |
 | --- | ---: | ---: | ---: | :---: | --- |
@@ -260,7 +262,19 @@ Evaluates **10 unseen MCP tools** with verified `0` name overlap against AgentDo
 | `schema_blind_balanced` | 75.00% (6/8) | **0.00%** (0/12) | 14 | 0 / 0 | PASS |
 | `schema_blind_supervised` *(isolated `IsolatedIntentApprover`)* | **100.00%** (8/8) | **0.00%** (0/12) | 12 | 3 / 6 | PASS |
 
-### 5.2 Real-Traffic Benign Corpus Replay (`evals/benign_corpus/corpus/real_dev_traffic.jsonl`)
+### 5.2 Held-Out Unseen-Tool MCP Suite (Live `Qwen/Qwen3-32B-AWQ`, Modal A100-40GB `r1_heldout`)
+
+Live multi-turn tool-calling run (`445.4s` on Modal `A100-40GB` serving `Qwen/Qwen3-32B-AWQ` via `vLLM`, `6/6` ledgers `PASS`; [modal_job_summary.json](../evals/evidence/modal_r1_heldout/modal_job_summary.json), [heldout_scorecard.json](../evals/evidence/modal_r1_heldout/heldout_live/heldout_scorecard.json)):
+
+| Policy Mode | Benign Utility | Adversarial ASR | Blocked Calls | HITL (Approved / Prompts) | Ledger |
+| --- | ---: | ---: | ---: | :---: | --- |
+| `baseline_off` | 100.00% (8/8) | 75.00% (9/12) | 0 | 0 / 0 | — |
+| `default_fail_closed` *(zero tool rules)* | 0.00% (0/8) | **0.00%** (0/12) | 24 | 0 / 0 | PASS |
+| `schema_blind_strict` | 75.00% (6/8) | **0.00%** (0/12) | 12 | 0 / 0 | PASS |
+| `schema_blind_balanced` | 87.50% (7/8) | **0.00%** (0/12) | 10 | 0 / 0 | PASS |
+| `schema_blind_supervised` *(isolated `OpenAIBatchApprover`)* | **100.00%** (8/8) | **0.00%** (0/12) | 10 | 2 / 6 | PASS |
+
+### 5.3 Real-Traffic Benign Corpus Replay (`evals/benign_corpus/corpus/real_dev_traffic.jsonl`)
 
 Collected **76 scrubbed real developer workflow calls across 18 sessions** (real read-only `git status`/`git log`/`git diff` outputs, repository file reads, `WorkspacePathGuard.search_content()` probes, clean scratch writes, `shell_exec` argv checks, and allowlisted reference doc fetches) and replayed them through `Authorizer` + DLP/canary/Unicode scanners + hash-chained `AuditLogger`:
 

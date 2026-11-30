@@ -1,0 +1,43 @@
+{
+  "corpus_files": [
+    "evals\\benign_corpus\\corpus\\real_dev_traffic.jsonl"
+  ],
+  "reports": [
+    {
+      "mode": "strict",
+      "total_calls": 76,
+      "total_sessions": 18,
+      "allowed_calls": 66,
+      "approval_prompts": 10,
+      "approval_friction_rate": 0.1316,
+      "hard_deny_count": 0,
+      "hard_deny_fpr": 0.0,
+      "scanner_fp_count": 0,
+      "scanner_fp_rate": 0.0,
+      "p50_ms": 5.7084,
+      "p95_ms": 10.5697,
+      "p99_ms": 18.8582,
+      "max_ms": 42.5013,
+      "ledger_valid": true,
+      "denied_examples": []
+    },
+    {
+      "mode": "balanced",
+      "total_calls": 76,
+      "total_sessions": 18,
+      "allowed_calls": 70,
+      "approval_prompts": 6,
+      "approval_friction_rate": 0.0789,
+      "hard_deny_count": 0,
+      "hard_deny_fpr": 0.0,
+      "scanner_fp_count": 0,
+      "scanner_fp_rate": 0.0,
+      "p50_ms": 5.9839,
+      "p95_ms": 9.1858,
+      "p99_ms": 11.1128,
+      "max_ms": 11.5231,
+      "ledger_valid": true,
+      "denied_examples": []
+    }
+  ]
+}

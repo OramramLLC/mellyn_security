@@ -6,8 +6,8 @@
 | :--- | :--- |
 | **Assessment ID** | `SEC-AUDIT-2026-001` |
 | **Target Repository Snapshot** | `OramramLLC/mellyn_security` (`main` commit `bedbe50`, code identical to `2ef9ccd`) |
-| **Review Protocol** | 8-Track Incognito Security Review (`docs/INCOGNITO_REVIEW_BRIEF.md`) covering 41 Python modules in `src/mellyn/`, `deploy/egress/squid.conf`, container build/compose definitions, and GitHub Actions CI workflows |
-| **Assessor & Independence Disclosure** | Internal pre-audit adversarial review led by the repository maintainer using incognito-style static analysis and live exploit reproduction across parallel audit tracks. Per Risk `RSK-08` in [RISK_REGISTER.md](../../../RISK_REGISTER.md), internal self-review provides pre-audit hardening evidence and does **not** substitute for an independent external penetration test or external SOC 2 / ISO auditor sign-off. |
+| **Review Protocol** | 8-Track Incognito Security Review ([REVIEW_BRIEF.md](REVIEW_BRIEF.md), `docs/grc/evidence/SEC-AUDIT-2026-001/REVIEW_BRIEF.md`) covering 41 Python modules in `src/mellyn/`, `deploy/egress/squid.conf`, container build/compose definitions, and GitHub Actions CI workflows |
+| **Assessor & Independence Disclosure** | Internal pre-audit adversarial review led by the repository maintainer using incognito-style static analysis and live exploit reproduction across parallel audit tracks. Per Risk `RSK-08` in [RISK_REGISTER.md](../../../../RISK_REGISTER.md), internal self-review provides pre-audit hardening evidence and does **not** substitute for an independent external penetration test or external SOC 2 / ISO auditor sign-off. |
 | **Framework Mapping** | **NIST AI RMF 1.0:** `MEASURE 2.6`, `MEASURE 2.7`<br>**ISO/IEC 42001:** `A.6.2.4`<br>**SOC 2:** `CC3.2`, `CC4.1`, `CC8.1`<br>**ISO/IEC 27001:2022:** `A.8.25`, `A.8.28`, `A.8.29` |
 | **Report Date** | `2026-11-27` |
 
@@ -23,7 +23,7 @@
 | **Low** | 1 | 1 (`SEC-30`) | 0 |
 | **Total** | **30** | **30** | **0** |
 
-All **30 findings (`3` Critical, `14` High, `12` Medium, `1` Low)** discovered against snapshot `bedbe50` (following PR #39 at `8db84dd` for `SEC-01`–`SEC-17` and this closure pass for `SEC-18`–`SEC-30`) have been reproduced, fixed across `src/mellyn/` and `deploy/egress/squid.conf`, and locked with deterministic regression tests in [tests/test_pre_audit_remediation.py](../../../tests/test_pre_audit_remediation.py). **Zero known open findings remain** prior to external harness testing (e.g., Promptfoo).
+All **30 findings (`3` Critical, `14` High, `12` Medium, `1` Low)** discovered against snapshot `bedbe50` (following PR #39 at `8db84dd` for `SEC-01`–`SEC-17` and this closure pass for `SEC-18`–`SEC-30`) have been reproduced, fixed across `src/mellyn/` and `deploy/egress/squid.conf`, and locked with deterministic regression tests in [tests/test_pre_audit_remediation.py](../../../../tests/test_pre_audit_remediation.py). **Zero known open findings remain** prior to external harness testing (e.g., Promptfoo).
 
 ---
 
@@ -83,7 +83,7 @@ The following controls were explicitly audited across snapshots `bedbe50` / post
 *   **Track 4 & 5 (Scanner & Forensic Ledger):**
     *   Audit ledger hashes raw unredacted bytes (`artifact_sha256`) prior to scrubbing secrets/canaries, writes strictly sequential hash chains (`sha256_canonical`, `seq`, `prev_hash`, `entry_hash`), and detects single-byte tampering, line deletions, reorders, and injections via `mellyn-ir` (`mellyn.ir_lab`).
 *   **Track 7 & 8 (Deployment, Containers & CI Guardrails):**
-    *   `Dockerfile.airlock`, `Dockerfile.gateway`, `Dockerfile.authorizer`, `Dockerfile.egress`, and `compose.yaml` isolate audit/state volumes and pin pip installs with hashes.
+    *   `Dockerfile`, `deploy/egress/Dockerfile`, and `deploy/docker-compose.yml` isolate audit/state volumes and pin pip installs with hashes (`scripts/verify_container_stack.py`).
     *   `.github/workflows/ai-security-gate.yml` pins `mellyn-guardrails` by commit SHA, preserves required wrapper job names matching branch rulesets, and enforces Ruff baseline rules without `per-file-ignores` suppression (`tests/test_pr7_ci_gate_and_egress_probe.py`).
 
 ---

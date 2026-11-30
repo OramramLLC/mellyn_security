@@ -3,7 +3,7 @@
 **Assessment ID:** `TPRM-MCP-2026-001`\
 **Server Under Review:** `@modelcontextprotocol/server-filesystem@2.4.1` (`io.github.modelcontextprotocol/server-filesystem`)\
 **Assessed Date:** 2026-11-27 | **Mellyn Snapshot:** Commit `bedbe50` (`main`)\
-**Assessor / Owner:** Project maintainer (OramramLLC) — single-maintainer project (see `RSK-08` in [RISK_REGISTER.md](../../../RISK_REGISTER.md))\
+**Assessor / Owner:** Project maintainer (OramramLLC) — single-maintainer project (see `RSK-08` in [RISK_REGISTER.md](../../../../RISK_REGISTER.md))\
 **Mapped Controls:** NIST AI RMF 1.0 (`GOVERN 6.1`, `GOVERN 6.2`, `MAP 4.1`, `MAP 4.2`, `MANAGE 3.1`) | ISO/IEC 42001 (`A.4.4`, `A.10.2`, `A.10.3`) | SOC 2 (`CC8.1`, `CC9.2`) | ISO/IEC 27001:2022 (`A.5.19`, `A.5.20`, `A.8.32`)
 
 > **In plain terms:** Before Mellyn allows an AI agent to call an external MCP server, the server is launched inside a stripped-down quarantine, its live `tools/list` output is hashed and checked for hidden Unicode instructions, and every tool is mapped to Mellyn's risk tiers and path guards. Inspecting `@modelcontextprotocol/server-filesystem@2.4.1` live uncovered **4 tools** (`append_file`, `copy_file`, `directory_tree`, `search_files`) beyond the 12 tools in Mellyn's `mcp-filesystem` preset—demonstrating how Mellyn's fail-closed default automatically holds unmapped tools at `high` (`REQUIRE_APPROVAL`).
@@ -109,4 +109,4 @@ tools_sha256 = "789b5d1ed5f1bcd6cd91a8bd0dab3693062d5ffed2c26544e7720b0a9cb9c4d1
     2.  **Preserve `high` Tier on Unmapped/Recursive Tools:** Keep `directory_tree`, `search_files`, `append_file`, and `copy_file` at `high` (`REQUIRE_APPROVAL`) unless explicitly reviewed and bound under `[tool_capabilities]`.
     3.  **Taint Posture:** Use `trusted = false` whenever the mounted workspace holds external/untrusted repositories or documents.
     4.  **Container Isolation for Sensitive Repos:** Run inside `deploy/docker-compose.yml` (`mellyn-mcp` UID `10002`, internal bridge + Squid egress proxy) to mitigate downstream check-then-use path TOCTOU and block unexpected egress.
-*   **Mandatory Re-Pinning Triggers:** Any `tools_sha256` or `manifest_sha256` mismatch (`SEV-2` alert per [INCIDENT_DRILL_001.md](../../../INCIDENT_DRILL_001.md)), any npm version bump above `2.4.1`, or quarterly review (`Next Review: 2027-02-27`).
+*   **Mandatory Re-Pinning Triggers:** Any `tools_sha256` or `manifest_sha256` mismatch (`SEV-2` alert per [INCIDENT_DRILL_001.md](../../../../INCIDENT_DRILL_001.md)), any npm version bump above `2.4.1`, or quarterly review (`Next Review: 2027-02-27`).
