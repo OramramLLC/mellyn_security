@@ -40,7 +40,7 @@ from mellyn.airlock.proxy import (
     parse_allow_env_keys,
     spawn_contained_subprocess,
 )
-from mellyn.core.audit import is_link_or_junction as _is_link_or_junction
+from mellyn.core.audit_storage import is_link_or_junction as _is_link_or_junction
 from mellyn.core.normalize import JsonObject, exact_json_bytes, has_invisible_unicode, normalize_value
 
 MAX_PIN_PAGES = 20

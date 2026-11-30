@@ -10,7 +10,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mellyn.core.audit import LedgerAnchor, is_link_or_junction, read_regular_file_nofollow, verify_ledger_bytes_core
+from mellyn.core.audit_storage import LedgerAnchor, is_link_or_junction, read_regular_file_nofollow
+from mellyn.core.audit_verify import verify_ledger_bytes_core
 from mellyn.core.schemas import LedgerFormat
 
 

@@ -17,8 +17,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from mellyn.core.audit import EMPTY_JSON_OBJECT_SHA256, LedgerAnchor, redact_core_secrets
+from mellyn.core.audit_storage import EMPTY_JSON_OBJECT_SHA256, LedgerAnchor
 from mellyn.core.normalize import is_invisible_codepoint
+from mellyn.core.scan_secrets import redact_core_secrets
 from mellyn.core.schemas import (
     AAD_CONTAINMENT_CONFIRMED_RULE_ID,
     SESSION_STARTED_RULE_ID,

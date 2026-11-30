@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from mellyn.core.audit import is_link_or_junction as _is_link_or_junction
+from mellyn.core.audit_storage import is_link_or_junction as _is_link_or_junction
 from mellyn.core.normalize import has_invisible_unicode
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import SERVER_NAME

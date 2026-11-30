@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from mellyn.audit import verify_gateway_audit_file
-from mellyn.core.audit import is_link_or_junction
+from mellyn.core.audit_storage import is_link_or_junction
 from mellyn.credentials import CredentialConfigError
 from mellyn.init_cmd import InitError, init_workspace, run_up
 from mellyn.legacy_env import LegacyConfigError

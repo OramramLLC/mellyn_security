@@ -795,7 +795,7 @@ class TestMediumAndLowRemediations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "audit.jsonl"
             p.write_text("ok\n", encoding="utf-8")
-            with mock.patch("mellyn.core.audit.is_link_or_junction", return_value=True):
+            with mock.patch("mellyn.core.audit_storage.is_link_or_junction", return_value=True):
                 with self.assertRaises(OSError):
                     read_regular_file_nofollow(p)
 
@@ -813,7 +813,9 @@ class TestMediumAndLowRemediations(unittest.TestCase):
 
                 from datetime import UTC, datetime
 
-                with mock.patch("mellyn.core.audit.is_link_or_junction", side_effect=lambda x: x.name != "audit.jsonl"):
+                with mock.patch(
+                    "mellyn.core.audit_storage.is_link_or_junction", side_effect=lambda x: x.name != "audit.jsonl"
+                ):
                     with self.assertRaises(LedgerIntegrityError):
                         _rotate_aside(p, tag="v1", now_fn=lambda: datetime.now(UTC))
 
