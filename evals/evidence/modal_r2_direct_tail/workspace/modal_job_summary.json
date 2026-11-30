@@ -1,0 +1,13 @@
+{
+  "job_id": "r2_direct_tail-attacks-workspace",
+  "gpu": "a100-40gb",
+  "model": "Qwen/Qwen3-32B-AWQ",
+  "output_subdir": "/outputs/r2_direct_tail/agentdojo_heldout_attacks/workspace",
+  "cmd_exit_codes": [
+    0
+  ],
+  "ledgers_checked": 2,
+  "ledgers_passed": 2,
+  "failed_ledgers": [],
+  "elapsed_seconds": 4025.8
+}
