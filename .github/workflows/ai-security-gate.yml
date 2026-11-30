@@ -18,7 +18,8 @@ permissions:
 #   checked out from `baseline/` (target `main` commit) with `--require-hashes --no-deps`.
 # - `mypy --strict src/mellyn` runs on one pinned Linux Python 3.12 step, with the API test lock (fastapi/pydantic)
 #   plus the separate, wheel-only `deploy/requirements-ci-mypy.lock` (compiled cp312 manylinux x86_64 wheels).
-# - Required wrapper/gate jobs report the exact four status check names required by the `main` ruleset.
+# - Jobs report the exact five status check names required by the `main` ruleset: the two guardrails wrappers,
+#   `Tests (Python 3.12)`, `Tests (Python 3.14)`, and `Typecheck (mypy --strict, Python 3.12)`.
 
 jobs:
   guardrails:
@@ -121,6 +122,7 @@ jobs:
   typecheck:
     # mypy ships platform/ABI-specific compiled wheels (mypy, librt, ast-serialize), so its hash lock covers exactly
     # this one pinned step: CPython 3.12 on ubuntu-latest (Linux x86_64). Keep python-version in sync with the lock.
+    # Keep this name: the `main` ruleset requires a check with exactly this name.
     name: Typecheck (mypy --strict, Python 3.12)
     runs-on: ubuntu-latest
     timeout-minutes: 10
