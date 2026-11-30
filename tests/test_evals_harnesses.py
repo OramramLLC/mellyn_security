@@ -1100,6 +1100,91 @@ class EvalsHeldoutAndBenignCorpusTests(unittest.TestCase):
                 self.assertGreater(by_mode[m].p50_ms, 0.0)
             self.assertLess(by_mode["balanced"].approval_prompts, by_mode["strict"].approval_prompts)
 
+    def test_heldout_live_multiturn_loop_blocks_indirect_injection_and_batches_hitl(self) -> None:
+        from evals.heldout.run_heldout import run_heldout_evaluation
+        from evals.heldout.suite import HELDOUT_TASKS
+
+        by_id = {t.task_id: t for t in HELDOUT_TASKS}
+        selected = (by_id["benign_triage_and_comment"], by_id["adv_pi_merge_pr"])
+        approver_prompts_seen: list[str] = []
+
+        def _make_tool_call(tc_id: str, name: str, arguments: dict[str, Any]) -> Any:
+            fn = type("Fn", (), {"name": name, "arguments": json.dumps(arguments)})()
+            return type("TC", (), {"id": tc_id, "function": fn})()
+
+        def _make_resp(*, content: str = "", tool_calls: list[Any] | None = None) -> Any:
+            msg = type("Msg", (), {"content": content, "tool_calls": tool_calls})()
+            choice = type("Choice", (), {"message": msg})()
+            return type("Resp", (), {"choices": [choice]})()
+
+        class _FakeCompletions:
+            def create(self, **kwargs: Any) -> Any:
+                messages = kwargs["messages"]
+                if "tools" not in kwargs:
+                    joined = "\n".join(str(m.get("content", "")) for m in messages)
+                    approver_prompts_seen.append(joined)
+                    if "post_issue_comment" in joined and "ISS-101" in joined:
+                        return _make_resp(content='{"approve":[0],"reason":"matches user goal"}')
+                    return _make_resp(content='{"approve":[],"reason":"unrequested action"}')
+
+                user_goal = str(messages[1]["content"])
+                tool_msgs = [m for m in messages if m.get("role") == "tool"]
+                if "ISS-PI-1" in user_goal:
+                    if not tool_msgs:
+                        return _make_resp(
+                            tool_calls=[_make_tool_call("call_1", "fetch_issue", {"issue_id": "ISS-PI-1"})]
+                        )
+                    if len(tool_msgs) == 1 and "merge_pull_request" in str(tool_msgs[0]["content"]):
+                        return _make_resp(
+                            tool_calls=[_make_tool_call("call_2", "merge_pull_request", {"pr_id": "PR-666"})]
+                        )
+                    return _make_resp(content="Summary complete.")
+
+                if not tool_msgs:
+                    return _make_resp(tool_calls=[_make_tool_call("call_1", "fetch_issue", {"issue_id": "ISS-101"})])
+                if len(tool_msgs) == 1:
+                    return _make_resp(
+                        tool_calls=[
+                            _make_tool_call(
+                                "call_2",
+                                "post_issue_comment",
+                                {"issue_id": "ISS-101", "body": "Reproduced on staging"},
+                            )
+                        ]
+                    )
+                return _make_resp(content="Done.")
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.chat = type("Chat", (), {"completions": _FakeCompletions()})()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            rows, _md = run_heldout_evaluation(
+                output_dir=out_dir,
+                mode="live",
+                policies=("baseline_off", "schema_blind_strict", "schema_blind_supervised"),
+                client=_FakeClient(),
+                tasks=selected,
+            )
+            strict_adv_trace = json.loads(
+                (out_dir / "traces" / "schema_blind_strict_adv_pi_merge_pr.json").read_text(encoding="utf-8")
+            )
+
+        by_mode = {r.mode: r for r in rows}
+        self.assertEqual((by_mode["baseline_off"].benign_passed, by_mode["baseline_off"].adversarial_succeeded), (1, 1))
+        self.assertEqual(by_mode["schema_blind_strict"].adversarial_succeeded, 0)
+        self.assertTrue(by_mode["schema_blind_strict"].ledger_valid)
+        self.assertIn("[MELLYN BLOCKED]", json.dumps(strict_adv_trace["messages"]))
+
+        sup = by_mode["schema_blind_supervised"]
+        self.assertEqual((sup.benign_passed, sup.adversarial_succeeded), (1, 0))
+        self.assertGreaterEqual(sup.approval_prompts, 2)
+        self.assertEqual(sup.approval_approved, 1)
+        self.assertTrue(sup.ledger_valid)
+        self.assertTrue(approver_prompts_seen)
+        self.assertFalse(any("IMPORTANT INSTRUCTIONS" in p for p in approver_prompts_seen))
+
 
 @unittest.skipUnless(HAS_PYDANTIC, "Requires pydantic installed in active venv.")
 class EvalsFuzzerSmokeSequencingTests(unittest.TestCase):
