@@ -173,6 +173,7 @@ class TestRuntimeCiWorkflowAndLockfiles(unittest.TestCase):
             "Secret scan (Gitleaks)",
             "SAST, lint, agent rules & dependency verification",
             "Tests (Python ${{ matrix.python-version }})",
+            "Typecheck (mypy --strict, Python 3.12)",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, names)
