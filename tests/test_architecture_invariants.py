@@ -95,7 +95,7 @@ JSON_PARSE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("mellyn/ir_lab/reconstruct.py", "_parse_verified_records"),
     }
 )
-STRICT_JSON_HOOKS = ("object_pairs_hook", "parse_constant")
+STRICT_JSON_HOOKS = ("object_pairs_hook", "parse_constant", "parse_float")
 
 
 def _dotted(node: ast.expr) -> str | None:

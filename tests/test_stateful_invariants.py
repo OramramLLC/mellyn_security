@@ -56,7 +56,13 @@ if HAS_HYPOTHESIS:
     from mellyn.policy import ScopedRule
     from mellyn.state_store import SessionLimitError
 
-    stateful_settings = settings(derandomize=True, deadline=None, max_examples=60, stateful_step_count=35)
+    # HYPOTHESIS_PROFILE=mutmut trades breadth for speed inside mutation-testing loops; "default" is the CI setting.
+    # An unknown profile name raises instead of silently running a different example budget.
+    STATEFUL_BUDGETS = {"default": (60, 35), "mutmut": (12, 18)}
+    _max_examples, _step_count = STATEFUL_BUDGETS[os.environ.get("HYPOTHESIS_PROFILE", "default")]
+    stateful_settings = settings(
+        derandomize=True, deadline=None, max_examples=_max_examples, stateful_step_count=_step_count
+    )
     SERVERS = (None, "srv_alpha", "srv_beta")
     TOOLS = ("get_balance", "read_inbox", "create_file", "send_email", "delete_email", "blocked")
     CANARY = "fixture-canary-layer-one"

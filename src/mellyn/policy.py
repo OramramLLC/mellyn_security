@@ -566,9 +566,8 @@ class PolicyConfig:
             if tier not in (RiskTier.LOW, RiskTier.MEDIUM):
                 continue
             if "/" in key:
-                srv, _, tname = key.partition("/")
-                if tname == "resources" and key.endswith("/resources/read"):
-                    continue
+                # "<server>/resources/read" is exempt through the `tool == "resources/read"` check below.
+                srv, _, _ = key.partition("/")
                 mcp_srv: str | None = srv
                 tool = key[len(srv) + 1 :]
             else:
