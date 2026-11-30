@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -35,6 +34,20 @@ class EgressScanResult(BaseModel):
     blocked_pattern_matched: bool
     findings: list[RedactionRecord] = Field(default_factory=list)
     redacted_payload: JsonValue = None
+
+
+def _coerce_redaction_kind(raw: str) -> RedactionKind:
+    if raw == "canary":
+        return "canary"
+    if raw == "secret":
+        return "secret"
+    if raw == "high_entropy":
+        return "high_entropy"
+    if raw == "blocked_pattern":
+        return "blocked_pattern"
+    if raw == "structure":
+        return "structure"
+    raise ValueError(f"Unsupported redaction kind: {raw!r}")
 
 
 def scan_payload(
@@ -67,7 +80,7 @@ def scan_payload(
     )
     findings = [
         RedactionRecord(
-            kind=cast(RedactionKind, f.kind),
+            kind=_coerce_redaction_kind(f.kind),
             rule_id=f.rule_id,
             field_path=f.field_path,
             match_sha256=f.match_sha256,

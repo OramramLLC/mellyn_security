@@ -13,7 +13,7 @@ import base64
 import http.client
 import json
 import os
-import subprocess  # noqa: S404 - executes pinned local Python MCP server / Airlock proxy
+import subprocess
 import sys
 import tempfile
 import urllib.parse

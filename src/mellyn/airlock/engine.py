@@ -19,7 +19,7 @@ import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 from urllib.parse import unquote, urlparse
 
 from pydantic import ValidationError
@@ -43,7 +43,7 @@ from mellyn.core.normalize import (
     sha256_exact,
 )
 from mellyn.core.scan import canary_present_in_json
-from mellyn.core.schemas import RedactionRecord, Verdict
+from mellyn.core.schemas import RedactionRecord, Verdict, dump_json_object
 from mellyn.egress.guards import WorkspacePathGuard, owned_file_entries
 from mellyn.egress.scanner import EgressScanResult, scan_payload
 
@@ -627,7 +627,7 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
       4. Enforces allowlisted tool name, invisible-Unicode rejection, declared argument names, workspace path
          containment, regex argument rules, and egress secret/blocked-pattern policies (`BLOCK`).
     """
-    raw_req: JsonObject = cast(JsonObject, request.model_dump(mode="json"))
+    raw_req = dump_json_object(request)
     raw_bytes, artifact_sha256, deny_verdict = _encode_exact_or_deny(raw_req, kind="request")
     if deny_verdict is not None or raw_bytes is None:
         return deny_verdict  # type: ignore[return-value]
@@ -766,8 +766,7 @@ def _split_resource_blobs(payload: JsonValue, policy: AirlockPolicy) -> tuple[Js
     blob_scans: list[EgressScanResult] = []
     scanned_contents: list[JsonValue] = []
     for idx, item in enumerate(contents):
-        if isinstance(item, dict) and isinstance(item.get("blob"), str):
-            blob = cast(str, item["blob"])
+        if isinstance(item, dict) and isinstance(blob := item.get("blob"), str):
             blob_scans.append(scan_opaque_token(blob, policy, field_path=f"$.contents[{idx}].blob"))
             scanned_contents.append({**item, "blob": _RESOURCE_BLOB_PLACEHOLDER})
         else:
@@ -787,7 +786,7 @@ def evaluate_tool_response(
     With `resource_read=True` (a `resources/read` response), `contents[].blob` values are scanned without the
     high-entropy detector; see `_split_resource_blobs`.
     """
-    raw_resp: JsonObject = cast(JsonObject, response.model_dump(mode="json"))
+    raw_resp = dump_json_object(response)
     raw_bytes, artifact_sha256, deny_verdict = _encode_exact_or_deny(raw_resp, kind="response")
     if deny_verdict is not None or raw_bytes is None:
         return deny_verdict  # type: ignore[return-value]
@@ -804,9 +803,7 @@ def evaluate_tool_response(
         return envelope_deny
 
     payload: JsonValue = (
-        response.result
-        if isinstance(response, JsonRpcSuccessResponse)
-        else cast(JsonObject, response.error.model_dump(mode="json"))
+        response.result if isinstance(response, JsonRpcSuccessResponse) else dump_json_object(response.error)
     )
     scan_target, blob_scans = (
         _split_resource_blobs(payload, policy)
@@ -869,7 +866,7 @@ def evaluate_resource_read(request: JsonRpcRequest, policy: AirlockPolicy) -> Ve
       2. Scans `params` and `id` through `egress.scanner` (canary -> `AAD_FIRE`).
       3. Enforces `policy.allow_resources_read` and workspace confinement on `params.uri` (`file://` or relative).
     """
-    raw_req: JsonObject = cast(JsonObject, request.model_dump(mode="json"))
+    raw_req = dump_json_object(request)
     raw_bytes, artifact_sha256, deny_verdict = _encode_exact_or_deny(raw_req, kind="request")
     if deny_verdict is not None or raw_bytes is None:
         return deny_verdict  # type: ignore[return-value]

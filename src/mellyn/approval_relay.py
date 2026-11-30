@@ -123,7 +123,7 @@ def forward_approval_request(
 class _RelayHandler(DeadlineRequestHandler):
     server: ApprovalRelayServer
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         """Silence per-request stderr logging."""
 
     def _send_bytes(self, status: int, payload: bytes) -> None:
@@ -165,10 +165,10 @@ class _RelayHandler(DeadlineRequestHandler):
         )
         self._send_bytes(status, payload)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         self._forward("GET")
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         self._forward("POST")
 
 

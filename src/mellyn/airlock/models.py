@@ -14,7 +14,7 @@ import re
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -28,7 +28,7 @@ from pydantic import (
 )
 
 from mellyn.core.normalize import JsonObject, JsonValue
-from mellyn.core.schemas import check_finite_json
+from mellyn.core.schemas import check_finite_json, dump_json_object
 from mellyn.core.strict_input import strict_json_loads
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -213,7 +213,7 @@ class ToolDefinition(_StrictAirlockModel):
 
     def wire_dict(self) -> JsonObject:
         """The definition as it appears on the wire (`_meta` alias, unset optional fields omitted)."""
-        return cast(JsonObject, self.model_dump(mode="json", by_alias=True, exclude_none=True))
+        return dump_json_object(self, by_alias=True, exclude_none=True)
 
     @field_validator("name")
     @classmethod

@@ -543,7 +543,7 @@ def _http_get_json(
     req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})  # noqa: S310 - validated URL
     deadline = time.monotonic() + timeout
     try:
-        with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - scheme/host validated by validate_outbound_url
+        with opener.open(req, timeout=timeout) as resp:
             raw = read_bounded_bytes(resp, max_bytes=max_bytes, deadline=deadline)
     except OAuthError:
         raise
@@ -777,7 +777,7 @@ def _post_token_form(
     )
     deadline = time.monotonic() + timeout
     try:
-        with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - scheme/host validated
+        with opener.open(req, timeout=timeout) as resp:
             raw = read_bounded_bytes(resp, max_bytes=MAX_OAUTH_RESPONSE_BYTES, deadline=deadline)
     except OAuthError:
         raise
@@ -954,7 +954,7 @@ def _make_pkce_callback_handler(
         def log_message(self, format: str, *args: Any) -> None:
             del format, args
 
-        def do_GET(self) -> None:  # noqa: N802 - stdlib HTTP method
+        def do_GET(self) -> None:
             host_only = (self.headers.get("Host") or "").strip().lower().partition(":")[0]
             if host_only not in ("127.0.0.1", "localhost"):
                 self.send_response(HTTPStatus.MISDIRECTED_REQUEST)

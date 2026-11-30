@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import IO, Any, BinaryIO, Literal, Protocol, TextIO
 
 from mellyn.approvals import ApprovalHTTPServer, PendingApprovals
-from mellyn.audit import AuditChainError, AuditLogger
+from mellyn.audit import AuditChainError, AuditLogger, LedgerHandle
 from mellyn.authorizer import RESOURCE_READ_TOOL, Authorizer
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
@@ -572,7 +572,7 @@ class StdioDownstream:
             def _do_write() -> None:
                 try:
                     self._raw_write(payload)
-                except BaseException as exc:  # noqa: BLE001
+                except BaseException as exc:
                     errors.append(exc)
                 finally:
                     done.set()
@@ -825,7 +825,7 @@ class MCPGateway:
                     kill_fn()
                 else:
                     server.close()
-            except Exception as exc:  # noqa: BLE001 - one server failing to stop must not leave the others running
+            except Exception as exc:
                 print(f"AAD: could not stop downstream server '{server.name}': {exc}", file=sys.stderr)
 
     def _record_containment(
@@ -1316,7 +1316,7 @@ def run_stdio_proxy(
             else:
                 try:
                     reply = gateway.handle_message(message)
-                except Exception:  # noqa: BLE001 - contain unexpected errors so the stdio loop fails closed
+                except Exception:
                     raw_id = message.get("id") if isinstance(message, dict) else None
                     err_id = raw_id if _valid_request_id(raw_id) else None
                     reply = _jsonrpc_error(err_id, JSONRPC_INTERNAL_ERROR, "Internal gateway error (fail-closed).")
@@ -1487,7 +1487,7 @@ def main(argv: list[str] | None = None) -> int:
 
     approval_server: ApprovalHTTPServer | None = None
     servers: dict[str, Downstream] = {}
-    audit_file: IO[str] | None = None
+    audit_file: IO[str] | LedgerHandle | None = None
     state_store: SqliteStateStore | None = None
     gateway: MCPGateway | None = None
 

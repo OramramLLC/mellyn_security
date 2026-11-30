@@ -56,7 +56,17 @@ line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "S", "B", "UP"]
+select = ["E", "F", "I", "S", "B", "UP", "PGH003", "PGH004", "RUF100", "TID251", "PIE790"]
+# Never silently delete unused locals on --fix (can hide half-written agent logic).
+unfixable = ["F841"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.cast".msg = "Do not use `typing.cast` to silence mypy. Narrow with `isinstance`/`TypeIs`, validate via Pydantic, or use `as_json_object`/`dump_json_object`."
+"typing_extensions.cast".msg = "Do not use `cast` to silence mypy. Narrow with `isinstance`/`TypeIs` or validate via Pydantic."
+
+[tool.ruff.lint.per-file-ignores]
+# Unittest/pytest test doubles and malformed-wire boundary tests legitimately need assert/RNG/cast.
+"tests/**" = ["S101", "S311", "TID251"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -66,6 +76,31 @@ explicit_package_bases = true
 warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
+enable_error_code = ["ignore-without-code", "truthy-bool", "possibly-undefined"]
+disallow_any_unimported = true
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# Enforce zero explicit `Any` on already-clean core/egress/airlock modules (Phase 1 rollout).
+[[tool.mypy.overrides]]
+module = [
+    "mellyn.airlock.engine",
+    "mellyn.airlock.proxy",
+    "mellyn.egress.guards",
+    "mellyn.core.normalize",
+    "mellyn.credentials",
+    "mellyn.egress_proxy",
+    "mellyn.gateway_config",
+    "mellyn.init_cmd",
+    "mellyn.legacy_env",
+    "mellyn.scanner",
+    "mellyn.cli",
+]
+disallow_any_explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

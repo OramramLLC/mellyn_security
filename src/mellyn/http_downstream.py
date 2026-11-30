@@ -345,7 +345,7 @@ class StreamableHttpDownstream:
                 return local_downstream_error(req_id, f"Downstream MCP server '{self.name}' connection closed.")
 
             try:
-                with self._opener.open(req, timeout=remaining) as resp:  # noqa: S310 - validated URL
+                with self._opener.open(req, timeout=remaining) as resp:
                     return self._parse_http_reply(resp, req_id=req_id, method=method, deadline=deadline)
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
@@ -393,7 +393,7 @@ class StreamableHttpDownstream:
             if req is None:
                 return
             try:
-                with self._opener.open(req, timeout=5.0):  # noqa: S310 - validated URL
+                with self._opener.open(req, timeout=5.0):
                     return
             except urllib.error.HTTPError as exc:
                 http_code = exc.code
@@ -414,7 +414,7 @@ class StreamableHttpDownstream:
         headers = {"Mcp-Session-Id": session_id, "MCP-Protocol-Version": self._protocol_version}
         req = urllib.request.Request(self.url, method="DELETE", headers=headers)  # noqa: S310 - validated URL
         try:
-            with self._opener.open(req, timeout=_AAD_DELETE_TIMEOUT_SECONDS):  # noqa: S310 - validated URL
+            with self._opener.open(req, timeout=_AAD_DELETE_TIMEOUT_SECONDS):
                 pass
         except (OAuthError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
             pass

@@ -405,7 +405,7 @@ tools_sha256 = "{alpha_pin}"
         self.assertIn("--preset", gw_out.getvalue())
 
         # Verify `python -m mellyn.mcp_gateway --help` emits no RuntimeWarning from `__init__.py` double import.
-        proc = subprocess.run(  # noqa: S603 - explicit fixed python invocation
+        proc = subprocess.run(
             [sys.executable, "-m", "mellyn.mcp_gateway", "--help"],
             capture_output=True,
             text=True,

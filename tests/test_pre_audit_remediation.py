@@ -25,14 +25,14 @@ if str(SRC_DIR) not in sys.path:
 HAS_PYDANTIC = importlib.util.find_spec("pydantic") is not None
 
 if HAS_PYDANTIC or os.environ.get("MELLYN_REQUIRE_API_TESTS") == "1":
-    from mellyn.airlock.engine import evaluate_tool_call  # noqa: E402
-    from mellyn.airlock.models import AirlockPolicy, JsonRpcRequest, parse_jsonrpc_bytes  # noqa: E402
-    from mellyn.airlock.pin_cli import _write_atomic_text as pin_cli_write_atomic  # noqa: E402
-    from mellyn.airlock.proxy import AirlockProxy, _hard_kill_subprocess  # noqa: E402
-    from mellyn.core.audit import AuditLedger, _rotate_aside  # noqa: E402
-    from mellyn.core.schemas import ZoneEvent  # noqa: E402
-    from mellyn.egress.scanner import scan_payload  # noqa: E402
-    from mellyn.ir_lab.verify_chain import read_and_verify_chain, verify_chain_bytes  # noqa: E402
+    from mellyn.airlock.engine import evaluate_tool_call
+    from mellyn.airlock.models import AirlockPolicy, JsonRpcRequest, parse_jsonrpc_bytes
+    from mellyn.airlock.pin_cli import _write_atomic_text as pin_cli_write_atomic
+    from mellyn.airlock.proxy import AirlockProxy, _hard_kill_subprocess
+    from mellyn.core.audit import AuditLedger, _rotate_aside
+    from mellyn.core.schemas import ZoneEvent
+    from mellyn.egress.scanner import scan_payload
+    from mellyn.ir_lab.verify_chain import read_and_verify_chain, verify_chain_bytes
 
 from mellyn.audit import AuditLogger, format_taint_entry  # noqa: E402
 from mellyn.authorizer import Authorizer  # noqa: E402

@@ -19,7 +19,7 @@ import http.client
 import json
 import os
 import re
-import subprocess  # noqa: S404 - launches pinned local vLLM server & eval harnesses inside container
+import subprocess
 import sys
 import time
 from collections.abc import Sequence

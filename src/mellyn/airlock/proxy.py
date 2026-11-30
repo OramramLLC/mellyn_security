@@ -43,7 +43,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO, Literal, Protocol, TextIO, cast
+from typing import BinaryIO, Literal, Protocol, TextIO
 
 from pydantic import ValidationError
 
@@ -70,7 +70,14 @@ from mellyn.airlock.models import (
     validate_control_params,
 )
 from mellyn.core.audit import AuditLedger, redact_core_secrets
-from mellyn.core.normalize import JsonObject, JsonValue, exact_json_bytes, has_invisible_unicode, strip_invisible
+from mellyn.core.normalize import (
+    JsonObject,
+    JsonValue,
+    as_json_object,
+    exact_json_bytes,
+    has_invisible_unicode,
+    strip_invisible,
+)
 from mellyn.core.schemas import (
     AAD_CONTAINMENT_CONFIRMED_RULE_ID,
     SESSION_STARTED_RULE_ID,
@@ -78,6 +85,7 @@ from mellyn.core.schemas import (
     Severity,
     Verdict,
     ZoneEvent,
+    dump_json_object,
 )
 from mellyn.egress.guards import LEDGER_FILE_SUFFIXES
 from mellyn.egress.scanner import scan_payload
@@ -386,7 +394,7 @@ async def spawn_contained_subprocess(
     set up, the child is killed and `OSError` is raised. Processes the child starts before it is assigned to the job,
     or that leave the process group with `setsid()` on POSIX, are not covered.
     """
-    proc = await asyncio.create_subprocess_exec(  # noqa: S603 - explicit argv list, never a shell
+    proc = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -1046,7 +1054,7 @@ class AirlockProxy:
             msg = parse_jsonrpc_bytes(frame)
             # Re-encode up front: JSON allows escapes (e.g. a lone surrogate "\ud800") that decode to a str but
             # cannot be encoded back to UTF-8. Such a frame is malformed, not a reason to crash the client pump.
-            wire_bytes = exact_json_bytes(cast(JsonObject, msg.model_dump(mode="json"))) + b"\n"
+            wire_bytes = exact_json_bytes(dump_json_object(msg)) + b"\n"
         except (UnicodeDecodeError, ValueError, ValidationError):
             await self._block_and_reply(
                 action="client/frame",
@@ -1750,7 +1758,7 @@ class AirlockProxy:
             observed_violation = True
 
         # Forward verified (or observed) tools plus nextCursor; extra unpinned keys are dropped in enforce.
-        raw_result = cast(JsonObject, msg.result)  # `_parse_tools_list_result` accepted it as an object
+        raw_result = as_json_object(msg.result)  # `_parse_tools_list_result` accepted it as an object
         tools_wire: list[JsonValue] = [tool.wire_dict() for tool in parsed_tools]
         rebuilt: JsonObject = {"tools": tools_wire}
         next_cursor = raw_result.get("nextCursor")
@@ -1957,7 +1965,7 @@ class AirlockProxy:
                 return
             observed_violation = True
 
-        wire_resp_body = exact_json_bytes(cast(JsonObject, forward_msg.model_dump(mode="json")))
+        wire_resp_body = exact_json_bytes(dump_json_object(forward_msg))
         if len(wire_resp_body) > self._policy.max_payload_bytes:
             oversized_sha = hashlib.sha256(wire_resp_body).hexdigest()
             await self._block_and_reply(
@@ -2559,6 +2567,7 @@ def main(argv: list[str] | None = None) -> int:
     # lock and moved-aside siblings), even when they sit inside a workspace root.
     policy = policy.with_owned_files(((args.policy, ("",)), (args.audit_log, LEDGER_FILE_SUFFIXES)))
 
+    enf_mode: EnforcementMode = "observe" if args.mode == "observe" else "enforce"
     try:
         allowed_env = parse_allow_env_keys(args.allow_env)
         return asyncio.run(
@@ -2570,7 +2579,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_env_keys=allowed_env,
                 aad_on_malformed_server_frame=bool(args.aad_on_malformed_server_frame),
                 session_id=args.session_id,
-                mode=cast(EnforcementMode, args.mode),
+                mode=enf_mode,
                 record_redacted_payloads=bool(args.record_redacted_payloads),
                 opaque_policy_errors=bool(args.opaque_policy_errors),
             )

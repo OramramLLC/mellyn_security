@@ -131,7 +131,7 @@ def wait_for_healthz(url: str, timeout: float = 25.0) -> None:
             with opener.open(url, timeout=2) as resp:
                 if resp.status == 200:
                     return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             last_err = exc
             time.sleep(0.5)
     raise RuntimeError(f"Timed out waiting for {url}: {last_err}")
@@ -436,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
                 headers = {"X-Mellyn-API-Key": api_key}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
-                req = urllib.request.Request(  # noqa: S310
+                req = urllib.request.Request(
                     f"http://127.0.0.1:18000{path}",
                     data=data,
                     method="POST",

@@ -171,11 +171,11 @@ class TestArchitectureInvariants(unittest.TestCase):
             rel = path.relative_to(SRC).as_posix()
             cls.modules[rel] = _Module(rel, ast.parse(path.read_text(encoding="utf-8"), filename=rel))
 
-    def assertNoViolations(self, violations: list[str], rule: str) -> None:  # noqa: N802 - unittest style
+    def assertNoViolations(self, violations: list[str], rule: str) -> None:
         if violations:
             self.fail(f"{rule}:\n  " + "\n  ".join(sorted(violations)))
 
-    def assertNoStaleEntries(self, allowlist: frozenset[tuple[str, ...]], used: set[tuple[str, ...]]) -> None:  # noqa: N802
+    def assertNoStaleEntries(self, allowlist: frozenset[tuple[str, ...]], used: set[tuple[str, ...]]) -> None:
         self.assertFalse(sorted(allowlist - used), "Allowlist entries no longer match any code; remove them.")
 
     def test_scan_covers_the_package(self) -> None:

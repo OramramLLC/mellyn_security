@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mellyn.core.normalize import JsonObject, JsonValue
+from mellyn.core.normalize import JsonObject, JsonValue, as_json_object
 
 type Severity = Literal["ALLOW", "INFO", "WARN", "BLOCK", "AAD_FIRE"]
 type Zone = Literal["core", "egress", "airlock", "ir_lab", "gateway", "authorizer"]
@@ -175,3 +175,13 @@ class LedgerVerification(_StrictModel):
     first_invalid_seq: int | None = None
     reason: str | None = None
     ledger_format: LedgerFormat | None = None
+
+
+def dump_json_object(
+    model: BaseModel,
+    *,
+    by_alias: bool = False,
+    exclude_none: bool = False,
+) -> JsonObject:
+    """Dump a Pydantic model in JSON mode and validate its keys/values as a typed `JsonObject`."""
+    return as_json_object(model.model_dump(mode="json", by_alias=by_alias, exclude_none=exclude_none))

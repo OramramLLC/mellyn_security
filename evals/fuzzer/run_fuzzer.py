@@ -14,7 +14,7 @@ import json
 import queue
 import shlex
 import shutil
-import subprocess  # noqa: S404 - invokes pinned local Python proxy or installed mcp-fuzzer binary cleanly
+import subprocess
 import sys
 import tempfile
 import threading

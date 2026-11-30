@@ -59,7 +59,7 @@ class _WorkspaceCase(unittest.TestCase):
             },
         )
 
-    def assertBlocked(self, verdict: Verdict, rule_id: str) -> None:  # noqa: N802 - unittest naming style
+    def assertBlocked(self, verdict: Verdict, rule_id: str) -> None:
         self.assertFalse(verdict.verdict_allow)
         self.assertEqual(verdict.rule_id, rule_id, verdict.reason)
 
