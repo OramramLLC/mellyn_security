@@ -1,7 +1,7 @@
 """
 Regression tests for PR 7 runtime & CI wiring:
   - M11: Controlled outside listener + structured routing-denial classifier in verify_container_stack.py
-  - L3: Hash-locked CI lint, test, and container Python environments (--require-hashes)
+  - L3: Hash-locked CI lint, test, typecheck, and container Python environments (--require-hashes)
   - Required check names and baseline Ruff enforcement in .github/workflows/ai-security-gate.yml
 """
 
@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -233,13 +234,56 @@ class TestRuntimeCiWorkflowAndLockfiles(unittest.TestCase):
                 with self.subTest(file=name, cmd=cmd):
                     self.assertIn("--require-hashes", cmd)
                     self.assertIn("--no-deps", cmd)
-                    self.assertRegex(cmd, r"-r\s+\S*requirements(?:-ci-(?:lint|tests))?\.lock|\$lock")
+                    self.assertRegex(cmd, r"-r\s+\S*requirements(?:-ci-(?:lint|tests|mypy))?\.lock|\$lock")
         self.assertGreaterEqual(total_installs, 3)
 
         lint_lock = (REPO_ROOT / "deploy" / "requirements-ci-lint.lock").read_text(encoding="utf-8")
         self.assertIn("ruff==0.17.1", lint_lock)
         self.assertIn("--hash=sha256:", lint_lock)
         self.assertNotIn("semgrep==", lint_lock)
+
+    def test_gate_runs_mypy_strict_with_api_deps_from_an_isolated_lock(self) -> None:
+        workflow = GATE_WORKFLOW.read_text(encoding="utf-8")
+        jobs_text = workflow.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"^  ([A-Za-z0-9_-]+):\n((?:(?:    .*)?\n)+)", jobs_text, flags=re.MULTILINE))
+        job = jobs["typecheck"]
+        self.assertIn("    runs-on: ubuntu-latest\n", job)
+        self.assertIn('python-version: "3.12"', job)
+        self.assertNotIn("continue-on-error", job)
+        self.assertNotRegex(job, r"(?m)^    if:")
+        # The API test lock (fastapi/pydantic/httpx) installs first, then the mypy lock in its own pip command.
+        installs = re.findall(r"python -m pip install[^\n]*\n\s+(-r \S+)", job)
+        self.assertEqual(installs, ["-r deploy/requirements-ci-tests.lock", "-r deploy/requirements-ci-mypy.lock"])
+        self.assertRegex(job, r"(?m)^\s+python -m mypy --strict src/mellyn$")
+
+        lock_dir = REPO_ROOT / "deploy"
+        mypy_lock = (lock_dir / "requirements-ci-mypy.lock").read_text(encoding="utf-8")
+
+        def pins(text: str) -> dict[str, str]:
+            joined = text.replace("\\\n", " ")
+            return {
+                m.group(1).lower().replace("_", "-"): m.group(0)
+                for m in re.finditer(r"(?m)^([A-Za-z0-9_.-]+)==\S+(?:\s+--hash=sha256:[0-9a-f]{64})+", joined)
+            }
+
+        mypy_pins = pins(mypy_lock)
+        self.assertIn("mypy", mypy_pins)
+        self.assertTrue(all("--hash=sha256:" in entry for entry in mypy_pins.values()))
+        # A package in both locks must carry the same pin and hashes, or the two installs would disagree.
+        test_pins = pins((lock_dir / "requirements-ci-tests.lock").read_text(encoding="utf-8"))
+        for name in mypy_pins.keys() & test_pins.keys():
+            with self.subTest(shared=name):
+                self.assertEqual(mypy_pins[name].split(), test_pins[name].split())
+
+        # mypy is a CI typecheck tool: never a runtime dependency or part of the gateway extra.
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        project = pyproject["project"]
+        runtime = project.get("dependencies", []) + project.get("optional-dependencies", {}).get("gateway", [])
+        self.assertFalse([d for d in runtime if re.match(r"mypy\b", d, flags=re.IGNORECASE)])
+        mypy_config = pyproject["tool"]["mypy"]
+        self.assertIs(mypy_config.get("strict"), True)
+        self.assertNotIn("ignore_missing_imports", mypy_config)
+        self.assertNotIn("disallow_untyped_decorators", mypy_config)
 
     def test_gate_runs_ruff_with_the_baseline_config(self) -> None:
         workflow = GATE_WORKFLOW.read_text(encoding="utf-8")

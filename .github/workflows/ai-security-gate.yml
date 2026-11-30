@@ -16,6 +16,8 @@ permissions:
 #   verification run inside the SHA-pinned `OramramLLC/mellyn-guardrails` reusable workflow.
 # - Baseline Ruff enforcement runs on `candidate/` using `pyproject.toml` and `deploy/requirements-ci-lint.lock`
 #   checked out from `baseline/` (target `main` commit) with `--require-hashes --no-deps`.
+# - `mypy --strict src/mellyn` runs on one pinned Linux Python 3.12 step, with the API test lock (fastapi/pydantic)
+#   plus the separate, wheel-only `deploy/requirements-ci-mypy.lock` (compiled cp312 manylinux x86_64 wheels).
 # - Required wrapper/gate jobs report the exact four status check names required by the `main` ruleset.
 
 jobs:
@@ -115,6 +117,39 @@ jobs:
         env:
           MELLYN_REQUIRE_API_TESTS: "1"
         run: python -m unittest discover -s tests -v
+
+  typecheck:
+    # mypy ships platform/ABI-specific compiled wheels (mypy, librt, ast-serialize), so its hash lock covers exactly
+    # this one pinned step: CPython 3.12 on ubuntu-latest (Linux x86_64). Keep python-version in sync with the lock.
+    name: Typecheck (mypy --strict, Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # fastapi / pydantic / httpx must be importable so src/mellyn/api.py is checked against real stubs.
+      - name: Install hash-locked API test dependencies
+        run: >
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps
+          -r deploy/requirements-ci-tests.lock
+
+      # Separate pip command: the two locks share typing_extensions (same pin and hashes), and one command
+      # with both files would reject the double requirement. --only-binary keeps the sdists from ever building.
+      - name: Install hash-locked mypy
+        run: >
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary=:all:
+          -r deploy/requirements-ci-mypy.lock
+
+      - name: mypy --strict
+        run: |
+          python -m mypy --version
+          python -m mypy --strict src/mellyn
 
   tests-windows:
     name: Tests (Windows, Python 3.12)
