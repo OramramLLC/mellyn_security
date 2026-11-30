@@ -628,6 +628,15 @@ class PendingApprovals:
             del self._pending[approval_id]
 
 
+_SAFE_HTTP_ERRORS: dict[int, str] = {
+    HTTPStatus.BAD_REQUEST: "Bad request.",
+    HTTPStatus.METHOD_NOT_ALLOWED: "Method not allowed.",
+    HTTPStatus.REQUEST_URI_TOO_LONG: "Request URI too long.",
+    HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE: "Request header fields too large.",
+    HTTPStatus.HTTP_VERSION_NOT_SUPPORTED: "HTTP version not supported.",
+}
+
+
 class DeadlineRequestHandler(BaseHTTPRequestHandler):
     """Request handler with a per-read idle timeout plus a total deadline for the whole connection.
 
@@ -637,6 +646,51 @@ class DeadlineRequestHandler(BaseHTTPRequestHandler):
 
     server: BoundedApprovalServer
     timeout = APPROVAL_SOCKET_TIMEOUT_SECONDS
+
+    def version_string(self) -> str:
+        """Suppress Python/BaseHTTP version banners from Server response headers."""
+        return "mellyn"
+
+    def parse_request(self) -> bool:
+        """Parse an HTTP/1.x request fail-closed (rejects HTTP/0.9 headerless requests)."""
+        if not super().parse_request():
+            return False
+        if getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+            self.send_error(HTTPStatus.BAD_REQUEST, "HTTP/0.9 is not supported.")
+            self.close_connection = True
+            return False
+        return True
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """Return fixed JSON errors (mapping 501->405) without echoing request syntax or HTML."""
+        del message, explain
+        effective_code = (
+            int(HTTPStatus.METHOD_NOT_ALLOWED) if int(code) == int(HTTPStatus.NOT_IMPLEMENTED) else int(code)
+        )
+        safe_msg = _SAFE_HTTP_ERRORS.get(effective_code, "Invalid request.")
+        if getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+        payload = json.dumps({"error": safe_msg}).encode("utf-8")
+        self.send_response(effective_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if effective_code == int(HTTPStatus.METHOD_NOT_ALLOWED):
+            self.send_header("Allow", "GET, POST")
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD" and effective_code not in (
+            int(HTTPStatus.NO_CONTENT),
+            int(HTTPStatus.NOT_MODIFIED),
+        ):
+            self.wfile.write(payload)
+        self.close_connection = True
 
     def setup(self) -> None:
         super().setup()

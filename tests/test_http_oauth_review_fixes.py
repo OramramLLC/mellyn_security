@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -21,10 +23,18 @@ for _import_dir in (REPO_ROOT, REPO_ROOT / "src"):
         sys.path.insert(0, str(_import_dir))
 
 from mellyn.authorizer import Authorizer  # noqa: E402
+from mellyn.egress import is_public_routable_ip  # noqa: E402
 from mellyn.gateway_config import ServerSpec  # noqa: E402
 from mellyn.http_downstream import StreamableHttpDownstream  # noqa: E402
 from mellyn.mcp_gateway import MCPGateway, check_token_caches_outside_workspace, compute_tools_hash  # noqa: E402
-from mellyn.oauth_client import OAuthClientConfig, OAuthToken, OAuthTokenProvider  # noqa: E402
+from mellyn.oauth_client import (  # noqa: E402
+    OAuthClientConfig,
+    OAuthError,
+    OAuthToken,
+    OAuthTokenProvider,
+    _PinnedHTTPSConnection,
+    build_safe_opener,
+)
 from mellyn.policy_loader import PolicyLoadError, parse_policy_dict  # noqa: E402
 from mellyn.unified_config import parse_unified_dict  # noqa: E402
 
@@ -250,6 +260,168 @@ class TestTokenCacheSafety(_ServerCase):
                 self.assertTrue(cache.is_file())
                 getattr(ds, how)()
                 self.assertEqual(cache.is_file(), how == "close")
+
+
+class _PinnedConnectVerified(Exception):
+    """Sentinel raised inside a mocked SSL wrap_socket to stop after verifying TCP pin + SNI."""
+
+
+class TestConnectTimeDnsPinning(unittest.TestCase):
+    def test_is_public_routable_ip_edge_cases(self) -> None:
+        for public_ip in ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946", "::ffff:93.184.216.34"):
+            with self.subTest(public_ip=public_ip):
+                self.assertTrue(is_public_routable_ip(public_ip))
+
+        for bad_ip in (
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",  # noqa: S104 - negative IP validation fixture
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "192.0.2.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fe80::1%eth0",
+            "fc00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+            "2002:7f00:1::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "100::1",
+            "",
+            "not-an-ip",
+        ):
+            with self.subTest(bad_ip=bad_ip):
+                self.assertFalse(is_public_routable_ip(bad_ip))
+
+    def test_single_resolution_pins_validated_ip_and_preserves_sni(self) -> None:
+        responses = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))],
+        ]
+        mock_sock = mock.MagicMock()
+        ctx = ssl.create_default_context()
+        wrapped_sock = mock.MagicMock()
+
+        with (
+            mock.patch("socket.getaddrinfo", side_effect=responses) as getaddr,
+            mock.patch("socket.socket", return_value=mock_sock),
+            mock.patch.object(ctx, "wrap_socket", return_value=wrapped_sock) as wrap,
+        ):
+            conn = _PinnedHTTPSConnection("api.example.com", 443, context=ctx)
+            conn.connect()
+
+        self.assertEqual(getaddr.call_count, 1)
+        mock_sock.connect.assert_called_once_with(("93.184.216.34", 443))
+        wrap.assert_called_once_with(mock_sock, server_hostname="api.example.com")
+
+        # Also prove build_safe_opener() routes HTTPS through _PinnedHTTPSConnection.
+        responses_opener = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))],
+        ]
+        mock_sock2 = mock.MagicMock()
+        ctx2 = ssl.create_default_context()
+        with (
+            mock.patch("socket.getaddrinfo", side_effect=responses_opener) as getaddr2,
+            mock.patch("socket.socket", return_value=mock_sock2),
+            mock.patch.object(ctx2, "wrap_socket", side_effect=_PinnedConnectVerified("stop")) as wrap2,
+        ):
+            opener = build_safe_opener(ssl_context=ctx2, bypass_ambient_proxy=True)
+            with self.assertRaises(_PinnedConnectVerified):
+                opener.open("https://api.example.com/mcp", timeout=2.0)
+
+        self.assertEqual(getaddr2.call_count, 1)
+        mock_sock2.connect.assert_called_once_with(("93.184.216.34", 443))
+        wrap2.assert_called_once_with(mock_sock2, server_hostname="api.example.com")
+
+    def test_dns_rebinding_to_non_public_ip_fails_closed_before_socket_connect(self) -> None:
+        bad_resolutions: list[list[tuple[int, int, int, str, tuple[Any, ...]]]] = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 443))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.1", 443))],
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))],
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("64:ff9b::7f00:1", 443, 0, 0))],
+            [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443)),
+            ],
+        ]
+        for addrs in bad_resolutions:
+            with self.subTest(addrs=addrs):
+                mock_sock = mock.MagicMock()
+                with (
+                    mock.patch("socket.getaddrinfo", return_value=addrs),
+                    mock.patch("socket.socket", return_value=mock_sock),
+                ):
+                    with self.assertRaises(OAuthError):
+                        build_safe_opener(bypass_ambient_proxy=True).open("https://api.example.com/mcp", timeout=2.0)
+                    mock_sock.connect.assert_not_called()
+
+                    ds = StreamableHttpDownstream(
+                        "remote",
+                        "https://api.example.com/mcp",
+                        allowed_domains=frozenset({"api.example.com"}),
+                    )
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        reply = ds.request("tools/list", {}, timeout=2.0)
+                    self.assertIn("error", reply)
+                    msg = reply["error"]["message"]
+                    for private_ip in ("169.254.169.254", "127.0.0.1", "10.0.0.1", "100.64.0.1", "64:ff9b"):
+                        self.assertNotIn(private_ip, msg)
+                    mock_sock.connect.assert_not_called()
+
+    def test_default_opener_blocks_loopback_plaintext_and_rebind_in_loopback_mode(self) -> None:
+        mock_sock = mock.MagicMock()
+        with mock.patch("socket.socket", return_value=mock_sock):
+            for url in ("http://127.0.0.1:8080/", "https://127.0.0.1:8443/"):
+                with self.subTest(url=url):
+                    with self.assertRaises(OAuthError):
+                        build_safe_opener(bypass_ambient_proxy=True).open(url, timeout=2.0)
+                    mock_sock.connect.assert_not_called()
+
+            for rebind_ip in ("127.0.0.1", "169.254.169.254"):
+                with (
+                    self.subTest(rebind_ip=rebind_ip),
+                    mock.patch(
+                        "socket.getaddrinfo",
+                        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (rebind_ip, 443))],
+                    ),
+                ):
+                    with self.assertRaises(OAuthError):
+                        build_safe_opener(bypass_ambient_proxy=True, allow_loopback_http=True).open(
+                            "https://rebind.example/mcp", timeout=2.0
+                        )
+                    mock_sock.connect.assert_not_called()
+
+    def test_explicit_proxy_tunnel_validates_tunnel_host(self) -> None:
+        ctx = ssl.create_default_context()
+        for bad_target in ("169.254.169.254", "localhost", "evil.local"):
+            with self.subTest(bad_target=bad_target):
+                conn = _PinnedHTTPSConnection("mellyn-egress", 3128, context=ctx)
+                conn.set_tunnel(bad_target, 443)
+                with mock.patch("http.client.HTTPSConnection.connect") as super_connect:
+                    with self.assertRaises(OAuthError):
+                        conn.connect()
+                    super_connect.assert_not_called()
+
+        ok_conn = _PinnedHTTPSConnection("mellyn-egress", 3128, context=ctx)
+        ok_conn.set_tunnel("api.example.com", 443)
+        with mock.patch("http.client.HTTPSConnection.connect") as super_connect:
+            ok_conn.connect()
+            super_connect.assert_called_once_with()
 
 
 if __name__ == "__main__":

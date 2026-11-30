@@ -120,6 +120,7 @@ class StreamableHttpDownstream:
             proxy_url=proxy_url,
             ssl_context=ssl_context,
             bypass_ambient_proxy=_allow_loopback_http and proxy_url is None,
+            allow_loopback_http=_allow_loopback_http,
         )
         if oauth_provider is not None:
             self.oauth_provider: OAuthTokenProvider | None = oauth_provider

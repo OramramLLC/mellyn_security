@@ -95,6 +95,44 @@ _WINDOWS_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 _NUMERIC_FINAL_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
 _STRICT_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
+# Ranges where Python's ipaddress.is_global can return True or ambiguous across versions / NAT64 / CGNAT:
+_NON_PUBLIC_EXTRA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv4Network("100.64.0.0/10"),  # RFC 6598 Shared Address Space (CGNAT)
+    ipaddress.IPv6Network("64:ff9b::/96"),  # RFC 6052 Well-Known NAT64
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # RFC 8215 Local-Use NAT64
+    ipaddress.IPv6Network("100::/64"),  # RFC 6666 Discard-Only
+)
+
+
+def is_public_routable_ip(raw_ip: str) -> bool:
+    """
+    Return True only if `raw_ip` is a single globally routable public IP.
+
+    Rejects private, loopback, CGNAT, link-local, multicast, reserved, NAT64, 6to4, Teredo, and zone-IDs.
+    """
+    if not isinstance(raw_ip, str) or not raw_ip or "%" in raw_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return is_public_routable_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None or addr.teredo is not None:
+            return False
+    if (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    return not any(addr.version == net.version and addr in net for net in _NON_PUBLIC_EXTRA_NETWORKS)
+
 
 class EgressValidator:
     """
