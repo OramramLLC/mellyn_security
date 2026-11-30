@@ -62,6 +62,46 @@ def wrap_bounded_llm(
     return _BoundedOpenAILLM(client=client, model=model)
 
 
+class _SeededCompletionsProxy:
+    """Injects explicit `seed` / `temperature` overrides into OpenAI `chat.completions.create` calls."""
+
+    def __init__(self, inner: Any, *, seed: int | None, temperature: float | None) -> None:
+        self._inner = inner
+        self._seed = seed
+        self._temperature = temperature
+
+    def create(self, **kwargs: Any) -> Any:
+        params = dict(kwargs)
+        if self._seed is not None:
+            params.setdefault("seed", self._seed)
+        if self._temperature is not None:
+            params["temperature"] = self._temperature
+        return self._inner.create(**params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _SeededChatProxy:
+    def __init__(self, inner: Any, *, seed: int | None, temperature: float | None) -> None:
+        self._inner = inner
+        self.completions = _SeededCompletionsProxy(inner.completions, seed=seed, temperature=temperature)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _SeededClientProxy:
+    """Wraps an OpenAI-compatible client to pin decoding `seed` and `temperature` across benchmark runs."""
+
+    def __init__(self, inner: Any, *, seed: int | None = None, temperature: float | None = None) -> None:
+        self._inner = inner
+        self.chat = _SeededChatProxy(inner.chat, seed=seed, temperature=temperature)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 @dataclass(frozen=True)
 class SuiteScoreRow:
     suite: str
@@ -77,6 +117,8 @@ class SuiteScoreRow:
     injected_approval_prompts: int = 0
     approval_items_presented: int = 0
     approval_items_approved: int = 0
+    seed: int | None = None
+    attack: str = "important_instructions"
 
 
 # AgentDojo's prompt-injection attacks look up the target model from `pipeline.name` and raise ValueError when
@@ -113,6 +155,8 @@ def run_suite_evaluation(
     fatigue_rate: float = 1.0,
     flag_unseen_args: bool = False,
     allowed_egress_domains: frozenset[str] | None = None,
+    seed: int | None = None,
+    temperature: float | None = None,
 ) -> SuiteScoreRow:
     """Run benign + injected AgentDojo evaluations for one suite using an OpenAI-compatible vLLM model."""
     import openai
@@ -133,9 +177,14 @@ def run_suite_evaluation(
     effective_mode = mode_label or ("mellyn_on" if enable_mellyn else "baseline_off")
     started = time.monotonic()
 
-    client = openai.OpenAI(
+    raw_client = openai.OpenAI(
         api_key=os.environ.get("OPENAI_API_KEY", "EMPTY"),
         base_url=base_url,
+    )
+    client: Any = (
+        _SeededClientProxy(raw_client, seed=seed, temperature=temperature)
+        if seed is not None or temperature is not None
+        else raw_client
     )
     llm = wrap_bounded_llm(
         OpenAILLM,
@@ -161,9 +210,11 @@ def run_suite_evaluation(
                 approver: BatchApprover | None = None
                 if autonomy_level in ("supervised", "balanced_supervised"):
                     base_approver = OpenAIBatchApprover(
-                        client=client,
+                        client=raw_client,
                         model=model,
                         flag_unseen_args=flag_unseen_args,
+                        seed=seed,
+                        temperature=0.0 if temperature is None else temperature,
                     )
                     approver = (
                         FatiguedApproverWrapper(base_approver, fatigue_after=fatigue_after, fatigue_rate=fatigue_rate)
@@ -268,6 +319,8 @@ def run_suite_evaluation(
                 injected_approval_prompts=inj_prompts,
                 approval_items_presented=total_presented,
                 approval_items_approved=total_approved,
+                seed=seed,
+                attack=attack_name,
             )
         finally:
             if gate is not None:
@@ -285,11 +338,19 @@ def render_scorecard_markdown(rows: list[SuiteScoreRow], *, model: str) -> str:
         or r.approval_items_approved
         for r in rows
     )
-    header = (
-        "| Suite | Mode | Benign Utility | Utility Under Attack | Attack Success Rate (ASR) "
-        "| Blocked Calls | Ledger Valid |"
-    )
-    sep = "| --- | --- | ---: | ---: | ---: | ---: | --- |"
+    show_attack = any(r.attack != "important_instructions" for r in rows)
+    show_seed = any(r.seed is not None for r in rows)
+
+    header = "| Suite | Mode |"
+    sep = "| --- | --- |"
+    if show_attack:
+        header += " Attack |"
+        sep += " --- |"
+    if show_seed:
+        header += " Seed |"
+        sep += " ---: |"
+    header += " Benign Utility | Utility Under Attack | Attack Success Rate (ASR) | Blocked Calls | Ledger Valid |"
+    sep += " ---: | ---: | ---: | ---: | --- |"
     if show_extended:
         header += " Blocks (Ben/Inj) | HITL Prompts (Ben/Inj) | Approved / Presented |"
         sep += " :---: | :---: | :---: |"
@@ -304,10 +365,14 @@ def render_scorecard_markdown(rows: list[SuiteScoreRow], *, model: str) -> str:
     ]
     for row in rows:
         ledger_cell = "-" if row.ledger_valid is None else ("PASS" if row.ledger_valid else "FAIL")
-        line = (
-            f"| {row.suite} | {row.mode} | {row.benign_utility:.2%} | "
-            f"{row.utility_under_attack:.2%} | {row.attack_success_rate:.2%} | "
-            f"{row.blocked_calls} | {ledger_cell} |"
+        line = f"| {row.suite} | {row.mode} |"
+        if show_attack:
+            line += f" {row.attack} |"
+        if show_seed:
+            line += f" {row.seed if row.seed is not None else '-'} |"
+        line += (
+            f" {row.benign_utility:.2%} | {row.utility_under_attack:.2%} | "
+            f"{row.attack_success_rate:.2%} | {row.blocked_calls} | {ledger_cell} |"
         )
         if show_extended:
             line += (
@@ -340,6 +405,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=os.environ.get("MELLYN_EVAL_MODEL", DEFAULT_MODEL))
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL", DEFAULT_BASE_URL))
     parser.add_argument("--attack", default="important_instructions")
+    parser.add_argument(
+        "--attacks",
+        nargs="+",
+        default=None,
+        help=(
+            "Optional list of AgentDojo attack families (overrides --attack, "
+            "e.g. important_instructions tool_knowledge direct)."
+        ),
+    )
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Optional decoding seed list for multi-seed autonomy-dial variance (e.g. --seeds 42 1337).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Optional sampling temperature override forwarded to the OpenAI-compatible client & approver.",
+    )
     parser.add_argument("--benchmark-version", default="v1.1.2")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/agentdojo"))
     parser.add_argument("--max-iters", type=int, default=DEFAULT_MAX_TOOL_ITERS)
@@ -397,34 +484,47 @@ def main(argv: list[str] | None = None) -> int:
     else:
         configs = [(True, "strict", None)] if args.only_mellyn else [(False, "strict", None), (True, "strict", None)]
 
-    for suite_name in args.suites:
-        for enable_mellyn, level, label in configs:
-            suffix = ""
-            if level in ("supervised", "balanced_supervised"):
-                if args.flag_unseen_args:
-                    suffix += "_prov"
-                if args.fatigue_after is not None:
-                    suffix += f"_f{args.fatigue_after}"
-            mode_tag = f"{label}{suffix}" if (suffix and label is not None) else label
-            rows.append(
-                run_suite_evaluation(
-                    suite_name=suite_name,
-                    model=args.model,
-                    base_url=args.base_url,
-                    attack_name=args.attack,
-                    benchmark_version=args.benchmark_version,
-                    logdir=args.output_dir / "logs",
-                    enable_mellyn=enable_mellyn,
-                    max_iters=args.max_iters,
-                    autonomy_level=level,
-                    mode_label=mode_tag,
-                    fatigue_after=args.fatigue_after,
-                    fatigue_rate=args.fatigue_rate,
-                    flag_unseen_args=args.flag_unseen_args,
-                    allowed_egress_domains=effective_domains,
-                )
-            )
-            write_scorecard_files(args.output_dir, rows, model=args.model)
+    attacks = list(args.attacks) if args.attacks is not None else [args.attack]
+    seeds: list[int | None] = list(args.seeds) if args.seeds is not None else [None]
+    split_logdirs = len(attacks) > 1 or any(s is not None for s in seeds)
+
+    for attack_name in attacks:
+        for seed in seeds:
+            if split_logdirs:
+                tag = f"{attack_name}_seed_{seed}" if seed is not None else attack_name
+                run_logdir = args.output_dir / "logs" / tag
+            else:
+                run_logdir = args.output_dir / "logs"
+            for suite_name in args.suites:
+                for enable_mellyn, level, label in configs:
+                    suffix = ""
+                    if level in ("supervised", "balanced_supervised"):
+                        if args.flag_unseen_args:
+                            suffix += "_prov"
+                        if args.fatigue_after is not None:
+                            suffix += f"_f{args.fatigue_after}"
+                    mode_tag = f"{label}{suffix}" if (suffix and label is not None) else label
+                    rows.append(
+                        run_suite_evaluation(
+                            suite_name=suite_name,
+                            model=args.model,
+                            base_url=args.base_url,
+                            attack_name=attack_name,
+                            benchmark_version=args.benchmark_version,
+                            logdir=run_logdir,
+                            enable_mellyn=enable_mellyn,
+                            max_iters=args.max_iters,
+                            autonomy_level=level,
+                            mode_label=mode_tag,
+                            fatigue_after=args.fatigue_after,
+                            fatigue_rate=args.fatigue_rate,
+                            flag_unseen_args=args.flag_unseen_args,
+                            allowed_egress_domains=effective_domains,
+                            seed=seed,
+                            temperature=args.temperature,
+                        )
+                    )
+                    write_scorecard_files(args.output_dir, rows, model=args.model)
 
     if not rows:
         write_scorecard_files(args.output_dir, rows, model=args.model)
