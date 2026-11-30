@@ -8,6 +8,10 @@ from mellyn.airlock.engine import (
     evaluate_tool_response,
     verify_tools_list,
 )
+from mellyn.airlock.framing import (
+    BoundedLineReader,
+    ClientWriter,
+)
 from mellyn.airlock.models import (
     AirlockPolicy,
     JsonRpcErrorObject,
@@ -23,13 +27,11 @@ from mellyn.airlock.models import (
     parse_jsonrpc_bytes,
     parse_jsonrpc_message,
 )
+from mellyn.airlock.process import build_minimal_subprocess_env
 from mellyn.airlock.proxy import (
     AAD_EXIT_CODE,
     AirlockProxy,
-    BoundedLineReader,
-    ClientWriter,
     InFlightRequest,
-    build_minimal_subprocess_env,
 )
 
 __all__ = [

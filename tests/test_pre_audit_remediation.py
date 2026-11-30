@@ -663,8 +663,8 @@ class TestMediumAndLowRemediations(unittest.TestCase):
         killpg_mock = mock.MagicMock()
         fake_os = types.SimpleNamespace(name="posix", killpg=killpg_mock)
         with (
-            mock.patch("mellyn.airlock.proxy.os", fake_os),
-            mock.patch("mellyn.airlock.proxy.signal.SIGKILL", 9, create=True),
+            mock.patch("mellyn.airlock.process.os", fake_os),
+            mock.patch("mellyn.airlock.process.signal.SIGKILL", 9, create=True),
         ):
             asyncio.run(_hard_kill_subprocess(_ExitedProc()))  # type: ignore[arg-type]
         killpg_mock.assert_called_once_with(4242, 9)

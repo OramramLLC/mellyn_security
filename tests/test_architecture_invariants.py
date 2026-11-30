@@ -77,6 +77,7 @@ JSON_PARSE_CALLS = frozenset({"json.loads", "json.load", "json.JSONDecoder", "js
 # Modules that read MCP/HTTP wire bytes: never a plain json parser, allowlisted or not.
 JSON_WIRE_MODULES = frozenset(
     {
+        "mellyn/airlock/framing.py",
         "mellyn/airlock/proxy.py",
         "mellyn/airlock/engine.py",
         "mellyn/api.py",

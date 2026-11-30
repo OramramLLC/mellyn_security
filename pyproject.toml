@@ -89,6 +89,8 @@ warn_required_dynamic_aliases = true
 [[tool.mypy.overrides]]
 module = [
     "mellyn.airlock.engine",
+    "mellyn.airlock.framing",
+    "mellyn.airlock.process",
     "mellyn.airlock.proxy",
     "mellyn.egress.guards",
     "mellyn.core.normalize",

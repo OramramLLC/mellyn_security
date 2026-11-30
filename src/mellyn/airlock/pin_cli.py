@@ -23,6 +23,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mellyn.airlock.engine import compute_instructions_pin, compute_manifest_pin, compute_tool_pin
+from mellyn.airlock.framing import BoundedLineReader
 from mellyn.airlock.models import (
     AirlockPolicy,
     JsonRpcErrorResponse,
@@ -33,8 +34,7 @@ from mellyn.airlock.models import (
     parse_airlock_policy_toml,
     parse_jsonrpc_bytes,
 )
-from mellyn.airlock.proxy import (
-    BoundedLineReader,
+from mellyn.airlock.process import (
     _hard_kill_subprocess,
     build_minimal_subprocess_env,
     parse_allow_env_keys,

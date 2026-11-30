@@ -2,7 +2,7 @@
 Async fail-closed MCP stdio proxy with Automatic Activation Device (AAD) containment kill switch.
 
 Architectural invariants (per AGENTS.md):
-  - Imports ONLY from `mellyn.core`, `mellyn.egress`, and `mellyn.airlock.{engine,models}`.
+  - Imports ONLY from `mellyn.core`, `mellyn.egress`, and `mellyn.airlock.{engine,framing,models,process}`.
   - Stdio wire purity: NEVER writes logs, warnings, or tracebacks to `sys.stdout`. All diagnostics and sanitized
     downstream `stderr` lines go exclusively to `err_stream` (default `sys.stderr`) or `core.audit.AuditLedger`.
   - Subprocess isolation: spawns downstream MCP server via `asyncio.create_subprocess_exec(..., start_new_session=True)`
@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ctypes
 import hashlib
 import math
 import os
@@ -38,12 +37,12 @@ import signal
 import sys
 import threading
 import time
-from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO, Literal, Protocol, TextIO
+from typing import BinaryIO, Literal, TextIO
 
 from pydantic import ValidationError
 
@@ -58,16 +57,60 @@ from mellyn.airlock.engine import (
     scan_rpc_id,
     verify_tools_list,
 )
+from mellyn.airlock.framing import (
+    DEFAULT_CLI_STDIN_READ_CHUNK_BYTES as DEFAULT_CLI_STDIN_READ_CHUNK_BYTES,
+)
+from mellyn.airlock.framing import (
+    DEFAULT_CLI_STDIN_READAHEAD_BYTES as DEFAULT_CLI_STDIN_READAHEAD_BYTES,
+)
+from mellyn.airlock.framing import (
+    AsyncByteReader as AsyncByteReader,
+)
+from mellyn.airlock.framing import (
+    BoundedLineReader as BoundedLineReader,
+)
+from mellyn.airlock.framing import (
+    BoundedStdinReader as BoundedStdinReader,
+)
+from mellyn.airlock.framing import (
+    ClientWriter as ClientWriter,
+)
+from mellyn.airlock.framing import (
+    RpcId as RpcId,
+)
+from mellyn.airlock.framing import (
+    _jsonrpc_error_bytes as _jsonrpc_error_bytes,
+)
+from mellyn.airlock.framing import (
+    _parse_tools_list_result as _parse_tools_list_result,
+)
+from mellyn.airlock.framing import (
+    _remember as _remember,
+)
 from mellyn.airlock.models import (
     AirlockPolicy,
     JsonRpcErrorResponse,
     JsonRpcNotification,
     JsonRpcRequest,
     JsonRpcSuccessResponse,
-    ToolDefinition,
     parse_airlock_policy_toml,
     parse_jsonrpc_bytes,
     validate_control_params,
+)
+from mellyn.airlock.process import (
+    _hard_kill_subprocess as _hard_kill_subprocess,
+)
+from mellyn.airlock.process import (
+    _WindowsJob as _WindowsJob,
+)
+from mellyn.airlock.process import (
+    build_minimal_subprocess_env as build_minimal_subprocess_env,
+)
+from mellyn.airlock.process import (
+    parse_allow_env_keys as parse_allow_env_keys,
+)
+from mellyn.airlock.process import (
+    spawn_contained_subprocess as spawn_contained_subprocess,
 )
 from mellyn.core.audit import AuditLedger, redact_core_secrets
 from mellyn.core.normalize import (
@@ -105,8 +148,6 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
 # How long one write to the client may take before the client is treated as gone (it stopped reading stdout).
 DEFAULT_CLIENT_WRITE_TIMEOUT_SECONDS = 5.0
 DEFAULT_DOWNSTREAM_WRITE_TIMEOUT_SECONDS = 5.0
-DEFAULT_CLI_STDIN_READ_CHUNK_BYTES = 4096
-DEFAULT_CLI_STDIN_READAHEAD_BYTES = 65_536
 MAX_STDERR_LINE_BYTES = 4096
 # Ids of requests that timed out are remembered (bounded) so a late answer is dropped instead of firing AAD as a
 # "spoofed" id, and so the client cannot reuse such an id and receive the old request's late answer.
@@ -137,25 +178,7 @@ _HARD_ENFORCED_RESPONSE_RULES: frozenset[str] = frozenset(
 _STDERR_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-_POSIX_DEFAULT_ENV_KEYS: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "TMPDIR", "TZ")
-_WIN32_DEFAULT_ENV_KEYS: tuple[str, ...] = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
-
-type RpcId = int | str
 type EnforcementMode = Literal["enforce", "observe"]
-
-
-class AsyncByteReader(Protocol):
-    """Minimal async byte-stream protocol satisfied by `asyncio.StreamReader` and `BoundedStdinReader`."""
-
-    async def read(self, n: int = -1) -> bytes: ...
-
-
-class ClientWriter(Protocol):
-    """Minimal async writer protocol satisfied by `asyncio.StreamWriter` and in-memory stdio harnesses."""
-
-    def write(self, data: bytes) -> None: ...
-
-    async def drain(self) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -168,319 +191,6 @@ class InFlightRequest:
     tool_name: str | None = None
     # True for a `tools/list` request that sent a `cursor` (a later page of a paginated listing).
     paginated: bool = False
-
-
-def build_minimal_subprocess_env(
-    *,
-    allowed_keys: Sequence[str] | None = None,
-    extra_env: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """
-    Build an explicit minimal environment dictionary for the downstream MCP server.
-
-    Never copies ambient `os.environ`; only explicitly allowlisted keys (such as `PATH` or `TMPDIR`) are carried over.
-    """
-    defaults = _WIN32_DEFAULT_ENV_KEYS if sys.platform == "win32" else _POSIX_DEFAULT_ENV_KEYS
-    keys = defaults if allowed_keys is None else tuple(allowed_keys)
-    env: dict[str, str] = {}
-    for key in keys:
-        val = os.environ.get(key)
-        if val is not None:
-            env[key] = val
-    env.setdefault("PYTHONUTF8", "1")
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    if extra_env is not None:
-        env.update(extra_env)
-    return env
-
-
-class BoundedLineReader:
-    """
-    Chunked newline-delimited async reader that enforces `max_bytes` before buffering or JSON decoding.
-
-    Avoids `asyncio.StreamReader.readline()` so an attacker cannot trigger `LimitOverrunError` or unbounded heap growth
-    via single-line JSON bombs.
-    """
-
-    def __init__(self, reader: AsyncByteReader, *, max_bytes: int) -> None:
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive.")
-        self._reader = reader
-        self._max_bytes = max_bytes
-        self._chunk_size = max(64, min(65_536, max_bytes + 2))
-        self._buf = bytearray()
-
-    async def read_frame(self) -> tuple[bytes | None, bool]:
-        """
-        Return `(frame_bytes, oversized)`.
-
-        - `(None, False)` on clean EOF with no pending partial frame.
-        - `(None, True)` if a line exceeds `max_bytes` (after draining through its terminating `\\n` or EOF).
-        - `(frame_bytes, False)` for a valid frame within `max_bytes` (trailing `\\r` stripped).
-        """
-        oversized = False
-        while True:
-            nl_idx = self._buf.find(b"\n")
-            if nl_idx != -1:
-                raw_line = bytes(self._buf[:nl_idx])
-                del self._buf[: nl_idx + 1]
-                if oversized:
-                    return None, True
-                frame = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
-                if len(frame) > self._max_bytes:
-                    return None, True
-                return frame, False
-
-            if not oversized and len(self._buf) > self._max_bytes + 1:
-                oversized = True
-                self._buf.clear()
-
-            chunk = await self._reader.read(self._chunk_size)
-            if not chunk:
-                if oversized:
-                    return None, True
-                if not self._buf:
-                    return None, False
-                frame = bytes(self._buf[:-1] if self._buf.endswith(b"\r") else self._buf)
-                self._buf.clear()
-                if len(frame) > self._max_bytes:
-                    return None, True
-                return frame, False
-
-            if oversized:
-                chunk_nl = chunk.find(b"\n")
-                if chunk_nl != -1:
-                    self._buf.extend(chunk[chunk_nl + 1 :])
-                    return None, True
-            else:
-                self._buf.extend(chunk)
-
-
-if sys.platform == "win32":
-    from ctypes import wintypes
-
-    class _BasicLimitInformation(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class _IoCounters(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_uint64) for name in ("Reads", "Writes", "Other", "ReadBytes", "WriteBytes", "OtherBytes")
-        ]
-
-    class _ExtendedLimitInformation(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _BasicLimitInformation),
-            ("IoInfo", _IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    _kernel32.OpenProcess.restype = wintypes.HANDLE
-    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _kernel32.TerminateJobObject.restype = wintypes.BOOL
-    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _kernel32.CloseHandle.restype = wintypes.BOOL
-
-
-class _WindowsJob:
-    """
-    A Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Every process in the job (the downstream and the
-    children it starts after being assigned) is terminated when the last handle closes, which includes the proxy
-    itself being killed. `terminate()` kills the whole tree on AAD. Raises `OSError` if the job cannot be set up.
-    """
-
-    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
-    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
-    _PROCESS_SET_QUOTA = 0x0100
-    _PROCESS_TERMINATE = 0x0001
-
-    # The Win32 calls sit inside `if sys.platform == "win32":` blocks (not after an early raise) so mypy skips
-    # them when it checks the POSIX platforms, where _kernel32 and the ctypes structures are never defined.
-    def __init__(self) -> None:
-        self._handle: int | None = None
-        if sys.platform != "win32":
-            raise OSError("Job Objects exist only on Windows.")
-        else:
-            handle = _kernel32.CreateJobObjectW(None, None)
-            if not handle:
-                raise ctypes.WinError(ctypes.get_last_error())
-            info = _ExtendedLimitInformation()
-            info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not _kernel32.SetInformationJobObject(
-                handle, self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
-            ):
-                err = ctypes.WinError(ctypes.get_last_error())
-                _kernel32.CloseHandle(handle)
-                raise err
-            self._handle = handle
-
-    def assign(self, pid: int) -> None:
-        if sys.platform != "win32" or self._handle is None:
-            raise OSError("Job Object is not open.")
-        else:
-            proc_handle = _kernel32.OpenProcess(self._PROCESS_SET_QUOTA | self._PROCESS_TERMINATE, False, pid)
-            if not proc_handle:
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                if not _kernel32.AssignProcessToJobObject(self._handle, proc_handle):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            finally:
-                _kernel32.CloseHandle(proc_handle)
-
-    def terminate(self) -> None:
-        if sys.platform == "win32" and self._handle is not None:
-            _kernel32.TerminateJobObject(self._handle, 1)
-
-    def close(self) -> None:
-        if sys.platform == "win32" and self._handle is not None:
-            _kernel32.CloseHandle(self._handle)
-            self._handle = None
-
-
-def _linux_parent_death_preexec() -> Callable[[], None] | None:
-    """
-    On Linux, return a `preexec_fn` that sets `PR_SET_PDEATHSIG(SIGKILL)` in the child, so the downstream is killed
-    if the proxy dies for any reason (including SIGKILL, which no handler can catch). Returns None elsewhere.
-
-    Note: the signal fires when the *thread* that spawned the child exits; the proxy spawns from its event-loop thread.
-    """
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        prctl = ctypes.CDLL(None, use_errno=True).prctl
-    except (OSError, AttributeError):
-        return None
-    parent_pid = os.getpid()
-    sigkill = int(getattr(signal, "SIGKILL", 9))
-
-    def _set_parent_death_signal() -> None:
-        prctl(1, sigkill, 0, 0, 0)  # PR_SET_PDEATHSIG
-        if os.getppid() != parent_pid:  # the proxy died before the signal was armed
-            os._exit(1)
-
-    return _set_parent_death_signal
-
-
-async def spawn_contained_subprocess(
-    command: Sequence[str],
-    *,
-    env: Mapping[str, str],
-    cwd: str | None = None,
-    stderr: int = asyncio.subprocess.PIPE,
-) -> tuple[asyncio.subprocess.Process, _WindowsJob | None]:
-    """
-    Spawn an untrusted MCP server so it cannot outlive the proxy: its own session/process group (POSIX), the
-    parent-death signal (Linux), and a kill-on-close Job Object (Windows). Fails closed: if the Windows job cannot be
-    set up, the child is killed and `OSError` is raised. Processes the child starts before it is assigned to the job,
-    or that leave the process group with `setsid()` on POSIX, are not covered.
-    """
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=stderr,
-        start_new_session=True,
-        env=dict(env),
-        cwd=cwd,
-        preexec_fn=_linux_parent_death_preexec(),
-    )
-    job: _WindowsJob | None = None
-    if sys.platform == "win32":
-        try:
-            job = _WindowsJob()
-            job.assign(proc.pid)
-        except OSError:
-            if job is not None:
-                job.close()
-            await _hard_kill_subprocess(proc)
-            raise
-    return proc, job
-
-
-async def _hard_kill_subprocess(proc: asyncio.subprocess.Process, *, job: _WindowsJob | None = None) -> None:
-    """Forcefully terminate `proc` (its Windows job, or its process group via `SIGKILL` on POSIX) and reap it."""
-    if job is not None:
-        job.terminate()
-    killed_group = False
-    if os.name == "posix":
-        killpg_fn = getattr(os, "killpg", None)
-        sigkill = getattr(signal, "SIGKILL", None)
-        if callable(killpg_fn) and isinstance(sigkill, int):
-            try:
-                killpg_fn(proc.pid, sigkill)
-                killed_group = True
-            except ProcessLookupError:
-                killed_group = True
-            except OSError:
-                killed_group = False
-    if not killed_group and proc.returncode is None:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        except OSError:
-            pass
-    await proc.wait()
-
-
-def _jsonrpc_error_bytes(
-    rpc_id: RpcId | None,
-    code: int,
-    message: str,
-    data: JsonObject | None = None,
-) -> bytes:
-    err_obj: JsonObject = {"code": code, "message": message}
-    if data is not None:
-        err_obj["data"] = data
-    envelope: JsonObject = {"jsonrpc": "2.0", "id": rpc_id, "error": err_obj}
-    return exact_json_bytes(envelope) + b"\n"
-
-
-def _remember[K](bounded: OrderedDict[K, None], key: K, limit: int) -> None:
-    """Insert `key` as most recent, evicting the oldest entries beyond `limit`."""
-    bounded[key] = None
-    bounded.move_to_end(key)
-    while len(bounded) > limit:
-        bounded.popitem(last=False)
-
-
-def _parse_tools_list_result(result: JsonValue) -> list[ToolDefinition]:
-    if not isinstance(result, dict):
-        raise ValueError("tools/list result must be a JSON object.")
-    raw_tools = result.get("tools")
-    if not isinstance(raw_tools, list):
-        raise ValueError("tools/list result must include a 'tools' array.")
-    defs: list[ToolDefinition] = []
-    seen_names: set[str] = set()
-    for item in raw_tools:
-        if not isinstance(item, dict):
-            raise ValueError("Each tools/list entry must be a JSON object.")
-        tool = ToolDefinition.model_validate(item)
-        if tool.name in seen_names:
-            raise ValueError(f"Duplicate tool definition name '{tool.name}' in tools/list.")
-        seen_names.add(tool.name)
-        defs.append(tool)
-    return defs
 
 
 class AirlockProxy:
@@ -2263,158 +1973,6 @@ class _BinaryStdoutWriter:
         fut: asyncio.Future[None] = loop.create_future()
         self._queue.put((data, loop, fut))
         await fut
-
-
-class BoundedStdinReader:
-    """
-    Async reader bridging blocking binary stdin into an event loop under a fixed read-ahead budget.
-
-    Accounts for all unread bytes across queued chunks (including chunks whose loop wakeup is still pending),
-    blocks the producer thread when the budget is full, returns capacity as the consumer takes bytes, and
-    wakes any waiting producer immediately on `close()`.
-    """
-
-    def __init__(
-        self,
-        raw_stdin: BinaryIO,
-        *,
-        loop: asyncio.AbstractEventLoop,
-        max_buffered_bytes: int = DEFAULT_CLI_STDIN_READAHEAD_BYTES,
-        read_chunk_bytes: int = DEFAULT_CLI_STDIN_READ_CHUNK_BYTES,
-    ) -> None:
-        if max_buffered_bytes <= 0:
-            raise ValueError("max_buffered_bytes must be positive.")
-        if read_chunk_bytes <= 0:
-            raise ValueError("read_chunk_bytes must be positive.")
-        self._raw_stdin = raw_stdin
-        self._loop = loop
-        self._max_buffered_bytes = max_buffered_bytes
-        self._read_chunk_bytes = read_chunk_bytes
-        self._cond = threading.Condition()
-        self._chunks: deque[bytes] = deque()
-        self._buffered_bytes = 0
-        self._eof = False
-        self._closed = False
-        self._data_event = asyncio.Event()
-        self._waiting_for_capacity = threading.Event()
-        self._thread = threading.Thread(target=self._pump, name="airlock-stdin-pump", daemon=True)
-        self._thread.start()
-
-    @property
-    def max_buffered_bytes(self) -> int:
-        return self._max_buffered_bytes
-
-    @property
-    def buffered_bytes(self) -> int:
-        with self._cond:
-            return self._buffered_bytes
-
-    @property
-    def waiting_for_capacity(self) -> threading.Event:
-        return self._waiting_for_capacity
-
-    @property
-    def thread(self) -> threading.Thread:
-        return self._thread
-
-    def _notify_loop(self) -> None:
-        try:
-            self._loop.call_soon_threadsafe(self._data_event.set)
-        except RuntimeError:
-            pass
-
-    def _pump(self) -> None:
-        # Use raw `os.read(fd, ...)` on real OS descriptors so exiting on AAD while a daemon thread is blocked
-        # waiting on an open stdin pipe never races CPython's `BufferedReader` finalizer on Windows.
-        fd: int | None = None
-        try:
-            candidate = self._raw_stdin.fileno()
-            if isinstance(candidate, int) and candidate >= 0:
-                fd = candidate
-        except (AttributeError, OSError, ValueError):
-            fd = None
-
-        read1_fn = getattr(self._raw_stdin, "read1", None)
-
-        def _read_chunk(size: int) -> bytes:
-            if fd is not None:
-                return os.read(fd, size)
-            if callable(read1_fn):
-                chunk_obj = read1_fn(size)
-                return chunk_obj if isinstance(chunk_obj, bytes) else b""
-            return self._raw_stdin.read(size)
-
-        try:
-            while True:
-                with self._cond:
-                    while not self._closed and self._buffered_bytes >= self._max_buffered_bytes:
-                        self._waiting_for_capacity.set()
-                        self._cond.wait()
-                    self._waiting_for_capacity.clear()
-                    if self._closed:
-                        return
-                    allowance = min(self._read_chunk_bytes, self._max_buffered_bytes - self._buffered_bytes)
-
-                chunk = _read_chunk(allowance)
-                if not chunk:
-                    with self._cond:
-                        self._eof = True
-                    self._notify_loop()
-                    return
-
-                with self._cond:
-                    if self._closed:
-                        return
-                    self._chunks.append(chunk)
-                    self._buffered_bytes += len(chunk)
-                self._notify_loop()
-        except (OSError, RuntimeError, ValueError):
-            with self._cond:
-                self._waiting_for_capacity.clear()
-                self._eof = True
-            self._notify_loop()
-
-    async def read(self, n: int = -1) -> bytes:
-        """Consume up to `n` unread bytes (or the next chunk if `n < 0`), returning read-ahead capacity."""
-        if n == 0:
-            return b""
-        while True:
-            with self._cond:
-                if self._chunks:
-                    if n > 0:
-                        head = self._chunks[0]
-                        if len(head) <= n:
-                            data = self._chunks.popleft()
-                        else:
-                            data = head[:n]
-                            self._chunks[0] = head[n:]
-                    else:
-                        data = self._chunks.popleft()
-                    self._buffered_bytes -= len(data)
-                    self._cond.notify_all()
-                    return data
-                if self._eof or self._closed:
-                    return b""
-                self._data_event.clear()
-            await self._data_event.wait()
-
-    def close(self) -> None:
-        """Mark closed, wake any capacity waiter on the producer thread, and unblock waiting consumers."""
-        with self._cond:
-            self._closed = True
-            self._eof = True
-            self._waiting_for_capacity.clear()
-            self._cond.notify_all()
-        self._notify_loop()
-
-
-def parse_allow_env_keys(raw_value: str | None) -> tuple[str, ...] | None:
-    """Merge comma-separated user `--allow-env` keys onto OS execution defaults cleanly."""
-    if raw_value is None:
-        return None
-    defaults = _WIN32_DEFAULT_ENV_KEYS if sys.platform == "win32" else _POSIX_DEFAULT_ENV_KEYS
-    extras = [item.strip() for item in raw_value.split(",") if item.strip()]
-    return tuple(dict.fromkeys([*defaults, *extras]))
 
 
 async def _run_cli_async(
