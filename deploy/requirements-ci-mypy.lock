@@ -1,0 +1,36 @@
+# CI typecheck dependencies (mypy --strict src/mellyn), hash-pinned for ONE CI step: CPython 3.12 on Linux x86_64.
+# Installed with: python -m pip install --require-hashes --no-deps --only-binary=:all: -r deploy/requirements-ci-mypy.lock
+# (after deploy/requirements-ci-tests.lock, in a separate pip command, so fastapi/pydantic/httpx are visible to mypy).
+# Resolved with pip's --uploaded-prior-to 2026-11-15 (every release exceeds the 14-day supply-chain cooldown) for
+# --platform manylinux_2_28_x86_64 --python-version 3.12 --abi cp312 --only-binary=:all:.
+# Each entry pins that cp312 manylinux x86_64 (or abi3 / py3-none-any) wheel plus the release sdist; every hash was
+# checked against the PyPI JSON API. mypy, librt and ast-serialize ship platform/ABI-specific compiled wheels, so this
+# lock only serves the pinned Linux step; it is a lint/typecheck tool lock, never a runtime dependency.
+# typing_extensions matches deploy/requirements-ci-tests.lock exactly (same pin, same hashes); keep them in sync.
+# pathspec is MPL-2.0 (all others MIT / PSF-2.0); it is only installed in CI, never shipped with mellyn.
+# Regenerate deliberately when bumping mypy; do not hand-edit hashes.
+
+# ast-serialize 0.13.1: uploaded 2026-10-17
+ast-serialize==0.13.1 \
+    --hash=sha256:9f99786e0d62082a5b121b3437f3167562133711df22128de1e9886f57f0b226 \
+    --hash=sha256:401cc84e8888d4d76f2c8d296fa006ed1a5ff993b6aff90dd777c03973efd025
+# librt 0.16.0: uploaded 2026-09-29
+librt==0.16.0 \
+    --hash=sha256:36e53948e99bbe3ffea257124cfcae1cfb01831555c9a9c903c9f9a72db7fd07 \
+    --hash=sha256:ac38d6d8d66bf3d744148dbbc0b8e193e195a51e364ed55e224631f5721891fc
+# mypy 2.4.1: uploaded 2026-10-28
+mypy==2.4.1 \
+    --hash=sha256:a20ff6cd2af7a670c64f089bfa5fbcebe8ff3bf896c5e6ac7c9862c7960e4494 \
+    --hash=sha256:63b590965691e540a335fa74dadf31a7069142f6b72e234689bbd244edf55623
+# mypy_extensions 1.2.0: uploaded 2026-11-03
+mypy_extensions==1.2.0 \
+    --hash=sha256:993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768 \
+    --hash=sha256:c6e275a07f1c2fc096b62940452d0eaa3f3af7de45d704787866240a7c6d5a51
+# pathspec 1.1.1: uploaded 2026-04-27
+pathspec==1.1.1 \
+    --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189 \
+    --hash=sha256:17db5ecd524104a120e173814c90367a96a98d07c45b2e10c2f3919fff91bf5a
+# typing_extensions 4.16.0: uploaded 2026-07-02
+typing_extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
+    --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
