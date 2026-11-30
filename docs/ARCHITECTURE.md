@@ -37,6 +37,20 @@ mellyn.airlock        mellyn.ir_lab
 - `mellyn.airlock`: Airlock models (`models.py`), decision engine (`engine.py`), AgBOM pin CLI (`pin_cli.py`), and stdio wire proxy (`proxy.py`).
 - `mellyn.ir_lab`: Post-incident JSONL timeline reconstruction across Airlock, gateway, and authorizer ledgers (`reconstruct.py`) and hash-chain verification (`verify_chain.py`).
 
+### Why Two Policy Engines and Two Ledger Facades (and What Prevents Drift)
+
+Mellyn intentionally maintains two enforcement engines and two audit-writing entrypoints because its two deployment topologies enforce different trust boundaries, while sharing a single lower-level security core so enforcement semantics cannot diverge:
+
+1. **Two Enforcement Surfaces (`mellyn.airlock` vs. `mellyn.authorizer` / `mellyn.policy`):**
+   - `mellyn.airlock` (`airlock/engine.py`, `airlock/proxy.py`) sits directly on a single stdio MCP subprocess wire. It enforces stateless/stream-level wire invariants: strict JSON-RPC framing, exact-byte AgBOM `tools/list` digest pinning, payload size caps, path/SSRF/egress validation, and the hard `AAD` canary kill-switch (`_trigger_aad`).
+   - `Authorizer` (`authorizer.py`) and `PolicyConfig` (`policy.py`) operate at the multi-server orchestration layer (`MCPGateway` / FastAPI). They manage cross-server tool namespacing (`<server>__<tool>`), stateful monotonic session taint propagation, `RiskTier` classification, and human-in-the-loop `ApprovalGrant` issuance/consumption (`approvals.py`, `state_store.py`).
+2. **Two Ledger Facades Over One Shared Ledger (`CoreAuditLedger` vs. `AuditLogger`):**
+   - `AirlockProxy` writes Airlock wire/AAD events directly via `CoreAuditLedger` (`core/audit.py`), while `AuditLogger` (`audit.py`) wraps `CoreAuditLedger` and `redact_core_secrets` (`core/scan.py`) for authorizer and gateway records.
+   - Both write the identical `schema_version = 2` hash-chained JSONL format (`artifact_sha256` before redaction, `prev_entry_sha256` / `entry_sha256` chain), verified uniformly by `mellyn.ir_lab` (`reconstruct.py` / `verify_chain.py`).
+3. **What Keeps Them Separate and Prevents Drift:**
+   - **Shared lower layers:** Both `airlock/engine.py` and `authorizer.py` import their canonical wire parser (`core/strict_input.py`), NFKC & invisible-character rules (`core/normalize.py`), secret/canary scanner (`core/scan.py`), and URL/path guards (`egress/guards.py`, `egress/scanner.py`) directly from `mellyn.core` and `mellyn.egress` rather than re-implementing checks.
+   - **Compile-time / CI boundary enforcement:** `tests/test_architecture_invariants.py` parses every file under `src/mellyn/` with `ast` to enforce the strict one-way DAG (`core` -> `egress` -> `airlock`/`ir_lab`), `ConfigDict(extra="forbid", strict=True, frozen=True)`, zero `Any` wire fields, and `strict_json_loads` exclusivity on every commit.
+
 ---
 
 ## 3. Trust Boundaries & Deployment Topologies

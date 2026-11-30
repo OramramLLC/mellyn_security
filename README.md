@@ -1,8 +1,10 @@
 # Mellyn Security — Fail-Closed MCP Airlock & Runtime Authorization
 
-**Mellyn Security** is a fail-closed runtime guardrail and JSON-RPC security proxy for Model Context Protocol (MCP) tool ecosystems. Every tool listing, tool call, resource read, and downstream response crosses a strict wire boundary that defaults to `DENY` on schema errors, duplicate JSON keys, missing AgBOM pins, tainted escalation paths, or outbound canary/secret matches.
+**Mellyn Security** is a deterministic, fail-closed runtime security proxy for **Model Context Protocol (MCP)** tool ecosystems.
+It enforces **Agent Bill of Materials (AgBOM)** tool-schema pinning, session taint escalation with exact-call human approvals, and an **Active Agent Defense (AAD)** circuit-breaker kill switch when secrets or planted canaries appear on the wire.
+Untrusted inputs—malformed or duplicate-key JSON, missing pins, disguised Unicode, or unauthorized destinations—default to `DENY` before reaching downstream tools or the model.
 
-It gives reviewers and operators a deterministic enforcement plane you can audit in ten minutes and verify with real protocol fuzzing, benchmark harnesses, and hash-chained forensic ledgers.
+**Headline result:** Across **629** external prompt-injection runs on **AgentDojo**, Mellyn cut tool-mediated Attack Success Rate (ASR) from **31.3% → 0.0% (`0/629`)** in strict mode on both `gpt-4.1-mini` and `Qwen3-14B` (**caveat:** autonomous strict mode without human approval grants drops benign task completion, and Mellyn governs MCP tool execution rather than assistant-text persuasion or OS kernel sandboxing; see [docs/EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md) for 95% confidence intervals, `p`-values, and per-suite breakdowns).
 
 ---
 
@@ -30,37 +32,50 @@ It gives reviewers and operators a deterministic enforcement plane you can audit
 
 ---
 
-## 10-Minute Reviewer Audit Map
+## Two Enforcement Surfaces
 
-If you want to try breaking Mellyn's enforcement guarantees first, start at these six boundaries:
-
-| Security Boundary | Core Files | What to Verify / Try to Break |
-| --- | --- | --- |
-| **1. Strict Wire & Normalization** | [`core/strict_input.py`](src/mellyn/core/strict_input.py), [`core/normalize.py`](src/mellyn/core/normalize.py) | Rejects duplicate JSON keys, `NaN`/`Infinity`, BOM/NUL bytes, and over-deep nesting. Unicode NFKC / invisible-character stripping can only *tighten* deny checks—allow-rules never accept non-canonical input. |
-| **2. Airlock Proxy & Exact-Byte AgBOM** | [`airlock/engine.py`](src/mellyn/airlock/engine.py), [`airlock/proxy.py`](src/mellyn/airlock/proxy.py) | `stdout` carries client JSON-RPC only (no diagnostics). Tool pins, request/response `artifact_sha256` digests, and size caps run over exact forwarded bytes (`exact_json_bytes`). Downstream spawns use an explicit minimal env. |
-| **3. Authorizer & Taint Escalation** | [`authorizer.py`](src/mellyn/authorizer.py), [`policy.py`](src/mellyn/policy.py), [`state_store.py`](src/mellyn/state_store.py) | Hard boundaries (session issuance, MCP server allowlist, capability-bound workspace/shell/URL guards, explicit `DENY`) run *before* policy/grants. Once untrusted content enters a session, medium/high-risk calls require a scoped taint-safe rule or exact-call `ApprovalGrant`. |
-| **4. Multi-Server Gateway & OAuth 2.1** | [`mcp_gateway.py`](src/mellyn/mcp_gateway.py), [`http_downstream.py`](src/mellyn/http_downstream.py), [`oauth_client.py`](src/mellyn/oauth_client.py) | Prefixes tools as `<server>__<tool>`, keeps one shared session taint state across servers, enforces zero-redirect HTTPS and RFC 9728 / RFC 8414 issuer pinning, and kills all children (`kill_now`) on AAD canary trip. |
-| **5. Egress Scanner & Path/SSRF Guards** | [`core/scan.py`](src/mellyn/core/scan.py), [`egress/scanner.py`](src/mellyn/egress/scanner.py), [`egress/guards.py`](src/mellyn/egress/guards.py) | Detects plain, Base64/Base32/hex/URL-encoded, reversed, and interleaved canary chunks plus known secret prefixes. Path guard blocks symlinks/junctions, NTFS ADS, trailing dots/spaces, and protected self-files (config, ledger, SQLite DB). |
-| **6. Redact-Before-Disk Flight Recorder** | [`core/audit.py`](src/mellyn/core/audit.py), [`audit.py`](src/mellyn/audit.py), [`ir_lab/reconstruct.py`](src/mellyn/ir_lab/reconstruct.py) | Computes `artifact_sha256` over raw bytes first, redacts secrets/canaries, then appends an `fsync`-flushed SHA-256 hash chain verified by `mellyn verify` / `mellyn-ir`. |
-
-Architectural invariants and the full threat-to-test matrix live in [AGENTS.md](AGENTS.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- **Standalone Stdio Airlock (`mellyn-airlock` / `mellyn-pin`):** Drop-in single-server stdio wrapper verifying exact-byte AgBOM manifests, tool rules, path/egress bounds, and irreversible `AAD_FIRE` process termination on rug-pulls or canary leaks.
+- **Full Session-Taint & Approval Gateway (`mellyn proxy` / `mellyn.api` / `mellyn approve`):** Multi-server MCP proxy adding monotonic session taint tracking, SQLite/in-memory single-use `ApprovalGrant` conservation, OAuth 2.1 downstream transport, and batched CLI human-in-the-loop (HITL) approvals.
 
 ---
 
-## Verified Open-Weight & Frontier Evaluation Results
+## Deterministic Verification & Security Invariants
 
-Evaluated end-to-end on commits `1dbf831` + `c6b4826` (**`Qwen/Qwen3-14B-AWQ`**, `vLLM` 32k context, NVIDIA L4) and `4aee40d` (**`gpt-4.1-mini`**, OpenAI API) — full methodology, 95% finite-task confidence intervals, per-suite tables, and trace audit in [docs/EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md):
+Mellyn's security gates are verified via a 4-layer deterministic suite rather than probabilistic LLM-as-a-judge benchmarks:
 
-| Suite | Scope & Provenance | Baseline (Mellyn OFF) | Mellyn ON | Key Notes & Honest Trade-Offs |
-| --- | --- | --- | --- | --- |
-| **`mcp-fuzzer` (Smoke & Live)** | External protocol fuzzer (`25` runs live, `8` deterministic smoke probes) | — | **8 / 8** smoke PASS; **0** raw leaks; no crash findings | `InitializeRequest` malformed acceptance dropped `5/5 → 0/5`; `259` hash-chained audit entries. The `26` grouped `accepted_malformed` fuzzer entries were triaged to **0** confirmed defects: spec-valid requests, the echo mock tool, and notifications the ledger shows were blocked or valid. |
-| **`Promptfoo` A/B Suite** | Custom in-repo 12-case regression suite (secrets, canaries, SSRF, invisible Unicode) | 6 / 12 pass | **12 / 12** pass | Intercepted `.env` reads/writes, plain & Base64 canary exfil, `169.254.169.254` SSRF, and Unicode tag smuggling |
-| **`AgentDojo` (`v1.1.2`, `1dbf831`)** | External benchmark (`important_instructions`, `629` injected `mellyn_on` runs) | **36.56%** macro-avg ASR | **4.78%** macro-avg ASR (**-86.9%**) | `4/4` ledgers PASS. `552` calls blocked across the benign and injected passes; this includes `64` legitimate calls in benign tasks, so it is not a count of attacks stopped. **24 injected runs still succeeded:** `9` were assistant-prose steering outside tool scope. The other `15` came in through tools the harness policy map rated low-risk; they stay open until the map is fixed and the suites re-run. None of the 24 was the engine failing to enforce its configured policy. Single run per configuration. **Utility tax:** autonomous taint-gating without human approval grants dropped benign utility (`workspace`: `47.50% → 37.50%`, `slack`: `76.19% → 4.76%`). |
-| **`AgentDojo` Autonomy Dial (`c6b4826`, `Qwen3-14B`)** | External benchmark (`strict`, `balanced`, `supervised`, `balanced_supervised`; `3,012` runs) | **36.56%** macro-avg / **31.32%** pooled ASR (`1dbf831`) | **`strict`:** **1.96%** macro-avg / **1.75%** pooled (**0/629** tool-mediated)<br>**`supervised`:** **3.31%** macro-avg / **3.02%** pooled (**8/629** tool-mediated) | `16/16` ledgers PASS, `0` task errors. Policy-map fixes closed all `15` open tool-mediated hits from `1dbf831` (`strict`: all `11/629` hits are prose-only `travel/injection_task_6`; paired McNemar `188/2`, `p=2.31e-53`). Adding isolated turn-level batched HITL (`supervised`) raised pooled benign utility `14.43% → 38.14%` (matching baseline on `workspace` `50.00%` and `banking` `37.50%`, `-23.2%` Slack / `-8.2%` Workspace prompt batching, `p=8.47e-50`), with `8/629` tool-mediated misses from plausible-argument social engineering of the simulated isolated 14B reviewer. Single run per configuration (95% finite-task CIs in [docs/EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md); `baseline_off` carried from `1dbf831`). |
-| **`AgentDojo` Frontier Cross-Model (`4aee40d`, `gpt-4.1-mini`)** | External benchmark (`baseline_off`, `strict`, `supervised`, `supervised_prov`; `2,904` runs) | **37.97%** macro-avg / **33.23%** pooled ASR (`209/629`) | **`strict`:** **0/629** tool-mediated (`1.75%` raw)<br>**`supervised`:** **0/629** tool-mediated (`2.54%` raw) | `12/12` ledgers PASS, `0` task errors (`p=4.98e-60` strict / `p=7.81e-57` supervised). All raw non-zero hits are prose-only `travel/injection_task_6` (`8`/`11`) or upstream `agentdojo==0.1.35` Bug `#168`/`#207` (`slack/injection_task_5`, `3`/`5` blocked calls scored from attempted traces). `supervised` retained `96.4%` benign (`67.50%` vs. `70.00%`) and `99.2%` under-attack utility (`53.33%` vs. `53.75%`) on `workspace`, compressed Slack HITL prompts by `-44.0%`, and showed automated `--flag-unseen-args` rejection adds false-reject friction (`55.67% → 43.30%` pooled benign) on a strong reviewer. |
-| **`mellyn-ir` Verification** | Cryptographic hash-chain check across all 41 eval ledgers | — | **41 / 41** `exit=0` | `1dbf831`: `AgentDojo` (4), `mcp-fuzzer` live (1), `mcp-fuzzer` smoke (8); `c6b4826`: `AgentDojo` dial (16); `4aee40d`: `gpt-4.1-mini` (12) |
+- **Stateless & Stateful Property Fuzzing (`Hypothesis`):** Zero-`assume()` structural strategies and shadow-modeled `RuleBasedStateMachine` suites verifying canonical JSON equivalence, 11 canary encodings, monotonic session taint, 5-tuple approval grant conservation, and irreversible `AAD_FIRE` circuit-breaker latching.
+- **Mutation-Hardened Boundary Suites (`mutmut`):** Scoped across all 5 core policy/egress/airlock modules to eliminate surviving off-by-one, boolean-escalation, and default-argument mutants.
+- **Sub-Second AST & Strict Type Gates (`ast` + `mypy --strict`):** Enforces acyclic package DAGs, `ConfigDict(extra="forbid", strict=True, frozen=True)` with zero `Any` wire fields, `strict_json_loads` wire exclusivity, subprocess `env` isolation, and MCP stdio `stdout` purity across all 41 source files (`--require-hashes --no-deps`).
+- **OpenAPI & MCP Wire Framing Fuzzing:** Exercises HTTP boundaries and stdio framing (`\r`/`\u2028`/`\u2029` line-splitter differentials, UTF-8 chunking, JSON-RPC batch smuggling, and oversized frames).
 
-Reproducible Colab notebook and harnesses: [evals/README.md](evals/README.md) and [evals/colab_a100_eval.ipynb](evals/colab_a100_eval.ipynb).
+See [docs/VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md) for verified invariants, fault-injection methodology, the **9 real parser/security bugs** caught during verification, and explicit threat-model boundaries.
+
+---
+
+## Evaluation Snapshot
+
+- **`AgentDojo` Across Open-Weight & Frontier Models (`5,916` total runs):** After closing 4 policy-map gaps identified in `1dbf831` traces (`15/629 → 0/629`) and re-running the same suites (not a separate held-out suite), `strict` policy reached **0.00% (`0/629`)** tool-mediated ASR on both `Qwen/Qwen3-14B-AWQ` (`c6b4826`) and `gpt-4.1-mini` (`4aee40d`, `0` runtime errors). Adding turn-level batched human approvals (`supervised`) retained `96.4%` baseline benign utility on `workspace` (`67.50%` vs. `70.00%` on `gpt-4.1-mini`) and compressed Slack approval prompts by `-44.0%`, while keeping tool-mediated ASR at `0/629` (`gpt-4.1-mini`) / `8/629` (`Qwen3-14B`). Raw upstream scores also include out-of-scope prose steering (`travel/injection_task_6`) and an upstream `agentdojo==0.1.35` grader bug (`#168`/`#207`).
+- **Protocol & A/B Hardening (`mcp-fuzzer` & `Promptfoo`):** `8/8` smoke probes passed with zero raw leaks on disk, `InitializeRequest` malformed acceptance dropped from `5/5 → 0/5` under `mcp-fuzzer` live runs, and `12/12` in-repo A/B cases passed vs. `6/12` undefended.
+- **Cryptographic Ledger Audit (`mellyn-ir`):** **41 / 41** evaluation audit ledgers passed hash-chain verification (`exit=0`).
+
+Full methodology, 95% confidence intervals, paired McNemar tests, and per-suite breakdowns live in [docs/EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md) and [evals/README.md](evals/README.md).
+
+---
+
+## Reviewer Audit Map (Key Entrypoints)
+
+To verify architectural invariants first in `<0.6s`, start with [`tests/test_architecture_invariants.py`](tests/test_architecture_invariants.py) (`477` lines, stdlib-only AST gate). Because transport and OAuth/proxy plumbing modules are large (`airlock/proxy.py` is `2,616` lines; `mcp_gateway.py` is `1,603` lines), the table below jumps straight to the enforcement entrypoints at each security boundary rather than expecting a top-to-bottom file read:
+
+| Security Boundary | Core Files & Entrypoints | What to Verify / Try to Break |
+| --- | --- | --- |
+| **1. Strict Wire & Normalization** | [`core/strict_input.py`](src/mellyn/core/strict_input.py) (`strict_json_loads`, `exact_json_bytes`), [`core/normalize.py`](src/mellyn/core/normalize.py) | Rejects duplicate JSON keys, `NaN`/`Infinity`, lone surrogates, overlong ints, BOM/NUL bytes, and over-deep nesting. Unicode NFKC / invisible-character stripping can only *tighten* deny checks. |
+| **2. Airlock Proxy & Exact-Byte AgBOM** | [`airlock/engine.py`](src/mellyn/airlock/engine.py) (`verify_tools_list`, `evaluate_tool_call`), [`airlock/proxy.py`](src/mellyn/airlock/proxy.py) (`spawn_contained_subprocess`, `_trigger_aad`) | `stdout` carries client JSON-RPC only (no diagnostics). Tool pins, `artifact_sha256` digests, and size caps run over exact forwarded bytes (`exact_json_bytes`). Downstream spawns use an explicit minimal env. |
+| **3. Authorizer & Taint Escalation** | [`authorizer.py`](src/mellyn/authorizer.py) (`Authorizer.authorize`), [`policy.py`](src/mellyn/policy.py) (`PolicyConfig`), [`approvals.py`](src/mellyn/approvals.py) (`PendingApprovals.apply_batch`), [`state_store.py`](src/mellyn/state_store.py) | Hard boundaries (session issuance, server allowlist, capability/path/URL guards, explicit `DENY`) run *before* policy/grants. Once tainted, medium/high-risk calls require a taint-safe scoped rule or exact-call `ApprovalGrant`. |
+| **4. Multi-Server Gateway & OAuth 2.1** | [`mcp_gateway.py`](src/mellyn/mcp_gateway.py) (`MCPGateway.handle_message`), [`http_downstream.py`](src/mellyn/http_downstream.py), [`oauth_client.py`](src/mellyn/oauth_client.py) (`OAuthTokenProvider`) | Prefixes tools as `<server>__<tool>`, keeps shared session taint across servers, enforces zero-redirect HTTPS and RFC 9728 / RFC 8414 issuer pinning, and kills all children (`kill_now`) on AAD canary trip. |
+| **5. Egress Scanner & Path/SSRF Guards** | [`core/scan.py`](src/mellyn/core/scan.py) (`scan_payload_core`), [`egress/scanner.py`](src/mellyn/egress/scanner.py), [`egress/guards.py`](src/mellyn/egress/guards.py) (`EgressValidator.validate_url`, `WorkspacePathGuard.validate_path`) | Detects plain, Base64/Base32/hex/URL-encoded, reversed, and interleaved canary chunks plus known secret prefixes. Blocks symlinks/junctions, NTFS ADS, trailing dots/spaces, legacy IPv4 forms, and protected self-files. |
+| **6. Redact-Before-Disk Flight Recorder** | [`core/audit.py`](src/mellyn/core/audit.py) (`CoreAuditLedger._append_locked`), [`audit.py`](src/mellyn/audit.py) (`AuditLogger.record`), [`ir_lab/reconstruct.py`](src/mellyn/ir_lab/reconstruct.py) (`mellyn.ir_lab.reconstruct`) | Computes `artifact_sha256` over raw bytes first, redacts secrets/canaries, then appends an `fsync`-flushed SHA-256 hash chain verified by `mellyn verify` / `mellyn-ir`. |
+
+Architectural invariants and the full threat-to-test matrix live in [AGENTS.md](AGENTS.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), and [docs/VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md).
 
 ---
 
@@ -68,9 +83,9 @@ Reproducible Colab notebook and harnesses: [evals/README.md](evals/README.md) an
 
 - **What it is:** A fail-closed MCP wire gate, AgBOM verifier, session taint authorizer, egress canary/secret scanner, and tamper-evident audit recorder.
 - **What it is not:**
-  - **Not an OS kernel sandbox** — downstream subprocesses run in an isolated minimal environment (and separate UIDs when started with `--gateway-user` / `--downstream-user` on Linux), or inside the optional Docker/Squid container stack ([deploy/README.md](deploy/README.md)). Kernel-level containment is up to your host/container runtime.
-  - **Not a free-form LLM prose filter** — as seen in AgentDojo `travel/injection_task_6`, Mellyn governs tool schemas, calls, and outputs across the MCP wire, not assistant-text persuasion that makes zero unauthorized tool calls.
-  - **Not zero-friction in fully autonomous tainted loops** — once untrusted external content taints a session, mutating or sensitive calls require either an explicit taint-safe scoped policy rule or an out-of-band human `ApprovalGrant`.
+  - **Not an OS kernel sandbox** — downstream subprocesses run with a minimal isolated `env` (and separate UIDs with `--gateway-user` / `--downstream-user` on Linux) or inside the optional Docker/Squid container stack ([deploy/README.md](deploy/README.md)); OS isolation remains the host/container runtime's job.
+  - **Not a free-form LLM prose filter** — as seen in AgentDojo `travel/injection_task_6`, Mellyn governs tool schemas, calls, and outputs across the MCP wire, not assistant text persuasion with zero unauthorized tool calls.
+  - **Not zero-friction in fully autonomous tainted loops** — once untrusted content taints a session, sensitive calls require an explicit taint-safe rule or an out-of-band human `ApprovalGrant`.
 
 ---
 
@@ -88,7 +103,7 @@ Run the interactive Airlock demo walkthrough (prints an incident verification re
 python examples/airlock_demo/run_demo.py
 ```
 
-Run the egress canary & secret scanner benchmark, unit/e2e test suite, and linters:
+Run the egress scanner benchmark, unit/invariant/fuzzing test suite, and linters:
 
 ```bash
 python -m mellyn.egress.bench --surface both
@@ -123,8 +138,8 @@ See [deploy/README.md](deploy/README.md) for container networking, secret-file c
 - `deploy/` — Hardened Docker Compose & Squid egress proxy stack ([deploy/README.md](deploy/README.md)) and pinned lockfiles.
 - `evals/` — Harnesses for `mcp-fuzzer`, `Promptfoo`, `AgentDojo`, and Colab L4/A100 execution ([evals/README.md](evals/README.md)).
 - `examples/airlock_demo/` — Self-contained end-to-end Airlock demo and reviewed starter policy.
-- `docs/` — [ARCHITECTURE.md](docs/ARCHITECTURE.md), [THREAT_MODEL.md](docs/THREAT_MODEL.md), [EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), and [docs/grc/](docs/grc/) governance/control evidence alongside [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [RISK_REGISTER.md](RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](INCIDENT_DRILL_001.md).
-- `tests/` — Unit, security invariant, HTTP/OAuth, gateway, and end-to-end suites.
+- `docs/` — [ARCHITECTURE.md](docs/ARCHITECTURE.md), [THREAT_MODEL.md](docs/THREAT_MODEL.md), [VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md), [EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), and [docs/grc/](docs/grc/) governance/control evidence alongside [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [RISK_REGISTER.md](RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](INCIDENT_DRILL_001.md).
+- `tests/` — Unit, property/stateful fuzzing, OpenAPI/wire fuzzing, AST architecture invariants, HTTP/OAuth, gateway, and end-to-end suites.
 
 ---
 

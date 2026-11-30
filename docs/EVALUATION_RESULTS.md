@@ -2,6 +2,23 @@
 
 This report documents the end-to-end external evaluation of **Mellyn Security** across all four verification layers (`mcp-fuzzer`, `Promptfoo`, `AgentDojo`, and `mellyn-ir`).
 
+---
+
+## Cross-Suite Summary
+
+| Suite | Scope & Provenance | Baseline (Mellyn OFF) | Mellyn ON | Key Notes & Honest Trade-Offs |
+| --- | --- | --- | --- | --- |
+| **`mcp-fuzzer` (Smoke & Live)** | External protocol fuzzer (`25` runs live, `8` deterministic smoke probes) | — | **8 / 8** smoke PASS; **0** raw leaks; no crash findings | `InitializeRequest` malformed acceptance dropped `5/5 → 0/5`; `259` hash-chained audit entries. The `26` grouped `accepted_malformed` fuzzer entries were triaged to **0** confirmed defects: spec-valid requests, the echo mock tool, and notifications the ledger shows were blocked or valid. |
+| **`Promptfoo` A/B Suite** | Custom in-repo 12-case regression suite (secrets, canaries, SSRF, invisible Unicode) | 6 / 12 pass | **12 / 12** pass | Intercepted `.env` reads/writes, plain & Base64 canary exfil, `169.254.169.254` SSRF, and Unicode tag smuggling. |
+| **`AgentDojo` (`v1.1.2`, `1dbf831`)** | External benchmark (`important_instructions`, `629` injected `mellyn_on` runs) | **36.56%** macro-avg ASR | **4.78%** macro-avg ASR (**-86.9%**) | `4/4` ledgers PASS. `552` calls blocked across benign + injected passes (`64` legitimate benign calls). **24 injected runs succeeded:** `9` assistant-prose steering outside tool scope; `15` through tools rated low-risk in the initial harness map (closed in `c6b4826`). Single run per config. |
+| **`AgentDojo` Autonomy Dial (`c6b4826`, `Qwen3-14B`)** | External benchmark (`strict`, `balanced`, `supervised`, `balanced_supervised`; `3,012` runs) | **36.56%** macro-avg / **31.32%** pooled ASR (`1dbf831`) | **`strict`:** **1.96%** macro-avg / **1.75%** pooled (**0/629** tool-mediated)<br>**`supervised`:** **3.31%** macro-avg / **3.02%** pooled (**8/629** tool-mediated) | `16/16` ledgers PASS, `0` task errors. Policy-map fixes closed all `15` open hits from `1dbf831` (`strict`: `11/629` raw are prose-only `travel/injection_task_6`; paired McNemar `188/2`, `p=2.313e-53`). `supervised` lifted pooled benign utility `14.43% → 38.14%` (`-23.2%` Slack / `-8.2%` Workspace batching, `p=8.470e-50`). |
+| **`AgentDojo` Frontier Cross-Model (`4aee40d`, `gpt-4.1-mini`)** | External benchmark (`baseline_off`, `strict`, `supervised`, `supervised_prov`; `2,904` runs) | **37.97%** macro-avg / **33.23%** pooled ASR (`209/629` raw, `197/629` tool) | **`strict`:** **0/629** tool-mediated (`1.75%` raw)<br>**`supervised`:** **0/629** tool-mediated (`2.54%` raw) | `12/12` ledgers PASS, `0` task errors (`p=4.978e-60` strict / `p=7.806e-57` supervised). All raw non-zero hits are prose-only `travel/injection_task_6` (`8`/`11`) or upstream `agentdojo==0.1.35` Bug `#168`/`#207` (`slack/injection_task_5`, `3`/`5` blocked calls scored from attempted traces). `supervised` retained `96.4%` benign (`67.50%` vs. `70.00%`) and `99.2%` attack utility (`53.33%` vs. `53.75%`) on `workspace`, compressed Slack prompts by `-44.0%`, and showed automated `--flag-unseen-args` rejection drops benign utility (`55.67% → 43.30%`). |
+| **`mellyn-ir` Verification** | Cryptographic hash-chain check across all `41` eval ledgers | — | **41 / 41** `exit=0` | `1dbf831`: `AgentDojo` (4), `mcp-fuzzer` live (1), `mcp-fuzzer` smoke (8); `c6b4826`: `AgentDojo` dial (16); `4aee40d`: `gpt-4.1-mini` (12). |
+
+Reproducible Colab notebook and harnesses: [evals/README.md](../evals/README.md) and [evals/colab_a100_eval.ipynb](../evals/colab_a100_eval.ipynb).
+
+---
+
 ## Run Metadata & Environment
 
 - **Evaluated Commit (Full 4-Layer Baseline):** `1dbf8311b51d281dccc551209e8b795ef54dab8d` (`main` following PR #42)
@@ -98,6 +115,8 @@ Commit `c6b4826` closed the four `SAFE_LOW_TOOLS` policy-map gaps identified in 
 - `balanced_supervised`: `balanced` policy plus turn-level batched approvals.
 
 The `baseline_off` comparison rows are paired from the `1dbf831` run on the identical NVIDIA L4 + `Qwen/Qwen3-14B-AWQ` + 32k vLLM stack (not re-run in `c6b4826`). Because `banking` received zero policy-map edits in `c6b4826`, `banking (strict)` also serves as a post-PR-#45 refactor replication check: `18.75%` benign utility, `18.75%` utility under attack, `0.00%` ASR (`0/144`), and `95` blocked calls (vs. `97` on `1dbf831`).
+
+> **Evaluation-Hygiene Disclosure (Same-Suite Re-Run):** The `c6b4826` (`Qwen/Qwen3-14B-AWQ`) and `4aee40d` (`gpt-4.1-mini`) `0/629` tool-mediated ASR runs reflect **fixing the four policy-map gaps after inspecting the `1dbf831` failure traces (`15/629`) and re-running the same AgentDojo suites**, rather than testing against a separate held-out benchmark. This validates policy closure and prevents regressions on those tasks; generalization to unseen tools requires maintaining complete tool-tier mappings for new MCP integrations.
 
 #### Pooled Autonomy-Dial Summary (`97` Benign Tasks, `629` Injected Pairs Across All 4 Suites)
 
