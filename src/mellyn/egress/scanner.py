@@ -15,9 +15,9 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from mellyn.core.normalize import JsonValue, sha256_exact
-from mellyn.core.scan import KNOWN_SECRET_RULES as KNOWN_SECRET_RULES
 from mellyn.core.scan import scan_payload_core
-from mellyn.core.scan import shannon_entropy as shannon_entropy
+from mellyn.core.scan_secrets import KNOWN_SECRET_RULES as KNOWN_SECRET_RULES
+from mellyn.core.scan_text import shannon_entropy as shannon_entropy
 from mellyn.core.schemas import RedactionKind, RedactionRecord
 
 

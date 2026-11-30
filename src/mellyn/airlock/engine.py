@@ -42,7 +42,7 @@ from mellyn.core.normalize import (
     normalize_str,
     sha256_exact,
 )
-from mellyn.core.scan import canary_present_in_json
+from mellyn.core.scan_canary import canary_present_in_json
 from mellyn.core.schemas import RedactionRecord, Verdict, dump_json_object
 from mellyn.egress.guards import WorkspacePathGuard, owned_file_entries
 from mellyn.egress.scanner import EgressScanResult, scan_payload

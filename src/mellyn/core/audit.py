@@ -14,7 +14,7 @@ Invariants enforced (per AGENTS.md):
     `<name>.pre-chain-<UTC>`, writing a v2 `ledger_rotated` genesis record. Mixed, symlinked, or
     tampered ledgers refuse startup fail closed.
   - Bare-Stdlib Compatibility & Strict DAG: top-level imports use only the Python standard library
-    and `mellyn.core.normalize` / `mellyn.core.scan`. `pydantic` and `mellyn.core.schemas` are imported
+    and `mellyn.core.normalize` / `mellyn.core.scan_*`. `pydantic` and `mellyn.core.schemas` are imported
     lazily inside the `AuditLedger` / `verify_ledger` Pydantic facades.
 """
 
@@ -48,37 +48,37 @@ from mellyn.core.normalize import (
     sha256_canonical,
     sha256_exact,
 )
-from mellyn.core.scan import (
-    SPLIT_COVERAGE_MIN_CANARY_CHARS as SPLIT_COVERAGE_MIN_CANARY_CHARS,
-)
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     _iter_json_strings as _iter_json_strings,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     _split_fragments_cover_canary as _split_fragments_cover_canary,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     canary_present as canary_present,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     canary_present_in_json as canary_present_in_json,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     extract_split_canary_views as extract_split_canary_views,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     redact_canary_in_text as redact_canary_in_text,
 )
-from mellyn.core.scan import (
-    redact_core_secrets as redact_core_secrets,
-)
-from mellyn.core.scan import (
-    redact_encoded_secret_tokens as redact_encoded_secret_tokens,
-)
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     split_fragment_length as split_fragment_length,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_secrets import (
+    redact_core_secrets as redact_core_secrets,
+)
+from mellyn.core.scan_secrets import (
+    redact_encoded_secret_tokens as redact_encoded_secret_tokens,
+)
+from mellyn.core.scan_text import (
+    SPLIT_COVERAGE_MIN_CANARY_CHARS as SPLIT_COVERAGE_MIN_CANARY_CHARS,
+)
+from mellyn.core.scan_text import (
     unescape_text as unescape_text,
 )
 from mellyn.core.strict_input import strict_json_loads

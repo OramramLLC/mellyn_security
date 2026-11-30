@@ -32,7 +32,7 @@ mellyn.egress       (imports core only)  │
 mellyn.airlock        mellyn.ir_lab
 ```
 
-- `mellyn.core`: Wire models (`schemas.py`), NFKC & invisible-character helpers (`normalize.py`), shared stdlib secret/canary scanning & redaction core (`scan.py`), and the unified `schema_version = 2` hash-chained JSONL ledger writer & universal verifier (`audit.py`).
+- `mellyn.core`: Wire models (`schemas.py`), NFKC & invisible-character helpers (`normalize.py`), shared stdlib secret/canary scanning & redaction core (`scan.py`, `scan_text.py`, `scan_canary.py`, `scan_secrets.py`), and the unified `schema_version = 2` hash-chained JSONL ledger writer & universal verifier (`audit.py`).
 - `mellyn.egress`: Destination/workspace confinement guards (`guards.py`, stdlib-only), lazy-loaded Pydantic scanner wrapper (`scanner.py`), and dual-surface scanner benchmark (`bench.py`).
 - `mellyn.airlock`: Airlock models (`models.py`), decision engine (`engine.py`), AgBOM pin CLI (`pin_cli.py`), and stdio wire proxy (`proxy.py`).
 - `mellyn.ir_lab`: Post-incident JSONL timeline reconstruction across Airlock, gateway, and authorizer ledgers (`reconstruct.py`) and hash-chain verification (`verify_chain.py`).
@@ -140,6 +140,9 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │       │   ├── audit.py
 │       │   ├── normalize.py
 │       │   ├── scan.py
+│       │   ├── scan_canary.py
+│       │   ├── scan_secrets.py
+│       │   ├── scan_text.py
 │       │   └── schemas.py
 │       ├── egress/
 │       │   ├── __init__.py
