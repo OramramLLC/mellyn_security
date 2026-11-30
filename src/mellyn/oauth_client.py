@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
-from mellyn.core.audit import is_link_or_junction
+from mellyn.core.audit_storage import is_link_or_junction
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.egress import EgressValidator, is_public_routable_ip
 from mellyn.egress_proxy import validate_egress_domain

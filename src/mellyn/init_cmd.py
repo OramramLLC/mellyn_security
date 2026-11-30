@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from mellyn.core.audit import is_link_or_junction as _is_link_or_junction
+from mellyn.core.audit_storage import is_link_or_junction as _is_link_or_junction
 from mellyn.credentials import DIGEST_ENV, PEPPER_ENV, CredentialConfig, Role, key_digest
 from mellyn.egress_proxy import generate_squid_config, validate_egress_domain
 from mellyn.gateway_config import load_gateway_config
