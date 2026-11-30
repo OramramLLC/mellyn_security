@@ -31,9 +31,10 @@ from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import SERVER_NAME
 from mellyn.http_downstream import StreamableHttpDownstream
 from mellyn.legacy_env import LEGACY_ENV_PREFIX
-from mellyn.oauth_client import OAuthClientConfig, OAuthError, validate_outbound_url
+from mellyn.oauth_client import OAuthClientConfig
 from mellyn.policy import SMB_SERVER_PRESETS, validate_argv
 from mellyn.policy_loader import MAX_POLICY_BYTES, PolicyLoadError
+from mellyn.safe_http import OAuthError, validate_outbound_url
 from mellyn.scanner import invisible_unicode_tools
 from mellyn.unified_config import load_unified_config, parse_unified_dict
 
