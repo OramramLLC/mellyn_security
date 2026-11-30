@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.models import Decision, RiskTier
 from mellyn.policy import (
     DEFAULT_TOOL_RISK_TIERS,
@@ -335,10 +336,12 @@ def load_policy_file(path: Path) -> PolicyConfig:
         if suffix == ".toml":
             parsed = tomllib.loads(raw_bytes.decode("utf-8"))
         elif suffix == ".json":
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            # TOML already rejects duplicate keys; the strict JSON parser gives .json policies the same guarantee
+            # (plus no NaN/Infinity and bounded nesting) instead of letting the last duplicate silently win.
+            parsed = strict_json_loads(raw_bytes)
         else:
             raise PolicyLoadError(f"Unsupported policy file extension '{suffix}'; use .toml or .json.")
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError, StrictJsonError) as exc:
         raise PolicyLoadError(f"Failed to parse policy file '{path.name}': {exc}") from exc
 
     return parse_policy_dict(parsed)

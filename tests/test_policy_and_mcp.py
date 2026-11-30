@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
@@ -86,6 +87,83 @@ class TestPolicyLoader(unittest.TestCase):
             self.assertEqual(config.allowed_mcp_servers, frozenset({"local-workspace"}))
             self.assertEqual(config.injection_escalate_threshold, 0.65)
             self.assertEqual(config.injection_deny_threshold, 0.85)
+
+    def _write_json_policy(self, text: str | bytes) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "policy.json"
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_json_policy_duplicate_keys_fail_closed(self) -> None:
+        # Plain json.loads keeps the last duplicate, so each of these would silently load the second value.
+        cases = {
+            "top-level": '{"schema_version": 1, "allowed_mcp_servers": ["a"], "allowed_mcp_servers": ["a", "evil"]}',
+            "tool_risk_tiers entry": '{"tool_risk_tiers": {"srv/delete_repo": "high", "srv/delete_repo": "low"}}',
+            "scoped rule field": (
+                '{"scoped_rules": [{"rule_id": "r", "tool_name": "shell_exec", "effect": "deny",'
+                ' "effect": "allow", "programs": ["rm"]}]}'
+            ),
+            "pinned_tool_hashes entry": (
+                '{"pinned_tool_hashes": {"srv": "' + "a" * 64 + '", "srv": "' + "b" * 64 + '"}}'
+            ),
+        }
+        for label, text in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(PolicyLoadError, "Duplicate JSON key"):
+                load_policy_file(self._write_json_policy(text))
+
+    def test_json_policy_non_finite_numbers_fail_closed(self) -> None:
+        for token in ("NaN", "Infinity", "-Infinity", "1e999"):
+            for label, text in {
+                "threshold": f'{{"injection_deny_threshold": {token}}}',
+                # ScopedRule also rejects non-finite arg_equals values; the parser must reject them first.
+                "arg_equals value": (
+                    '{"scoped_rules": [{"rule_id": "r", "tool_name": "t", "effect": "deny",'
+                    f' "arg_equals": {{"n": [{token}]}}}}]}}'
+                ),
+            }.items():
+                with (
+                    self.subTest(token=token, field=label),
+                    self.assertRaisesRegex(PolicyLoadError, "Non-(standard|finite) JSON"),
+                ):
+                    load_policy_file(self._write_json_policy(text))
+
+    def test_json_policy_excessive_nesting_and_bad_utf8_fail_closed(self) -> None:
+        deep = "[" * 200 + "]" * 200
+        with self.assertRaisesRegex(PolicyLoadError, "JSON nesting is deeper than 128 levels"):
+            load_policy_file(self._write_json_policy(f'{{"protected_paths": {deep}}}'))
+        with self.assertRaises(PolicyLoadError):
+            load_policy_file(self._write_json_policy(b'{"protected_paths": ["\xff"]}'))
+        with self.assertRaises(PolicyLoadError):
+            load_policy_file(self._write_json_policy('{"schema_version": 1,'))
+
+    def test_largest_realistic_pinned_json_policy_loads(self) -> None:
+        # Every SMB preset, AgBOM-pinned per server, with a capability binding per tool: the same policy as a
+        # `mellyn init` TOML, written as JSON, must fit the byte and depth caps and load identically.
+        from mellyn.init_cmd import render_starter_policy
+        from mellyn.policy import SMB_SERVER_PRESETS
+        from mellyn.policy_loader import MAX_POLICY_BYTES
+
+        data = tomllib.loads(render_starter_policy(sorted(SMB_SERVER_PRESETS)))
+        data["pinned_tool_hashes"] = {srv: "a" * 64 for srv in data["allowed_mcp_servers"]}
+        data["tool_capabilities"] = {
+            tool: {"path_read_args": ["path"], "url_args": ["url"], "pure": False} for tool in data["tool_risk_tiers"]
+        }
+        text = json.dumps(data, indent=2)
+        self.assertLess(len(text.encode("utf-8")), MAX_POLICY_BYTES)
+        config = load_policy_file(self._write_json_policy(text))
+        self.assertEqual(config, parse_policy_dict(data))
+        self.assertEqual(set(config.pinned_tool_hashes), set(data["allowed_mcp_servers"]))
+
+        # The shipped TOML policies load the same through the JSON path.
+        for name in ("mellyn-policy.example.toml", "mellyn-self-policy.toml"):
+            with self.subTest(name):
+                toml_path = REPO_ROOT / "config" / name
+                as_json = json.dumps(tomllib.loads(toml_path.read_text(encoding="utf-8")), indent=2)
+                self.assertEqual(load_policy_file(self._write_json_policy(as_json)), load_policy_file(toml_path))
 
     def test_unknown_keys_and_typos_fail_closed(self) -> None:
         with self.assertRaises(PolicyLoadError):

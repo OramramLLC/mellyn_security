@@ -93,8 +93,6 @@ JSON_PARSE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("mellyn/core/audit.py", "AuditLedger.record"),
         # Parses ledger lines only after their hash chain verified.
         ("mellyn/ir_lab/reconstruct.py", "_parse_verified_records"),
-        # Operator-owned policy file on disk, size-capped before parsing.
-        ("mellyn/policy_loader.py", "load_policy_file"),
     }
 )
 STRICT_JSON_HOOKS = ("object_pairs_hook", "parse_constant")
