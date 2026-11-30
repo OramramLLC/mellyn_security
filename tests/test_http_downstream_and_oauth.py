@@ -493,7 +493,7 @@ class _MockOAuthMcpHarness:
         state_val = override_state if override_state is not None else qs["state"][0]
         sep = "&" if "?" in cb_url else "?"
         target = f"{cb_url}{sep}{urllib.parse.urlencode({'code': code_val, 'state': state_val})}"
-        opener = build_safe_opener(bypass_ambient_proxy=True)
+        opener = build_safe_opener(bypass_ambient_proxy=True, allow_loopback_http=True)
         try:
             with opener.open(target, timeout=5.0):  # noqa: S310 - local test callback URL
                 return

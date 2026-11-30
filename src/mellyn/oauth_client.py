@@ -11,11 +11,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import socket
 import ssl
 import stat
 import sys
@@ -29,11 +32,11 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from mellyn.core.audit import is_link_or_junction
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
-from mellyn.egress import EgressValidator
+from mellyn.egress import EgressValidator, is_public_routable_ip
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.legacy_env import LEGACY_ENV_PREFIX
 
@@ -220,18 +223,200 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise OAuthError(f"Outbound HTTP redirect ({code}) rejected (fail-closed).")
 
 
+def _normalize_connect_host(host: str) -> str:
+    bare = host.strip().lower().rstrip(".")
+    if bare.startswith("[") and bare.endswith("]"):
+        bare = bare[1:-1]
+    return bare
+
+
+def _resolve_pinned_addresses(
+    host: str,
+    port: int,
+    *,
+    allow_loopback: bool,
+) -> list[tuple[int, int, int, tuple[Any, ...]]]:
+    """Resolve `host:port` once and fail closed unless every address is permitted for connect."""
+    bare_host = _normalize_connect_host(host)
+    if not bare_host:
+        raise OAuthError("Outbound host is empty at connect time.")
+
+    is_literal_loopback = allow_loopback and bare_host in _LOOPBACK_HOSTS
+    if not is_literal_loopback:
+        if bare_host == "localhost" or bare_host.endswith(".localhost") or bare_host.endswith(".local"):
+            raise OAuthError("Loopback or .local hostname rejected at connect time.")
+        if EgressValidator._is_ip_literal(bare_host):
+            raise OAuthError("Direct IP literals rejected at connect time.")
+
+    try:
+        raw_addrs = socket.getaddrinfo(bare_host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OAuthError(f"DNS resolution failed for '{bare_host}': {exc}") from exc
+
+    if not raw_addrs:
+        raise OAuthError(f"DNS resolution returned no stream addresses for '{bare_host}'.")
+
+    validated: list[tuple[int, int, int, tuple[Any, ...]]] = []
+    for family, socktype, proto, _canonname, sockaddr in raw_addrs:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            raise OAuthError(f"Disallowed socket family ({family}) for '{bare_host}'.")
+        ip_str = str(sockaddr[0])
+        if is_literal_loopback:
+            try:
+                parsed_ip = ipaddress.ip_address(ip_str)
+            except ValueError as exc:
+                raise OAuthError(f"Invalid resolved loopback IP for '{bare_host}'.") from exc
+            if not parsed_ip.is_loopback:
+                raise OAuthError(f"Loopback host '{bare_host}' resolved to non-loopback address.")
+        elif not is_public_routable_ip(ip_str):
+            raise OAuthError(f"DNS rebinding / SSRF protection rejected resolved address for '{bare_host}'.")
+        validated.append((family, socktype, proto, sockaddr))
+    return validated
+
+
+def _connect_pinned_socket(
+    host: str,
+    port: int,
+    timeout: Any,
+    source_address: tuple[str, int] | None,
+    *,
+    allow_loopback: bool,
+) -> socket.socket:
+    """Connect TCP directly to a validated `sockaddr` from a single `getaddrinfo()` call."""
+    candidates = _resolve_pinned_addresses(host, port, allow_loopback=allow_loopback)
+    last_exc: OSError | None = None
+    for family, socktype, proto, sockaddr in candidates:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if isinstance(timeout, int | float) and not isinstance(timeout, bool):
+                sock.settimeout(float(timeout))
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_exc = exc
+            sock.close()
+    if last_exc is not None:
+        raise last_exc
+    raise OAuthError(f"No usable resolved address for '{host}'.")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinning DNS resolution to a single validated public IP while preserving SNI."""
+
+    _allow_loopback: ClassVar[bool] = False
+
+    def connect(self) -> None:
+        raw_tunnel = getattr(self, "_tunnel_host", None)
+        if isinstance(raw_tunnel, str) and raw_tunnel:
+            tunnel_host = _normalize_connect_host(raw_tunnel)
+            is_literal_loopback = self._allow_loopback and tunnel_host in _LOOPBACK_HOSTS
+            if not is_literal_loopback and (
+                not tunnel_host
+                or tunnel_host == "localhost"
+                or tunnel_host.endswith(".localhost")
+                or tunnel_host.endswith(".local")
+                or EgressValidator._is_ip_literal(tunnel_host)
+            ):
+                raise OAuthError("Explicit proxy CONNECT target failed host validation.")
+            super().connect()
+            return
+
+        raw_source = getattr(self, "source_address", None)
+        source_addr = raw_source if isinstance(raw_source, tuple) else None
+        raw_sock = _connect_pinned_socket(
+            self.host,
+            self.port,
+            self.timeout,
+            source_addr,
+            allow_loopback=self._allow_loopback,
+        )
+        raw_ctx = getattr(self, "_context", None)
+        ssl_ctx = raw_ctx if isinstance(raw_ctx, ssl.SSLContext) else ssl.create_default_context()
+        try:
+            self.sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+class _LoopbackPinnedHTTPSConnection(_PinnedHTTPSConnection):
+    _allow_loopback: ClassVar[bool] = True
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Plaintext HTTP connection blocking non-loopback targets and pinning loopback sockets."""
+
+    _allow_loopback: ClassVar[bool] = False
+
+    def connect(self) -> None:
+        if not self._allow_loopback:
+            raise OAuthError("Direct plaintext HTTP connection rejected (fail-closed; HTTPS required).")
+        raw_source = getattr(self, "source_address", None)
+        source_addr = raw_source if isinstance(raw_source, tuple) else None
+        self.sock = _connect_pinned_socket(
+            self.host,
+            self.port,
+            self.timeout,
+            source_addr,
+            allow_loopback=True,
+        )
+
+
+class _LoopbackPinnedHTTPConnection(_PinnedHTTPConnection):
+    _allow_loopback: ClassVar[bool] = True
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS handler using `_PinnedHTTPSConnection` for connect-time IP pinning."""
+
+    def __init__(
+        self,
+        *,
+        context: ssl.SSLContext | None = None,
+        allow_loopback: bool = False,
+    ) -> None:
+        self._ssl_context = context or ssl.create_default_context()
+        super().__init__(context=self._ssl_context)
+        self._conn_cls: type[http.client.HTTPSConnection] = (
+            _LoopbackPinnedHTTPSConnection if allow_loopback else _PinnedHTTPSConnection
+        )
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(self._conn_cls, req, context=self._ssl_context)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    """HTTP handler rejecting plaintext remote HTTP and pinning loopback sockets."""
+
+    def __init__(self, *, allow_loopback: bool = False) -> None:
+        super().__init__()
+        self._conn_cls: type[http.client.HTTPConnection] = (
+            _LoopbackPinnedHTTPConnection if allow_loopback else _PinnedHTTPConnection
+        )
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(self._conn_cls, req)
+
+
 def build_safe_opener(
     *,
     proxy_url: str | None = None,
     ssl_context: ssl.SSLContext | None = None,
     bypass_ambient_proxy: bool = False,
+    allow_loopback_http: bool = False,
 ) -> urllib.request.OpenerDirector:
     """
-    Build a strict `urllib.request.OpenerDirector` that refuses redirects and honors Squid proxies.
+    Build a strict `urllib.request.OpenerDirector` that refuses redirects, pins connect-time IPs, and honors proxies.
     """
     handlers: list[urllib.request.BaseHandler] = [
         _NoRedirectHandler(),
-        urllib.request.HTTPSHandler(context=ssl_context or ssl.create_default_context()),
+        _PinnedHTTPSHandler(
+            context=ssl_context or ssl.create_default_context(),
+            allow_loopback=allow_loopback_http,
+        ),
+        _PinnedHTTPHandler(allow_loopback=allow_loopback_http),
     ]
     if proxy_url is not None:
         handlers.append(urllib.request.ProxyHandler({"https": proxy_url, "http": proxy_url}))
@@ -438,7 +623,10 @@ def discover_protected_resource(
     if not pinned_set:
         raise OAuthError("allowed_authorization_servers must not be empty.")
 
-    eff_opener = opener or build_safe_opener(bypass_ambient_proxy=allow_loopback_http)
+    eff_opener = opener or build_safe_opener(
+        bypass_ambient_proxy=allow_loopback_http,
+        allow_loopback_http=allow_loopback_http,
+    )
     candidates: list[str] = []
     if www_authenticate:
         chal = parse_www_authenticate_bearer(www_authenticate)
@@ -525,7 +713,10 @@ def discover_authorization_server(
     norm_issuer = validate_outbound_url(
         issuer_url, allowed_domains=allowed_domains, allow_loopback_http=allow_loopback_http
     ).rstrip("/")
-    eff_opener = opener or build_safe_opener(bypass_ambient_proxy=allow_loopback_http)
+    eff_opener = opener or build_safe_opener(
+        bypass_ambient_proxy=allow_loopback_http,
+        allow_loopback_http=allow_loopback_http,
+    )
     candidates = _as_well_known_candidates(norm_issuer)
 
     metadata = _fetch_first_metadata(
@@ -663,7 +854,10 @@ def fetch_client_credentials_token(
         form["scope"] = " ".join(scopes)
     if resource:
         form["resource"] = canonical_resource_uri(resource)
-    eff_opener = opener or build_safe_opener(bypass_ambient_proxy=allow_loopback_http)
+    eff_opener = opener or build_safe_opener(
+        bypass_ambient_proxy=allow_loopback_http,
+        allow_loopback_http=allow_loopback_http,
+    )
     return _post_token_form(
         token_endpoint,
         form,
@@ -700,7 +894,10 @@ def exchange_authorization_code(
         form["client_secret"] = client_secret
     if resource:
         form["resource"] = canonical_resource_uri(resource)
-    eff_opener = opener or build_safe_opener(bypass_ambient_proxy=allow_loopback_http)
+    eff_opener = opener or build_safe_opener(
+        bypass_ambient_proxy=allow_loopback_http,
+        allow_loopback_http=allow_loopback_http,
+    )
     return _post_token_form(
         token_endpoint,
         form,
@@ -736,7 +933,10 @@ def refresh_access_token(
         form["scope"] = " ".join(scopes)
     if resource:
         form["resource"] = canonical_resource_uri(resource)
-    eff_opener = opener or build_safe_opener(bypass_ambient_proxy=allow_loopback_http)
+    eff_opener = opener or build_safe_opener(
+        bypass_ambient_proxy=allow_loopback_http,
+        allow_loopback_http=allow_loopback_http,
+    )
     return _post_token_form(
         token_endpoint,
         form,
@@ -896,6 +1096,7 @@ class OAuthTokenProvider:
             proxy_url=proxy_url,
             ssl_context=ssl_context,
             bypass_ambient_proxy=self.allow_loopback_http and proxy_url is None,
+            allow_loopback_http=self.allow_loopback_http,
         )
         self.authorize_callback = authorize_callback
         self.timeout = timeout

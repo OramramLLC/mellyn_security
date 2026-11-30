@@ -547,6 +547,361 @@ if HAS_WIRE_DEPS:
 
             _run_contained(self, scenario)
 
+    from mellyn.approvals import MAX_BODY_BYTES as MAX_APPROVAL_BODY_BYTES
+    from mellyn.approvals import PendingApprovals, _ApprovalHandler
+    from mellyn.audit import AuditLogger
+    from mellyn.authorizer import Authorizer
+    from mellyn.credentials import CredentialConfig, Role, key_digest
+    from mellyn.models import ToolCallRequest
+    from mellyn.policy_loader import parse_policy_dict
+    from mellyn.state_store import InMemoryStateStore
+
+    class _MemorySocketWriter:
+        def __init__(self, sink: bytearray) -> None:
+            self._sink = sink
+            self.closed = False
+
+        def write(self, data: bytes | bytearray | memoryview) -> int:
+            if not self.closed:
+                self._sink.extend(data)
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _MemorySocket:
+        """In-memory bidirectional stream implementing BaseHTTPRequestHandler's socket contract."""
+
+        def __init__(self, raw_request: bytes) -> None:
+            self._in = io.BytesIO(raw_request)
+            self._out = bytearray()
+            self.closed = False
+
+        def makefile(self, mode: str = "rb", buffering: int = -1) -> Any:
+            del buffering
+            if "r" in mode:
+                return self._in
+            return _MemorySocketWriter(self._out)
+
+        def sendall(self, data: bytes | bytearray | memoryview) -> None:
+            self._out.extend(data)
+
+        def settimeout(self, timeout: float | None) -> None:
+            del timeout
+
+        def shutdown(self, how: int) -> None:
+            del how
+
+        def close(self) -> None:
+            self.closed = True
+
+        def response_bytes(self) -> bytes:
+            return bytes(self._out)
+
+    def _deep_json(depth: int) -> bytes:
+        return b'{"a":' * depth + b"1" + b"}" * depth
+
+    def _parse_http_wire_response(raw: bytes) -> tuple[int, dict[str, list[str]], bytes]:
+        if b"\r\n\r\n" not in raw:
+            raise AssertionError(f"Missing HTTP header terminator in response: {raw!r}")
+        head_raw, body = raw.split(b"\r\n\r\n", 1)
+        lines = head_raw.split(b"\r\n")
+        status_line = lines[0].decode("iso-8859-1")
+        if not status_line.startswith("HTTP/1.0 "):
+            raise AssertionError(f"Expected HTTP/1.0 status line, got {status_line!r}")
+        status = int(status_line.split(" ", 2)[1])
+        headers: dict[str, list[str]] = {}
+        for line in lines[1:]:
+            name, _, val = line.decode("iso-8859-1").partition(":")
+            headers.setdefault(name.strip().lower(), []).append(val.strip())
+        return status, headers, body
+
+    class TestApprovalHttpWireFuzzing(unittest.TestCase):
+        @classmethod
+        def setUpClass(cls) -> None:
+            cls._tmp = tempfile.TemporaryDirectory()
+            cls.root = Path(cls._tmp.name)
+            cls.policy = parse_policy_dict(
+                {"tool_risk_tiers": {"echo": "high"}, "tool_capabilities": {"echo": {"pure": True}}}
+            )
+
+        @classmethod
+        def tearDownClass(cls) -> None:
+            cls._tmp.cleanup()
+
+        def _make_harness(
+            self,
+        ) -> tuple[SimpleNamespace, InMemoryStateStore, PendingApprovals, AuditLogger, str, str, str]:
+            pepper = "wire-fuzz-pepper-0123456789abcdef"
+            approver_key = "wire-fuzz-approver-key-0123456789abcdef"
+            creds = CredentialConfig.from_env(
+                {
+                    "MELLYN_API_KEY_PEPPER": pepper,
+                    "MELLYN_APPROVER_KEY_DIGEST": key_digest(approver_key, pepper),
+                },
+                roles=frozenset({Role.APPROVER}),
+            )
+            store = InMemoryStateStore()
+            audit = AuditLogger()
+            auth = Authorizer(
+                workspace_root=self.root,
+                policy_config=self.policy,
+                audit_logger=audit,
+                state_store=store,
+            )
+            approvals = PendingApprovals(auth)
+            sid = auth.create_session()
+            req = ToolCallRequest(session_id=sid, tool_name="echo", arguments={"message": "hi"})
+            decision = auth.authorize(req)
+            pending = approvals.add(req, decision)
+            server = SimpleNamespace(
+                approvals=approvals,
+                credentials=creds,
+                request_deadline_seconds=5.0,
+            )
+            return server, store, approvals, audit, approver_key, pepper, pending.approval_id
+
+        @staticmethod
+        def _snapshot(approvals: PendingApprovals, store: InMemoryStateStore, audit: AuditLogger) -> tuple[Any, ...]:
+            pending_ids = tuple(p.approval_id for p in approvals.list())
+            with store._lock:
+                grants = tuple(
+                    sorted((gid, (repr(grant), store._grant_uses.get(gid))) for gid, grant in store._grants.items())
+                )
+            return pending_ids, grants, len(audit.events), audit.head
+
+        @staticmethod
+        def _send_wire(server: Any, raw_request: bytes) -> bytes:
+            sock = _MemorySocket(raw_request)
+            _ApprovalHandler(sock, ("127.0.0.1", 12345), server)
+            return sock.response_bytes()
+
+        def _assert_safe_response(
+            self,
+            raw_resp: bytes,
+            *,
+            approver_key: str,
+            pepper: str,
+            allow_body_empty: bool = False,
+            allowed_statuses: frozenset[int],
+        ) -> tuple[int, dict[str, list[str]], bytes]:
+            status, headers, body = _parse_http_wire_response(raw_resp)
+            self.assertIn(status, allowed_statuses, raw_resp)
+            self.assertNotIn(status, (500, 501), raw_resp)
+            self.assertEqual(headers.get("content-type"), ["application/json"], raw_resp)
+            self.assertEqual(headers.get("cache-control"), ["no-store"], raw_resp)
+            server_hdr = " ".join(headers.get("server", [])).lower()
+            self.assertNotIn("python", server_hdr)
+            self.assertNotIn("basehttp", server_hdr)
+            self.assertEqual(len(headers.get("content-length", [])), 1, raw_resp)
+            if not allow_body_empty:
+                self.assertEqual(int(headers["content-length"][0]), len(body), raw_resp)
+                parsed = strict_json_loads(body)
+                self.assertIsInstance(parsed, dict, raw_resp)
+            elif body:
+                self.assertEqual(int(headers["content-length"][0]), len(body), raw_resp)
+                parsed = strict_json_loads(body)
+                self.assertIsInstance(parsed, dict, raw_resp)
+            for secret_or_trace in (
+                b"Traceback",
+                b'File "',
+                b"mellyn/",
+                b"mellyn\\",
+                approver_key.encode("utf-8"),
+                pepper.encode("utf-8"),
+            ):
+                self.assertNotIn(secret_or_trace, raw_resp)
+            return status, headers, body
+
+        @settings(derandomize=True, deadline=None, max_examples=FUZZ_EXAMPLES * 2)
+        @given(
+            method=st.sampled_from(["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "BOGUS"]),
+            version=st.sampled_from(["HTTP/1.1", "HTTP/1.0", "HTTP/0.9", "HTTP/2.0"]),
+            route_kind=st.sampled_from(
+                ["list", "batch", "approve", "reject", "slash", "query", "dotdot", "nul", "root"]
+            ),
+            auth_mode=st.sampled_from(["none", "valid", "wrong", "nul", "control", "dup"]),
+            framing=st.sampled_from(
+                [
+                    "match",
+                    "dup_cl",
+                    "neg_cl",
+                    "plus_cl",
+                    "zero_pad_cl",
+                    "alpha_cl",
+                    "chunked",
+                    "truncated",
+                    "oversize",
+                    "pipeline",
+                ]
+            ),
+            body_idx=st.integers(0, 64),
+        )
+        def test_approval_http_structured_wire_fuzzing_never_500_or_mutates_on_error(
+            self,
+            method: str,
+            version: str,
+            route_kind: str,
+            auth_mode: str,
+            framing: str,
+            body_idx: int,
+        ) -> None:
+            server, store, approvals, audit, approver_key, pepper, real_id = self._make_harness()
+            pending_item = approvals.list()[0]
+            route_map = {
+                "list": "/v1/pending",
+                "batch": "/v1/pending/batch",
+                "approve": f"/v1/pending/{real_id}/approve",
+                "reject": f"/v1/pending/{real_id}/reject",
+                "slash": "/v1/pending/",
+                "query": f"/v1/pending?approval_id={real_id}",
+                "dotdot": f"/v1/../v1/pending/{real_id}/approve",
+                "nul": "/v1/pending/%00",
+                "root": "/",
+            }
+            path = route_map[route_kind]
+
+            valid_batch = json.dumps(
+                {
+                    "approved_by": "reviewer",
+                    "decisions": [
+                        {
+                            "approval_id": real_id,
+                            "action": "approve",
+                            "arguments_sha256": pending_item.arguments_sha256,
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            bodies = [
+                b'{"approved_by":"reviewer"}',
+                b'{"rejected_by":"reviewer"}',
+                valid_batch,
+                b"",
+                b"{}",
+                b"[]",
+                b'{"approved_by":"a","approved_by":"b"}',
+                b'{"approved_by":"reviewer","decisions":[{"approval_id":"'
+                + real_id.encode("ascii")
+                + b'","action":"approve","action":"reject"}]}',
+                b'{"approved_by":NaN}',
+                b'{"x":Infinity}',
+                b'{"x":1e309}',
+                b'{"approved_by":"\\ud800"}',
+                b'{"approved_by":"\x80"}',
+                b"\xef\xbb\xbf{}",
+                b'{"x":"a\x00b"}',
+                b'{"x":' + b"9" * 5000 + b"}",
+                _deep_json(200),
+                b"{",
+            ]
+            payload = bodies[body_idx % len(bodies)]
+
+            header_lines = [b"Host: 127.0.0.1"]
+            if auth_mode == "valid":
+                header_lines.append(f"X-Mellyn-API-Key: {approver_key}".encode("ascii"))
+            elif auth_mode == "wrong":
+                header_lines.append(b"X-Mellyn-API-Key: wrong-key")
+            elif auth_mode == "nul":
+                header_lines.append(f"X-Mellyn-API-Key: {approver_key}\x00".encode("latin-1"))
+            elif auth_mode == "control":
+                header_lines.append(f"X-Mellyn-API-Key: \x01\x7f{approver_key}".encode("latin-1"))
+            elif auth_mode == "dup":
+                header_lines.append(b"X-Mellyn-API-Key: wrong-first")
+                header_lines.append(f"X-Mellyn-API-Key: {approver_key}".encode("ascii"))
+
+            trailing = b""
+            if framing == "match":
+                header_lines.append(f"Content-Length: {len(payload)}".encode("ascii"))
+            elif framing == "dup_cl":
+                header_lines.append(f"Content-Length: {len(payload)}".encode("ascii"))
+                header_lines.append(f"Content-Length: {len(payload)}".encode("ascii"))
+            elif framing == "neg_cl":
+                header_lines.append(b"Content-Length: -1")
+            elif framing == "plus_cl":
+                header_lines.append(f"Content-Length: +{len(payload)}".encode("ascii"))
+            elif framing == "zero_pad_cl":
+                header_lines.append(f"Content-Length: 0{len(payload)}".encode("ascii"))
+            elif framing == "alpha_cl":
+                header_lines.append(b"Content-Length: abc")
+            elif framing == "chunked":
+                header_lines.append(b"Transfer-Encoding: chunked")
+                payload = b"0\r\n\r\n"
+            elif framing == "truncated":
+                header_lines.append(f"Content-Length: {len(payload) + 10}".encode("ascii"))
+            elif framing == "oversize":
+                header_lines.append(f"Content-Length: {MAX_APPROVAL_BODY_BYTES + 1}".encode("ascii"))
+            elif framing == "pipeline":
+                header_lines.append(f"Content-Length: {len(payload)}".encode("ascii"))
+                second_body = json.dumps({"approved_by": "smuggled"}).encode("utf-8")
+                trailing = (
+                    f"POST /v1/pending/{real_id}/approve HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"X-Mellyn-API-Key: {approver_key}\r\n"
+                    f"Content-Length: {len(second_body)}\r\n\r\n"
+                ).encode("ascii") + second_body
+
+            if version == "HTTP/0.9":
+                raw_request = f"{method} {path}\r\n".encode("ascii") + payload + trailing
+            else:
+                req_line = f"{method} {path} {version}\r\n".encode("ascii")
+                raw_request = req_line + b"\r\n".join(header_lines) + b"\r\n\r\n" + payload + trailing
+
+            before = self._snapshot(approvals, store, audit)
+            raw_resp = self._send_wire(server, raw_request)
+            after = self._snapshot(approvals, store, audit)
+
+            allowed = frozenset({200, 400, 403, 404, 405, 409, 413, 414, 431, 505})
+            status, _, _ = self._assert_safe_response(
+                raw_resp,
+                approver_key=approver_key,
+                pepper=pepper,
+                allow_body_empty=(method == "HEAD"),
+                allowed_statuses=allowed,
+            )
+            if version != "HTTP/2.0":
+                self.assertNotEqual(status, 505)
+            if auth_mode != "valid" or method not in ("GET", "POST") or version in ("HTTP/0.9", "HTTP/2.0"):
+                self.assertGreaterEqual(status, 400, (method, version, auth_mode, framing, raw_resp))
+                self.assertEqual(after, before)
+            if status >= 400:
+                self.assertEqual(after, before)
+            elif framing == "pipeline" and route_kind == "list":
+                # Even on a 200 GET list, the pipelined POST approve must NEVER execute (HTTP/1.0 close_connection).
+                self.assertIn(real_id, after[0])
+
+        @settings(derandomize=True, deadline=None, max_examples=FUZZ_EXAMPLES)
+        @given(
+            prefix=st.sampled_from(
+                [
+                    b"",
+                    b"GET /v1/pending\r\n",
+                    b"GET /v1/pending HTTP/1.1\r\n",
+                    b"POST /v1/pending/batch HTTP/1.1\r\n",
+                    b"HEAD /v1/pending HTTP/1.1\r\n",
+                ]
+            ),
+            raw_tail=st.binary(max_size=512),
+        )
+        def test_approval_http_arbitrary_raw_bytes_never_crash_or_mutate(self, prefix: bytes, raw_tail: bytes) -> None:
+            server, store, approvals, audit, approver_key, pepper, _real_id = self._make_harness()
+            before = self._snapshot(approvals, store, audit)
+            raw_resp = self._send_wire(server, prefix + raw_tail)
+            after = self._snapshot(approvals, store, audit)
+            self.assertEqual(after, before)
+            if raw_resp:
+                allowed = frozenset({400, 403, 404, 405, 413, 414, 431, 505})
+                self._assert_safe_response(
+                    raw_resp,
+                    approver_key=approver_key,
+                    pepper=pepper,
+                    allow_body_empty=prefix.startswith(b"HEAD "),
+                    allowed_statuses=allowed,
+                )
+
 
 if HAS_API_DEPS:
     import httpx

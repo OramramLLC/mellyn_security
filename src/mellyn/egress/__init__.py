@@ -16,6 +16,7 @@ from mellyn.egress.guards import (
     WorkspaceConfigError,
     WorkspacePathGuard,
     check_workspace_root,
+    is_public_routable_ip,
 )
 
 _SCANNER_EXPORTS = frozenset(
@@ -47,4 +48,5 @@ __all__ = [
     "WorkspacePathGuard",
     "_CONTROL_CHARACTERS",
     "check_workspace_root",
+    "is_public_routable_ip",
 ]
