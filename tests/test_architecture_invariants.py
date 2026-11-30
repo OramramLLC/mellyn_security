@@ -7,6 +7,11 @@ exception cannot outlive the code it excused and nothing new is admitted silentl
 from __future__ import annotations
 
 import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
@@ -340,11 +345,7 @@ class TestArchitectureInvariants(unittest.TestCase):
                 continue
             for call, name in module.calls():
                 if name in ("print", "builtins.print"):
-                    file_kw = next((k.value for k in call.keywords if k.arg == "file"), None)
-                    if rel == "mellyn/airlock/proxy.py":
-                        violations.append(module.at(call, "print() in the stdio proxy"))
-                    elif file_kw is None or module.qualify(file_kw) != "sys.stderr":
-                        violations.append(module.at(call, "print() without file=sys.stderr"))
+                    violations.append(module.at(call, f"print() in {rel}; write diagnostics to err_stream/sys.stderr"))
                 elif name in ("logging.StreamHandler", "StreamHandler"):
                     stream = (
                         call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "stream"), None)
@@ -469,6 +470,153 @@ class TestArchitectureInvariants(unittest.TestCase):
                         violations.append(module.at(call, f"{name}() must pass {', '.join(STRICT_JSON_HOOKS)}"))
         self.assertNoViolations(violations, "Strict JSON parser")
         self.assertGreaterEqual(strict_parses, 1)
+
+    # 7. Mock patch targets stay bound to modules that actually execute the patched symbol.
+    @staticmethod
+    def _runtime_loaded_names(module: _Module) -> set[str]:
+        """Collect `ast.Name(..., Load)` identifiers executed at runtime (skip annotations/__all__/TYPE_CHECKING)."""
+        loaded: set[str] = set()
+
+        def _visit(node: ast.AST) -> None:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                return
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+            ):
+                return
+            if isinstance(node, ast.If) and _dotted(node.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+                for stmt in node.orelse:
+                    _visit(stmt)
+                return
+            if isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    _visit(node.value)
+                return
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    _visit(dec)
+                for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                    _visit(default)
+                for stmt in node.body:
+                    _visit(stmt)
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                loaded.add(node.id)
+            for child in ast.iter_child_nodes(node):
+                _visit(child)
+
+        _visit(module.tree)
+        return loaded
+
+    def test_mock_patch_targets_are_referenced_in_their_target_module(self) -> None:
+        dotted_to_rel: dict[str, str] = {}
+        for rel in self.modules:
+            if rel.endswith("/__init__.py"):
+                pkg = rel[: -len("/__init__.py")].replace("/", ".")
+                dotted_to_rel[pkg] = rel
+            else:
+                mod = rel[: -len(".py")].replace("/", ".")
+                dotted_to_rel[mod] = rel
+
+        runtime_cache = {rel: self._runtime_loaded_names(mod) for rel, mod in self.modules.items()}
+        tests_dir = Path(__file__).resolve().parent
+        repo_root = tests_dir.parent
+        checked = 0
+        violations: list[str] = []
+
+        def _resolve_target(dotted_target: str) -> tuple[str, str] | None:
+            parts = dotted_target.split(".")
+            for cut in range(len(parts) - 1, 0, -1):
+                mod_name = ".".join(parts[:cut])
+                if mod_name in dotted_to_rel:
+                    return dotted_to_rel[mod_name], parts[cut]
+            return None
+
+        def _is_module_target(dotted_obj: str) -> bool:
+            if dotted_obj in dotted_to_rel:
+                return True
+            parent, _, _ = dotted_obj.rpartition(".")
+            return parent in dotted_to_rel and not dotted_to_rel[parent].endswith("/__init__.py")
+
+        for path in sorted(tests_dir.rglob("*.py")):
+            rel_test = path.relative_to(repo_root).as_posix()
+            test_mod = _Module(rel_test, ast.parse(path.read_text(encoding="utf-8"), filename=rel_test))
+            for call, name in test_mod.calls():
+                dotted_full: str | None = None
+                if name in ("patch", "mock.patch", "unittest.mock.patch") and call.args:
+                    arg0 = call.args[0]
+                    if (
+                        isinstance(arg0, ast.Constant)
+                        and isinstance(arg0.value, str)
+                        and arg0.value.startswith("mellyn.")
+                    ):
+                        dotted_full = arg0.value
+                elif (
+                    name in ("patch.object", "mock.patch.object", "unittest.mock.patch.object") and len(call.args) >= 2
+                ):
+                    obj_name = test_mod.qualify(call.args[0])
+                    attr_node = call.args[1]
+                    if (
+                        obj_name is not None
+                        and obj_name.startswith("mellyn.")
+                        and _is_module_target(obj_name)
+                        and isinstance(attr_node, ast.Constant)
+                        and isinstance(attr_node.value, str)
+                    ):
+                        dotted_full = f"{obj_name}.{attr_node.value}"
+
+                if dotted_full is None:
+                    continue
+                resolved = _resolve_target(dotted_full)
+                if resolved is None:
+                    continue
+                target_rel, attr = resolved
+                checked += 1
+                if attr not in runtime_cache[target_rel]:
+                    violations.append(
+                        f"{rel_test}:{call.lineno} - patch target '{dotted_full}' relies on '{attr}' inside "
+                        f"'{target_rel}', which does not reference '{attr}' at runtime"
+                    )
+
+        self.assertGreaterEqual(checked, 20, "expected at least 20 mellyn.* mock patches across tests/")
+        self.assertNoViolations(violations, "Stale or re-export-only mock.patch target")
+
+    # 8. Core stdlib-importable modules stay pydantic-free at import time.
+    def test_core_stdlib_modules_do_not_eagerly_import_pydantic(self) -> None:
+        stdlib_modules = ["mellyn.core"]
+        for path in sorted((PACKAGE / "core").glob("*.py")):
+            if path.name in ("__init__.py", "schemas.py"):
+                continue
+            stdlib_modules.append(f"mellyn.core.{path.stem}")
+        stdlib_modules.extend(["mellyn.egress.guards", "mellyn.scanner", "mellyn.audit"])
+
+        probe_code = "\n".join(
+            [
+                "import importlib, json, sys",
+                f"for mod in {stdlib_modules!r}:",
+                "    importlib.import_module(mod)",
+                "loaded = sorted(",
+                "    m for m in sys.modules if m == 'pydantic' or m.startswith(('pydantic.', 'pydantic_core'))",
+                ")",
+                "print(json.dumps(loaded))",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_path = Path(tmp) / "probe_stdlib_imports.py"
+            probe_path.write_text(probe_code + "\n", encoding="utf-8")
+            env = {"PYTHONPATH": str(SRC)}
+            if "SYSTEMROOT" in os.environ:
+                env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+            proc = subprocess.run(  # noqa: S603 - runs temporary stdlib import probe script in clean env
+                [sys.executable, str(probe_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        loaded = json.loads(proc.stdout.strip())
+        self.assertEqual(loaded, [], f"Stdlib-importable modules eagerly imported Pydantic: {loaded}")
 
 
 if __name__ == "__main__":
