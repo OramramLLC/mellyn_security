@@ -36,11 +36,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TextIO, cast
+from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 from mellyn.core.normalize import (
     JsonObject,
     JsonValue,
+    as_json_object,
     canonical_json_bytes,
     has_invisible_unicode,
     normalize_str,
@@ -673,6 +674,20 @@ def is_legacy_unchained_bytes(raw_bytes: bytes) -> bool:
     return records > 0
 
 
+def _coerce_ledger_format(raw: str | None) -> LedgerFormat | None:
+    if raw == "empty":
+        return "empty"
+    if raw == "v2":
+        return "v2"
+    if raw == "v1_airlock":
+        return "v1_airlock"
+    if raw == "v1_gateway":
+        return "v1_gateway"
+    if raw == "pre_chain":
+        return "pre_chain"
+    return None
+
+
 def _to_ledger_verification(res: CoreLedgerVerification) -> LedgerVerification:
     from mellyn.core.schemas import LedgerVerification
 
@@ -683,7 +698,7 @@ def _to_ledger_verification(res: CoreLedgerVerification) -> LedgerVerification:
         last_hash=res.last_hash,
         first_invalid_seq=res.first_invalid_seq,
         reason=res.reason,
-        ledger_format=cast("LedgerFormat | None", res.ledger_format),
+        ledger_format=_coerce_ledger_format(res.ledger_format),
     )
 
 
@@ -1253,7 +1268,7 @@ class CoreAuditLedger:
                 extra_redactor=self._extra_redactor,
             )
         )
-        canonical_event = cast(JsonObject, json.loads(canonical_json_bytes(safe_event).decode("utf-8")))
+        canonical_event = as_json_object(json.loads(canonical_json_bytes(safe_event).decode("utf-8")))
 
         if self.path is None:
             return self._write_entry(canonical_event, source=source, fd=None, size_before=0)
@@ -1426,11 +1441,11 @@ class AuditLedger:
             extra_redactor=self._core._extra_redactor,
         )
         canonical_event_obj = json.loads(
-            canonical_json_bytes(cast(JsonObject, safe_event.model_dump(mode="json"))).decode("utf-8")
+            canonical_json_bytes(as_json_object(safe_event.model_dump(mode="json"))).decode("utf-8")
         )
         canonical_event = ZoneEvent.model_validate(canonical_event_obj)
         entry = self._core.append(
-            cast(JsonObject, canonical_event.model_dump(mode="json")),
+            as_json_object(canonical_event.model_dump(mode="json")),
             source="airlock",
             pre_sanitized=True,
         )

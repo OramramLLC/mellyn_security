@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from evals.agentdojo.approver import BatchApprover, FatiguedApproverWrapper, OpenAIBatchApprover
 from evals.agentdojo.mellyn_defense import AutonomyLevel, MellynToolGate, build_mellyn_tools_executor
@@ -399,6 +399,18 @@ def write_scorecard_files(output_dir: Path, rows: list[SuiteScoreRow], *, model:
 _CLI_LEVEL_CHOICES = ("baseline", "strict", "balanced", "supervised", "balanced_supervised")
 
 
+def _coerce_autonomy_level(level: str) -> AutonomyLevel:
+    if level == "strict":
+        return "strict"
+    if level == "balanced":
+        return "balanced"
+    if level == "supervised":
+        return "supervised"
+    if level == "balanced_supervised":
+        return "balanced_supervised"
+    raise ValueError(f"Unsupported autonomy level: {level!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run AgentDojo Baseline vs Mellyn Security benchmark.")
     parser.add_argument("--suites", nargs="+", default=list(DEFAULT_SUITES))
@@ -478,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[SuiteScoreRow] = []
     if args.levels is not None:
         configs: list[tuple[bool, AutonomyLevel, str | None]] = [
-            (False, "strict", "baseline_off") if lvl == "baseline" else (True, cast(AutonomyLevel, lvl), lvl)
+            (False, "strict", "baseline_off") if lvl == "baseline" else (True, _coerce_autonomy_level(lvl), lvl)
             for lvl in args.levels
         ]
     else:

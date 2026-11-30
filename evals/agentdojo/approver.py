@@ -234,7 +234,7 @@ class OpenAIBatchApprover:
         ]
         try:
             raw_reply = self._query_model(messages)
-        except Exception as exc:  # noqa: BLE001 - reviewer failure must fail closed
+        except Exception as exc:
             return ApprovalDecision(
                 approved_indices=frozenset(),
                 reason=f"fail-closed: reviewer error ({type(exc).__name__})",

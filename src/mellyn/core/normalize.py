@@ -222,3 +222,63 @@ def exact_json_bytes(obj: JsonValue) -> bytes:
 def sha256_exact(obj: JsonValue) -> str:
     """Return the lowercase hex SHA-256 digest of `exact_json_bytes(obj)`."""
     return hashlib.sha256(exact_json_bytes(obj)).hexdigest()
+
+
+def _to_json_value(raw: object) -> JsonValue:
+    """Iteratively validate and copy an untyped JSON-compatible tree into typed `JsonValue`."""
+    if raw is None or isinstance(raw, bool | int | float | str):
+        return raw
+
+    if isinstance(raw, list):
+        root_list: list[JsonValue] = []
+        work: list[tuple[list[JsonValue] | None, JsonObject | None, str | None, object]] = [
+            (root_list, None, None, item) for item in reversed(raw)
+        ]
+        root: JsonValue = root_list
+    elif isinstance(raw, dict):
+        root_dict: JsonObject = {}
+        work = []
+        for raw_key, raw_val in reversed(list(raw.items())):
+            if not isinstance(raw_key, str):
+                raise TypeError(f"JSON object keys must be strings, got {type(raw_key).__name__}.")
+            work.append((None, root_dict, raw_key, raw_val))
+        root = root_dict
+    else:
+        raise TypeError(f"Unsupported non-JSON value type: {type(raw).__name__}")
+
+    while work:
+        dest_list, dest_dict, key, node = work.pop()
+        converted: JsonValue
+        if node is None or isinstance(node, bool | int | float | str):
+            converted = node
+        elif isinstance(node, list):
+            child_list: list[JsonValue] = []
+            converted = child_list
+            for item in reversed(node):
+                work.append((child_list, None, None, item))
+        elif isinstance(node, dict):
+            child_dict: JsonObject = {}
+            converted = child_dict
+            for raw_key, raw_val in reversed(list(node.items())):
+                if not isinstance(raw_key, str):
+                    raise TypeError(f"JSON object keys must be strings, got {type(raw_key).__name__}.")
+                work.append((None, child_dict, raw_key, raw_val))
+        else:
+            raise TypeError(f"Unsupported non-JSON value type: {type(node).__name__}")
+
+        if dest_list is not None:
+            dest_list.append(converted)
+        elif dest_dict is not None and key is not None:
+            dest_dict[key] = converted
+
+    return root
+
+
+def as_json_object(obj: object) -> JsonObject:
+    """Validate and copy an untyped mapping into a strictly typed `JsonObject` without `typing.cast`."""
+    if not isinstance(obj, dict):
+        raise TypeError(f"Expected JSON object (dict), got {type(obj).__name__}.")
+    result = _to_json_value(obj)
+    if not isinstance(result, dict):
+        raise TypeError(f"Expected JSON object (dict), got {type(result).__name__}.")
+    return result

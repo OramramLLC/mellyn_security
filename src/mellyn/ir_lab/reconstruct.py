@@ -13,7 +13,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -201,7 +201,7 @@ def _parse_airlock_record(seq: int, ev_raw: dict[str, Any]) -> _ParsedRecord:
         sid = "default"
     mode_raw = ev.metadata.get("enforcement_mode")
     enf_mode: Literal["enforce", "observe"] | None = (
-        cast(Literal["enforce", "observe"], mode_raw) if mode_raw in ("enforce", "observe") else None
+        "enforce" if mode_raw == "enforce" else "observe" if mode_raw == "observe" else None
     )
     trig = ev.metadata.get("trigger_event_id")
     return _ParsedRecord(
@@ -262,7 +262,7 @@ def _parse_gateway_record(seq: int, source: LedgerSource, ev_raw: dict[str, Any]
     policy_id = ev_raw.get("policy_id")
     mode_raw = ev_raw.get("enforcement_mode")
     enf_mode: Literal["enforce", "observe"] | None = (
-        cast(Literal["enforce", "observe"], mode_raw) if mode_raw in ("enforce", "observe") else None
+        "enforce" if mode_raw == "enforce" else "observe" if mode_raw == "observe" else None
     )
     severity, verdict_allow, is_observed = _gateway_decision_mapping(decision, enf_mode)
 
@@ -319,7 +319,15 @@ def _parse_verified_records(raw_bytes: bytes) -> list[_ParsedRecord]:
             raise ValueError("Verified ledger line is not a JSON object.")
         seq = int(obj["seq"])
         if obj.get("schema_version") == 2:
-            source = cast(LedgerSource, obj["source"])
+            raw_source = obj.get("source")
+            if raw_source == "airlock":
+                source: LedgerSource = "airlock"
+            elif raw_source == "gateway":
+                source = "gateway"
+            elif raw_source == "authorizer":
+                source = "authorizer"
+            else:
+                raise ValueError(f"Unsupported ledger source: {raw_source!r}")
             event_obj = obj["event"]
             if not isinstance(event_obj, dict):
                 raise ValueError("Verified v2 event must be a JSON object.")

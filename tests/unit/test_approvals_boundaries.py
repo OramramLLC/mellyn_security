@@ -496,7 +496,7 @@ class TestServerConstructionAndRedirects(unittest.TestCase):
 
     def test_approval_opener_refuses_redirects_and_ignores_env_proxies(self) -> None:
         class Redirecting(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802 - stdlib name
+            def do_GET(self) -> None:
                 if self.path == "/ok":
                     self.send_response(200)
                     self.send_header("Content-Length", "2")
@@ -508,7 +508,7 @@ class TestServerConstructionAndRedirects(unittest.TestCase):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
         server = HTTPServer(("127.0.0.1", 0), Redirecting)

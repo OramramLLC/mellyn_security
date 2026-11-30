@@ -498,7 +498,7 @@ class TestBenchAndTimeouts(unittest.TestCase):
             with self.subTest(pin_timeout=bad), self.assertRaises(ValueError):
                 asyncio.run(inspect_mcp_server(["x"], timeout_seconds=bad))
 
-        res = subprocess.run(  # noqa: S603 - explicit argv, no shell
+        res = subprocess.run(
             [
                 sys.executable,
                 "-m",

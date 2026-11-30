@@ -184,7 +184,7 @@ class _MockOAuthMcpHarness:
             def _header_map(self) -> dict[str, str]:
                 return {k.lower(): v for k, v in self.headers.items()}
 
-            def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler dispatch
+            def do_GET(self) -> None:
                 path = urllib.parse.urlparse(self.path).path
                 if path in ("/.well-known/oauth-protected-resource/mcp", "/custom-prm.json"):
                     with state.lock:
@@ -242,7 +242,7 @@ class _MockOAuthMcpHarness:
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown_path"})
 
-            def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler dispatch
+            def do_DELETE(self) -> None:
                 path = urllib.parse.urlparse(self.path).path
                 if path != "/mcp":
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown_path"})
@@ -251,7 +251,7 @@ class _MockOAuthMcpHarness:
                     state.delete_headers.append(self._header_map())
                 self._send_bytes(HTTPStatus.NO_CONTENT, b"", content_type="text/plain")
 
-            def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler dispatch
+            def do_POST(self) -> None:
                 path = urllib.parse.urlparse(self.path).path
                 body = self._read_body()
                 if path == "/auth/token":
@@ -495,7 +495,7 @@ class _MockOAuthMcpHarness:
         target = f"{cb_url}{sep}{urllib.parse.urlencode({'code': code_val, 'state': state_val})}"
         opener = build_safe_opener(bypass_ambient_proxy=True, allow_loopback_http=True)
         try:
-            with opener.open(target, timeout=5.0):  # noqa: S310 - local test callback URL
+            with opener.open(target, timeout=5.0):
                 return
         except urllib.error.HTTPError as exc:
             exc.close()

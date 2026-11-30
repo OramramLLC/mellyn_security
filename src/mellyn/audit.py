@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO, Any, TextIO, cast
+from typing import Any, Protocol, TextIO
 
 from mellyn.core.audit import (
     GENESIS_PREV_HASH as _CORE_GENESIS_PREV_HASH,
@@ -150,6 +150,21 @@ def _is_legacy_unchained_log(path: Path) -> bool:
         return False
 
 
+class LedgerHandle(Protocol):
+    """Structural interface for audit ledger handles (satisfied by `_LedgerHandle` and `IO[str]`)."""
+
+    @property
+    def closed(self) -> bool: ...
+
+    def flush(self) -> None: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> LedgerHandle: ...
+
+    def __exit__(self, *_exc: object) -> object: ...
+
+
 class _LedgerHandle:
     """File-like close/context-manager handle returned by `AuditLogger.open_chained()`."""
 
@@ -220,6 +235,10 @@ def _gateway_event_payload(event: AuditEvent) -> dict[str, Any]:
     }
 
 
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _audit_event_from_core(
     *,
     seq: int,
@@ -232,15 +251,15 @@ def _audit_event_from_core(
         timestamp=str(ev["timestamp"]),
         session_id=str(ev["session_id"]),
         tool_name=str(ev["tool_name"]),
-        mcp_server=cast(str | None, ev.get("mcp_server")),
+        mcp_server=_opt_str(ev.get("mcp_server")),
         decision=str(ev["decision"]),
         risk_tier=str(ev["risk_tier"]),
         tainted=bool(ev["tainted"]),
         taint_sources=[str(item) for item in ev.get("taint_sources", ())],
         args_sha256=str(ev["args_sha256"]),
         reasons=[str(item) for item in ev.get("reasons", ())],
-        policy_id=cast(str | None, ev.get("policy_id")),
-        grant_id=cast(str | None, ev.get("grant_id")),
+        policy_id=_opt_str(ev.get("policy_id")),
+        grant_id=_opt_str(ev.get("grant_id")),
         event_type=str(ev.get("event_type", "authorization")),
         taint_count=int(ev.get("taint_count", 0)),
         seq=seq,
@@ -301,7 +320,7 @@ class AuditLogger:
         enforcement_mode: str = "enforce",
         anchor: LedgerAnchor | None = None,
         source: str = "gateway",
-    ) -> tuple[AuditLogger, IO[str]]:
+    ) -> tuple[AuditLogger, LedgerHandle]:
         """
         Verify any existing ledger at `path` fail-closed (rotating unchained or v1 logs aside), then open for
         locked `fsync` appends (`0o600` on POSIX, `schema_version = 2`).
@@ -353,7 +372,7 @@ class AuditLogger:
             source=source,
             _core=core,
         )
-        return logger, cast(IO[str], _LedgerHandle(core))
+        return logger, _LedgerHandle(core)
 
     @property
     def events(self) -> tuple[AuditEvent, ...]:

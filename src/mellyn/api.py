@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from mellyn.audit import AuditLogger
+from mellyn.audit import AuditLogger, LedgerHandle
 from mellyn.authorizer import MAX_GRANT_TTL_SECONDS, MAX_GRANT_USES, Authorizer, SessionLimitError
 from mellyn.core.strict_input import StrictJsonError, parse_content_length, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
@@ -171,7 +171,7 @@ def create_app(
     state_store: AuthorizerStateStore | None = None,
     *,
     owned_files: Sequence[OwnedFile] = (),
-    _owned_sink: IO[str] | None = None,
+    _owned_sink: IO[str] | LedgerHandle | None = None,
     _owned_state_store: AuthorizerStateStore | None = None,
 ) -> FastAPI:
     """
@@ -345,7 +345,7 @@ def create_app_from_env() -> FastAPI:
 
     audit_path_raw = os.environ.get("MELLYN_AUDIT_LOG_PATH", "").strip()
     audit_logger: AuditLogger | None = None
-    sink: IO[str] | None = None
+    sink: IO[str] | LedgerHandle | None = None
     state_store: SqliteStateStore | None = None
     if audit_path_raw:
         audit_logger, sink = AuditLogger.open_chained(

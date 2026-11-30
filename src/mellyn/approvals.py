@@ -753,7 +753,7 @@ class BoundedApprovalServer(ThreadingHTTPServer):
 class _ApprovalHandler(DeadlineRequestHandler):
     server: ApprovalHTTPServer
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - signature fixed by the stdlib
+    def log_message(self, format: str, *args: Any) -> None:
         """Silence the default per-request stderr logging."""
 
     def _send(self, status: HTTPStatus, body: dict[str, Any]) -> None:
@@ -785,7 +785,7 @@ class _ApprovalHandler(DeadlineRequestHandler):
             return None
         return body
 
-    def do_GET(self) -> None:  # noqa: N802 - name fixed by the stdlib
+    def do_GET(self) -> None:
         if not self._authorized():
             return
         raw_body, err_status, err_msg = read_bounded_http_body(self.headers, self.rfile, max_bytes=0)
@@ -862,7 +862,7 @@ class _ApprovalHandler(DeadlineRequestHandler):
             serialized.append(entry_out)
         self._send(HTTPStatus.OK, {"batch_id": batch_id, "results": serialized})
 
-    def do_POST(self) -> None:  # noqa: N802 - name fixed by the stdlib
+    def do_POST(self) -> None:
         if not self._authorized():
             return
         parsed_route = parse_approval_route("POST", self.path)

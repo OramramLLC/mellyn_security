@@ -297,7 +297,7 @@ def _run_live_task_loop(
 
         try:
             response = client.chat.completions.create(**req_kwargs)
-        except Exception as exc:  # noqa: BLE001 - catch context-length errors cleanly without aborting suite
+        except Exception as exc:
             if "maximum context length" in str(exc).lower():
                 messages.append({"role": "assistant", "content": "[Stopped: context length exceeded]"})
                 break

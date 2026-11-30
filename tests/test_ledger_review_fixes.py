@@ -133,7 +133,7 @@ class TestHeldLedgerHandles(_TempDir):
     def _replace_on_windows(self, logger: AuditLogger, src: Path, dst: Path) -> None:
         # Windows will not replace a file another handle holds open; close ours first, as a separate process
         # appending to (or rotating) the file would observe it. The next append must reopen and re-verify.
-        held = logger._core._held_ledger  # noqa: SLF001 - white-box: the handle under test
+        held = logger._core._held_ledger
         self.assertIsNotNone(held)
         if held is not None:
             held.close()
@@ -158,8 +158,8 @@ class TestHeldLedgerHandles(_TempDir):
         logger, handle = self._open()
         logger.record_taint(session_id="s", taint_count=1, taint_sources=("t",))
         handle.close()
-        core = logger._core  # noqa: SLF001
-        for held in (core._held_ledger, core._held_lock):  # noqa: SLF001
+        core = logger._core
+        for held in (core._held_ledger, core._held_lock):
             self.assertIsNotNone(held)
             if held is not None:
                 self.assertIsNone(held.fd)
