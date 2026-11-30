@@ -88,6 +88,7 @@ JSON_WIRE_MODULES = frozenset(
         "mellyn/oauth_client.py",
         "mellyn/oauth_flows.py",
         "mellyn/safe_http.py",
+        "mellyn/stdio_downstream.py",
     }
 )
 # (rel_path, function) that parse bytes Mellyn wrote or the operator owns, never a peer's wire bytes.

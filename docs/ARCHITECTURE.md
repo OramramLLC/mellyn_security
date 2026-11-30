@@ -117,6 +117,8 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │       ├── credentials.py
 │       ├── egress_proxy.py
 │       ├── gateway_config.py
+│       ├── gateway_protocol.py
+│       ├── gateway_router.py
 │       ├── http_downstream.py
 │       ├── init_cmd.py
 │       ├── legacy_env.py
@@ -130,6 +132,7 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │       ├── safe_http.py
 │       ├── scanner.py
 │       ├── state_store.py
+│       ├── stdio_downstream.py
 │       ├── unified_config.py
 │       ├── airlock/
 │       │   ├── __init__.py
