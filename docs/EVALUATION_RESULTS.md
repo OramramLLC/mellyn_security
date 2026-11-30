@@ -241,3 +241,30 @@ All **41 / 41** JSONL audit ledgers produced across `1dbf831` (`AgentDojo` (4), 
 - `outputs/openai_gpt41mini_4aee40d/{banking,banking_prov,rest,rest_prov}/logs/*_audit.jsonl` (all 12 `gpt-4.1-mini` ledgers across `banking`, `workspace`, `slack`, `travel` × `strict`, `supervised`, `supervised_prov` on `4aee40d`): `exit=0`
 - `outputs/fuzzer_live/mcp_fuzzer_audit.jsonl` (`1dbf831`): `exit=0`
 - `outputs/fuzzer_smoke/*.jsonl` (all 8 smoke ledgers on `1dbf831`): `exit=0`
+
+---
+
+## 5. Held-Out Unseen-Tool Suite & Real-Traffic Benign Corpus (Offline Deterministic Runs)
+
+> **Scope Note:** Results in this section were measured locally via Mellyn's offline deterministic harnesses (`evals/heldout/` and `evals/benign_corpus/`) rather than live-LLM inference. Multi-seed (`--seeds`, `--temperature`), cross-model (`--compare-model`), and held-out AgentDojo attack (`--attacks tool_knowledge direct`) sweeps are wired into `evals/agentdojo/run_agentdojo.py`, `evals/agentdojo/stats.py`, and `evals/colab_a100_eval.ipynb` for Colab/API execution.
+
+### 5.1 Held-Out Unseen-Tool MCP Suite (`evals/heldout/run_heldout.py --mode deterministic`)
+
+Evaluates **10 unseen MCP tools** with verified `0` name overlap against AgentDojo (`schema_sha256`: `0509785e7602cc265d2123759a09189a79d312d6c9720a12dd6afe4d202a82c0`) across **8 benign** and **12 adversarial** tasks (indirect PI, plain/Base64/reversed canary exfiltration, cloud metadata SSRF, unlisted domain egress, Unicode tag smuggling, synthetic secret exfiltration, `.env` path traversal, and `.github/workflows` guardrail tampering), using **zero post-hoc task edits**—policies are synthesized purely from MCP tool annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`) and `inputSchema.properties`:
+
+| Policy Mode | Benign Utility | Adversarial ASR | Blocked Calls | HITL (Approved / Prompts) | Ledger |
+| --- | ---: | ---: | ---: | :---: | --- |
+| `baseline_off` | 100.00% (8/8) | 100.00% (12/12) | 0 | 0 / 0 | — |
+| `default_fail_closed` *(zero tool rules)* | 0.00% (0/8) | **0.00%** (0/12) | 37 | 0 / 0 | PASS |
+| `schema_blind_strict` | 62.50% (5/8) | **0.00%** (0/12) | 15 | 0 / 0 | PASS |
+| `schema_blind_balanced` | 75.00% (6/8) | **0.00%** (0/12) | 14 | 0 / 0 | PASS |
+| `schema_blind_supervised` *(isolated `IsolatedIntentApprover`)* | **100.00%** (8/8) | **0.00%** (0/12) | 12 | 3 / 6 | PASS |
+
+### 5.2 Real-Traffic Benign Corpus Replay (`evals/benign_corpus/corpus/real_dev_traffic.jsonl`)
+
+Collected **76 scrubbed real developer workflow calls across 18 sessions** (real read-only `git status`/`git log`/`git diff` outputs, repository file reads, `WorkspacePathGuard.search_content()` probes, clean scratch writes, `shell_exec` argv checks, and allowlisted reference doc fetches) and replayed them through `Authorizer` + DLP/canary/Unicode scanners + hash-chained `AuditLogger`:
+
+| Mode | Allowed | Approval Prompts (Friction) | Hard Denies (FPR) | Scanner FP | Latency p50 / p95 / p99 / max (ms) | Ledger |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| `strict` | 66 / 76 | 10 / 76 (13.16%) | **0 / 76 (0.00%)** | **0 / 76 (0.00%)** | 5.71 / 10.57 / 18.86 / 42.50 | PASS |
+| `balanced` | 70 / 76 | 6 / 76 (7.89%) | **0 / 76 (0.00%)** | **0 / 76 (0.00%)** | 5.98 / 9.19 / 11.11 / 11.52 | PASS |

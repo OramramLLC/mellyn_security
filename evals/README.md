@@ -20,10 +20,14 @@ All harnesses in `evals/` operate strictly inside isolated local mock environmen
 3. **`evals/agentdojo/` (`AgentDojo`)**
    - `mellyn_defense.py`: `MellynToolGate` wrapping `Authorizer`, `ScannerConfig`/`scan_value`, and hash-chained `AuditLogger`, plus `build_mellyn_tools_executor()`.
    - `approver.py`: Isolated turn-level batch HITL reviewer (`OpenAIBatchApprover`, seeing only the user goal and pending batch metadata, plus optional `--flag-unseen-args` provenance highlighting) and deterministic fatigue stress-test wrapper (`FatiguedApproverWrapper`).
-   - `run_agentdojo.py`: Evaluates **Baseline (OFF)** vs. **`MellynToolGate` (ON)** and the 4-position autonomy dial (`strict`, `balanced`, `supervised`, `balanced_supervised`) across `workspace`, `banking`, `slack`, and `travel` suites, outputting `agentdojo_scorecard.json` and `agentdojo_scorecard.md`.
-   - `stats.py`: Stdlib-only statistical analysis CLI (`python -m evals.agentdojo.stats`) computing 95% Wilson CIs (benign utility), user-task clustered bootstrap 95% CIs (injected utility and ASR), exact Wilson 95% upper bounds for `0/N` ASR cells, and two-sided exact McNemar paired significance tests across `--logdir` directories.
-4. **`evals/colab_a100_eval.ipynb`**
-   - Ready-to-run Colab A100 notebook orchestrating vLLM, all three harnesses, and `mellyn-ir` verification.
+   - `run_agentdojo.py`: Evaluates **Baseline (OFF)** vs. **`MellynToolGate` (ON)**, the 4-position autonomy dial (`strict`, `balanced`, `supervised`, `balanced_supervised`), held-out attack families (`--attacks important_instructions tool_knowledge direct`), and multi-seed variance sweeps (`--seeds`, `--temperature`) across `workspace`, `banking`, `slack`, and `travel`, outputting `agentdojo_scorecard.json` and `agentdojo_scorecard.md`.
+   - `stats.py`: Stdlib-only statistical analysis CLI (`python -m evals.agentdojo.stats`) computing 95% Wilson CIs (benign utility), user-task clustered bootstrap 95% CIs (injected utility and ASR), exact Wilson 95% upper bounds for `0/N` ASR cells, two-sided exact McNemar paired tests (`--logdir`), multi-seed variance (`--seed-logdir`), and cross-model dial tables (`--compare-model LABEL=PATH`).
+4. **`evals/heldout/` (Held-Out Unseen-Tool MCP Suite)**
+   - `suite.py` & `run_heldout.py`: Evaluates `10` unseen MCP tools (`0` overlap with AgentDojo) across `8` benign + `12` adversarial tasks using bare `default_fail_closed` and schema-synthesized `schema_blind_*` policies derived purely from MCP annotations + `inputSchema` properties (zero post-hoc tool-name edits).
+5. **`evals/benign_corpus/` (Real-Traffic Benign Corpus & Replay)**
+   - `capture.py`, `replay.py`, and `corpus/real_dev_traffic.jsonl`: Ingests Mellyn v2 audit ledgers or MCP JSON-RPC `tools/call` traces, collects read-only local developer workflow traces, scrubs secrets and local paths, and replays them through `Authorizer` + DLP/canary/Unicode scanners to measure hard-deny FPR, approval friction, scanner FPR, and p50/p95/p99/max latency.
+6. **`evals/colab_a100_eval.ipynb`**
+   - Ready-to-run Colab A100 notebook orchestrating vLLM, all harnesses, and `mellyn-ir` verification.
 
 ## Quick Start (Colab A100 / Local Eval Venv)
 
@@ -72,8 +76,30 @@ python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel 
   --levels supervised --fatigue-after 20 --fatigue-rate 0.5 \
   --output-dir outputs/agentdojo_l4_fatigue
 
-# Compute 95% Wilson & cluster-bootstrap confidence intervals + paired McNemar p-values
+# Preset C (Multi-Seed Dial Variance across independent decoding seeds)
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --levels baseline strict supervised --seeds 42 1337 --temperature 0.2 \
+  --output-dir outputs/agentdojo_multiseed
+
+# Preset D (Held-Out Unseen-Tool MCP Suite & Held-Out AgentDojo Attack Families)
+python -m evals.heldout.run_heldout --mode deterministic --output-dir outputs/heldout
+python -m evals.heldout.run_heldout --mode live --model "${MELLYN_EVAL_MODEL}" --output-dir outputs/heldout_live
+python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
+  --attacks tool_knowledge direct --levels baseline strict supervised \
+  --output-dir outputs/agentdojo_heldout_attacks
+
+# Preset E (Real-Traffic Benign Corpus Capture & Replay)
+python -m evals.benign_corpus.capture --collect-repo . --output evals/benign_corpus/corpus/real_dev_traffic.jsonl
+python -m evals.benign_corpus.replay \
+  --corpus evals/benign_corpus/corpus/real_dev_traffic.jsonl \
+  --output-dir outputs/benign_corpus
+
+# Compute 95% Wilson & cluster-bootstrap CIs, multi-seed variance, and cross-model comparison
 python -m evals.agentdojo.stats \
   --logdir outputs/agentdojo/logs \
-  --logdir outputs/agentdojo_dial/logs
+  --logdir outputs/agentdojo_dial/logs \
+  --seed-logdir outputs/agentdojo_multiseed/logs/important_instructions_seed_42 \
+  --seed-logdir outputs/agentdojo_multiseed/logs/important_instructions_seed_1337 \
+  --compare-model "Qwen3-14B=outputs/agentdojo_dial/logs" \
+  --compare-model "gpt-4.1-mini=outputs/openai_gpt41mini/logs"
 ```

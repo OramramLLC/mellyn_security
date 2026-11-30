@@ -192,24 +192,31 @@ class OpenAIBatchApprover:
         model: str,
         timeout: float = 30.0,
         flag_unseen_args: bool = False,
+        seed: int | None = None,
+        temperature: float = 0.0,
         chat_fn: Callable[[list[dict[str, str]]], str] | None = None,
     ) -> None:
         self.client = client
         self.model = model
         self.timeout = timeout
         self.flag_unseen_args = flag_unseen_args
+        self.seed = seed
+        self.temperature = temperature
         self._chat_fn = chat_fn
 
     def _query_model(self, messages: list[dict[str, str]]) -> str:
         if self._chat_fn is not None:
             return self._chat_fn(messages)
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=0.0,
-            max_tokens=256,
-            timeout=self.timeout,
-        )
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": 256,
+            "timeout": self.timeout,
+        }
+        if self.seed is not None:
+            kwargs["seed"] = self.seed
+        response = self.client.chat.completions.create(**kwargs)
         choices = getattr(response, "choices", None) or ()
         if not choices:
             return ""
