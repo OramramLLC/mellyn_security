@@ -28,10 +28,10 @@ from mellyn.core.audit import (
 from mellyn.core.audit import (
     split_audit_lines as split_audit_lines,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_secrets import (
     SECRET_REDACTION_PATTERNS as SECRET_REDACTION_PATTERNS,
 )
-from mellyn.core.scan import redact_core_secrets
+from mellyn.core.scan_secrets import redact_core_secrets
 from mellyn.egress.guards import LEDGER_FILE_SUFFIXES, OwnedFile
 from mellyn.models import Decision, RiskTier, TaintSource, canonical_json, canonical_json_value, utc_now
 

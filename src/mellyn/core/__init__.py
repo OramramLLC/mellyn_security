@@ -19,11 +19,11 @@ from mellyn.core.normalize import (
     sha256_exact,
     strip_invisible,
 )
-from mellyn.core.scan import (
+from mellyn.core.scan_canary import (
     canary_present,
     redact_canary_in_text,
-    redact_core_secrets,
 )
+from mellyn.core.scan_secrets import redact_core_secrets
 
 _AUDIT_EXPORTS = frozenset(
     {

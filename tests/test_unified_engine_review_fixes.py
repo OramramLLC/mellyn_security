@@ -280,19 +280,20 @@ class TestUnifiedScannerSingleImplementation(unittest.TestCase):
             self.assertIs(core_audit.canary_present_in_json, core_scan.canary_present_in_json)
             self.assertIs(core_audit.redact_core_secrets, core_scan.redact_core_secrets)
 
+        expected_defining_files = {
+            r"^KNOWN_SECRET_RULES\s*(?::|=)": ["src/mellyn/core/scan_secrets.py"],
+            r"^_ENCODED_SECRET_DECODERS\s*(?::|=)": ["src/mellyn/core/scan_text.py"],
+            r"^def _canary_signature\b": ["src/mellyn/core/scan_canary.py"],
+            r"^def _iter_json_strings\b": ["src/mellyn/core/scan_canary.py"],
+        }
         src_files = sorted((REPO_ROOT / "src" / "mellyn").rglob("*.py"))
-        for symbol_pat in (
-            r"^KNOWN_SECRET_RULES\s*(?::|=)",
-            r"^_ENCODED_SECRET_DECODERS\s*(?::|=)",
-            r"^def _canary_signature\b",
-            r"^def _iter_json_strings\b",
-        ):
+        for symbol_pat, expected_files in expected_defining_files.items():
             defining = [
                 p.relative_to(REPO_ROOT).as_posix()
                 for p in src_files
                 if re.search(symbol_pat, p.read_text(encoding="utf-8"), re.M)
             ]
-            self.assertEqual(defining, ["src/mellyn/core/scan.py"], symbol_pat)
+            self.assertEqual(defining, expected_files, symbol_pat)
 
         removed_1 = "CORE_" + "SECRET_PATTERNS"
         removed_2 = "KNOWN_SECRET_" + "RULE_PATTERNS"
