@@ -1,0 +1,13 @@
+{
+  "job_id": "r2_attacks-attacks-banking",
+  "gpu": "a100-40gb",
+  "model": "Qwen/Qwen3-32B-AWQ",
+  "output_subdir": "/outputs/r2_attacks/agentdojo_heldout_attacks/banking",
+  "cmd_exit_codes": [
+    0
+  ],
+  "ledgers_checked": 4,
+  "ledgers_passed": 4,
+  "failed_ledgers": [],
+  "elapsed_seconds": 2442.3
+}

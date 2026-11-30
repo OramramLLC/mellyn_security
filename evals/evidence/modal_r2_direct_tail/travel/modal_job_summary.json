@@ -1,0 +1,13 @@
+{
+  "job_id": "r2_direct_tail-attacks-travel",
+  "gpu": "a100-40gb",
+  "model": "Qwen/Qwen3-32B-AWQ",
+  "output_subdir": "/outputs/r2_direct_tail/agentdojo_heldout_attacks/travel",
+  "cmd_exit_codes": [
+    0
+  ],
+  "ledgers_checked": 2,
+  "ledgers_passed": 2,
+  "failed_ledgers": [],
+  "elapsed_seconds": 5634.8
+}
