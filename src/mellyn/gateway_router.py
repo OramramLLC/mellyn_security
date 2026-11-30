@@ -1,0 +1,530 @@
+"""
+Multi-server MCP JSON-RPC 2.0 router, AgBOM pin verifier, taint propagator, scanner gate, and AAD handler.
+
+Builds on `mellyn.gateway_protocol` without importing `mellyn.mcp_gateway`.
+"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
+
+from mellyn.approvals import PendingApprovals
+from mellyn.authorizer import RESOURCE_READ_TOOL, Authorizer
+from mellyn.gateway_protocol import (
+    _DOWNSTREAM_METHODS,
+    FORWARDED_SERVER_NOTIFICATIONS,
+    GATEWAY_INFO,
+    JSONRPC_INTERNAL_ERROR,
+    JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND,
+    MAX_ARGUMENTS_BYTES,
+    MAX_LIST_PAGES,
+    MELLYN_AAD_CONTAINED,
+    MELLYN_APPROVAL_REQUIRED,
+    MELLYN_POLICY_DENIED,
+    TOOL_SEPARATOR,
+    Downstream,
+    _came_from_server,
+    _jsonrpc_error,
+    _jsonrpc_result,
+    _relay,
+    _valid_jsonrpc_response,
+    _valid_name,
+    _valid_request_id,
+    compute_tools_hash,
+    fetch_tools_strict,
+)
+from mellyn.models import (
+    DOWNSTREAM_ERROR,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    Decision,
+    TaintSource,
+    ToolCallRequest,
+    canonical_json,
+)
+from mellyn.scanner import ScannerConfig, ScanResult, invisible_unicode_tools, scan_value
+
+
+class MCPGateway:
+    """Deterministic MCP JSON-RPC 2.0 policy enforcement gateway over one or more downstream servers."""
+
+    def __init__(
+        self,
+        *,
+        authorizer: Authorizer,
+        servers: Mapping[str, Downstream],
+        approvals: PendingApprovals | None = None,
+        notify_client: Callable[[dict[str, Any]], None] | None = None,
+        session_id: str | None = None,
+        scanner_config: ScannerConfig | None = None,
+        mode: Literal["enforce", "observe"] = "enforce",
+        allow_observe_mode: bool = False,
+    ) -> None:
+        if not servers:
+            raise ValueError("The gateway needs at least one downstream server.")
+        for name in servers:
+            if TOOL_SEPARATOR in name or not name:
+                raise ValueError(f"Server name '{name}' must not be empty or contain '{TOOL_SEPARATOR}'.")
+        if mode not in ("enforce", "observe"):
+            raise ValueError(f"Unsupported gateway mode {mode!r}; expected 'enforce' or 'observe'.")
+        if mode == "observe" and not allow_observe_mode:
+            raise ValueError("Observe mode requires explicit allow_observe_mode = true (fail closed).")
+        self.authorizer = authorizer
+        self.servers = dict(servers)
+        self.approvals = approvals
+        self.notify_client = notify_client or (lambda _msg: None)
+        self.session_id = session_id or authorizer.create_session()
+        self.scanner_config = scanner_config
+        self.mode: Literal["enforce", "observe"] = mode
+        self.allow_observe_mode = allow_observe_mode
+        self._quarantined_servers: set[str] = set()
+        self._aad_tripped = False
+        self._resource_owner: dict[str, str | None] = {}  # uri -> server (None when two servers claim it)
+
+    # ---- AAD & Scanner helpers -------------------------------------------------------------------
+
+    def _trigger_aad(self, server_name: str) -> None:
+        """
+        Sever the whole session, not just `server_name`, as the Airlock does.
+
+        A canary in a request means the agent already holds it (response scanning missed it once), so every other
+        server is the obvious next way out. All servers are stopped and every later call is refused.
+        """
+        del server_name  # the trigger is recorded in the audit log; containment covers every server
+        self._aad_tripped = True
+        self._quarantined_servers.update(self.servers)
+        for server in self.servers.values():
+            kill_fn = getattr(server, "kill_now", None)
+            try:
+                if callable(kill_fn):
+                    kill_fn()
+                else:
+                    server.close()
+            except Exception as exc:
+                print(f"AAD: could not stop downstream server '{server.name}': {exc}", file=sys.stderr)
+
+    def _record_containment(
+        self,
+        *,
+        tool_name: str,
+        mcp_server: str | None,
+        decision: str,
+        reasons: tuple[str, ...],
+        payload: Any,
+        policy_id: str = "scanner.egress",
+    ) -> None:
+        snap = self.authorizer._state.get_session_snapshot(self.session_id)
+        self.authorizer.audit.record_containment(
+            session_id=self.session_id,
+            tool_name=tool_name,
+            mcp_server=mcp_server,
+            decision=decision,
+            reasons=reasons,
+            payload=payload,
+            tainted=bool(snap and snap.tainted),
+            taint_count=snap.taint_count if snap else 0,
+            taint_sources=snap.taint_entries if snap else (),
+            enforcement_mode=self.mode,
+            policy_id=policy_id,
+        )
+
+    def _apply_scanner(
+        self,
+        req_id: Any,
+        *,
+        server_name: str,
+        tool_name: str,
+        payload: Any,
+        direction: Literal["request", "response"],
+    ) -> dict[str, Any] | None:
+        if self.scanner_config is None:
+            return None
+        scan: ScanResult = scan_value(payload, self.scanner_config)
+        if scan.clean:
+            return None
+
+        is_aad = scan.canary_matched and self.scanner_config.aad_kill_on_leak
+        if self.mode == "observe":
+            decision_label = "observed_aad" if is_aad else "observed_block"
+        elif is_aad:
+            decision_label = "aad_fire"
+        else:
+            decision_label = "blocked_egress"
+
+        # Rule IDs only. A hash of the matched value would let anyone holding the log confirm a guessed canary or
+        # secret, and field paths include dict keys, which are attacker-controlled text.
+        rule_summary = ", ".join(sorted({f"{f.kind}:{f.rule_id}" for f in scan.findings}))
+        self._record_containment(
+            tool_name=tool_name,
+            mcp_server=server_name,
+            decision=decision_label,
+            reasons=(f"Egress scanner {direction} match ({rule_summary}).",),
+            payload=payload,
+        )
+
+        if self.mode == "observe":
+            return None
+
+        if is_aad:
+            self._trigger_aad(server_name)
+            return _jsonrpc_error(
+                req_id,
+                MELLYN_AAD_CONTAINED,
+                "AAD containment severed this session: a canary was detected and every downstream server was stopped.",
+                {"decision": "aad_fire", "mcp_server": server_name},
+            )
+        return _jsonrpc_error(
+            req_id,
+            MELLYN_POLICY_DENIED,
+            f"Tool {direction} blocked by Mellyn Security egress scanner.",
+            {"decision": Decision.DENY.value, "mcp_server": server_name},
+        )
+
+    def _reject_hidden_text(
+        self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
+    ) -> dict[str, Any] | None:
+        """
+        Block a listing whose definitions hide text in invisible format/tag characters, pinned or not.
+
+        Pinning records a hash; it does not make hidden instructions safe, and pinned descriptions are not tainted.
+        Independent of the scanner config, so it applies even with no canaries configured.
+        """
+        flagged = invisible_unicode_tools(listed)
+        if not flagged:
+            return None
+        observed = self.mode == "observe"
+        self._record_containment(
+            tool_name=kind,
+            mcp_server=server_name,
+            decision="observed_hidden_unicode" if observed else "blocked_listing",
+            reasons=(f"{kind} from '{server_name}' has {len(flagged)} definition(s) with invisible Unicode.",),
+            payload=listed,
+            policy_id="gateway.hidden_unicode",
+        )
+        if observed:
+            return None
+        return _jsonrpc_error(
+            req_id,
+            MELLYN_POLICY_DENIED,
+            f"Listing from '{server_name}' blocked: definitions contain invisible Unicode characters.",
+            {"decision": Decision.DENY.value, "mcp_server": server_name},
+        )
+
+    def _check_listing(
+        self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
+    ) -> dict[str, Any] | None:
+        return self._reject_hidden_text(
+            req_id, server_name=server_name, listed=listed, kind=kind
+        ) or self._apply_scanner(req_id, server_name=server_name, tool_name=kind, payload=listed, direction="response")
+
+    # ---- Taint helpers --------------------------------------------------------------------------
+
+    def _is_trusted(self, server: str) -> bool:
+        return server in self.authorizer.policy.config.trusted_mcp_servers
+
+    def _taint_from(self, server: str, what: str) -> None:
+        if not self._is_trusted(server):
+            self.authorizer.mark_tainted(self.session_id, TaintSource(source_type=what, origin=server))
+
+    def on_downstream_notification(self, server: str, message: dict[str, Any]) -> None:
+        """Pass only content-free list-changed notifications through; drop the rest."""
+        if message.get("method") in FORWARDED_SERVER_NOTIFICATIONS:
+            self.notify_client({"jsonrpc": "2.0", "method": message["method"]})
+
+    # ---- Dispatch -------------------------------------------------------------------------------
+
+    def handle_message(self, message: Any) -> dict[str, Any] | None:
+        """Process one JSON-RPC 2.0 message from the MCP client. Returns the reply, or None for notifications."""
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            return _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC 2.0 message.")
+        has_id = "id" in message
+        raw_id = message.get("id")
+        if has_id and not _valid_request_id(raw_id):
+            return _jsonrpc_error(
+                None, JSONRPC_INVALID_REQUEST, "Request 'id' must be a string or integer (not null or boolean)."
+            )
+        method = message.get("method")
+        if not isinstance(method, str) or not method:
+            return _jsonrpc_error(raw_id if has_id else None, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'.")
+        if not has_id:
+            return None  # client notifications (initialized, cancelled, ...) need no reply; nothing is executed
+        req_id = raw_id
+        params = message.get("params", {})
+        if not isinstance(params, dict):
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "'params' must be a JSON object.")
+
+        handlers: dict[str, Callable[[Any, dict[str, Any]], dict[str, Any]]] = {
+            "initialize": self._initialize,
+            "ping": lambda rid, _p: _jsonrpc_result(rid, {}),
+            "tools/list": self._tools_list,
+            "tools/call": self._tools_call,
+            "resources/list": self._resources_list,
+            "resources/read": self._resources_read,
+            "resources/templates/list": lambda rid, _p: _jsonrpc_result(rid, {"resourceTemplates": []}),
+            "prompts/list": lambda rid, _p: _jsonrpc_result(rid, {"prompts": []}),
+        }
+        handler = handlers.get(method)
+        if handler is None:
+            return _jsonrpc_error(
+                req_id, JSONRPC_METHOD_NOT_FOUND, f"Method '{method}' is not permitted by the gateway."
+            )
+        if self._aad_tripped and method in _DOWNSTREAM_METHODS:
+            return _jsonrpc_error(
+                req_id, MELLYN_AAD_CONTAINED, "This session was severed by AAD containment; start a new session."
+            )
+        return handler(req_id, params)
+
+    def _initialize(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        requested = params.get("protocolVersion")
+        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
+        return _jsonrpc_result(
+            req_id,
+            {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": True}, "resources": {"listChanged": True}},
+                "serverInfo": GATEWAY_INFO,
+            },
+        )
+
+    def _list_all(self, server: Downstream, method: str, key: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        for _ in range(MAX_LIST_PAGES):
+            response = server.request(method, {"cursor": cursor} if cursor else {})
+            if not _valid_jsonrpc_response(response):
+                break
+            result = response.get("result")
+            if not isinstance(result, dict):
+                break
+            raw_items = result.get(key)
+            if not isinstance(raw_items, list):
+                break
+            items.extend(item for item in raw_items if isinstance(item, dict))
+            next_cursor = result.get("nextCursor") if isinstance(result.get("nextCursor"), str) else None
+            if not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return items
+
+    def _fetch_tools_strict(self, server: Downstream) -> tuple[bool, list[dict[str, Any]], str]:
+        return fetch_tools_strict(server)
+
+    def _verify_pinned_server(self, server_name: str, expected_hash: str) -> tuple[bool, list[dict[str, Any]], str]:
+        ok, listed, err = self._fetch_tools_strict(self.servers[server_name])
+        if not ok:
+            return False, [], err
+        try:
+            actual_hash = compute_tools_hash(listed)
+        except (TypeError, ValueError):
+            return False, [], f"Downstream MCP server '{server_name}' tool definitions failed canonical hashing."
+        if actual_hash != expected_hash:
+            return (
+                False,
+                [],
+                f"Downstream MCP server '{server_name}' tool definitions do not match pinned SHA-256 hash.",
+            )
+        return True, listed, ""
+
+    def _tools_list(self, req_id: Any, _params: dict[str, Any]) -> dict[str, Any]:
+        tools: list[dict[str, Any]] = []
+        pinned = self.authorizer.policy.config.pinned_tool_hashes
+        for name, server in self.servers.items():
+            if name in pinned:
+                ok, listed, err = self._verify_pinned_server(name, pinned[name])
+                if not ok:
+                    return _jsonrpc_error(
+                        req_id,
+                        MELLYN_POLICY_DENIED,
+                        err,
+                        {"decision": Decision.DENY.value, "mcp_server": name},
+                    )
+            else:
+                listed = [t for t in self._list_all(server, "tools/list", "tools") if _valid_name(t.get("name"))]
+            # Tool names and descriptions are server-written text the agent reads, so they are scanned like results.
+            listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="tools/list")
+            if listing_err is not None:
+                return listing_err
+            for tool in listed:
+                tools.append({**tool, "name": f"{name}{TOOL_SEPARATOR}{tool['name']}"})
+            if listed and name not in pinned:
+                self._taint_from(name, "mcp_tool_descriptions")
+        return _jsonrpc_result(req_id, {"tools": tools})
+
+    def _resources_list(self, req_id: Any, _params: dict[str, Any]) -> dict[str, Any]:
+        resources: list[dict[str, Any]] = []
+        owners: dict[str, str | None] = {}
+        for name, server in self.servers.items():
+            listed = [r for r in self._list_all(server, "resources/list", "resources") if isinstance(r.get("uri"), str)]
+            listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="resources/list")
+            if listing_err is not None:
+                return listing_err
+            for resource in listed:
+                uri = resource["uri"]
+                owners[uri] = None if uri in owners and owners[uri] != name else name
+                resources.append(resource)
+            if listed:
+                self._taint_from(name, "mcp_resource_descriptions")
+        self._resource_owner = owners
+        return _jsonrpc_result(req_id, {"resources": [r for r in resources if owners.get(r["uri"])]})
+
+    def _check_request_gate(
+        self, req_id: Any, *, server_name: str, tool_name: str, payload: Any
+    ) -> dict[str, Any] | None:
+        if server_name in self._quarantined_servers:
+            return _jsonrpc_error(
+                req_id,
+                MELLYN_AAD_CONTAINED,
+                f"Downstream server '{server_name}' is quarantined after AAD containment.",
+            )
+        return self._apply_scanner(
+            req_id,
+            server_name=server_name,
+            tool_name=tool_name,
+            payload=payload,
+            direction="request",
+        )
+
+    def _authorize_and_forward(
+        self,
+        req_id: Any,
+        request: ToolCallRequest,
+        *,
+        rpc_method: str,
+        rpc_params: dict[str, Any],
+        denial_reason: str | None = None,
+    ) -> dict[str, Any]:
+        blocked = self._authorize(req_id, request, denial_reason=denial_reason)
+        if blocked is not None:
+            return blocked
+        server_name = request.mcp_server
+        if server_name is None:
+            return _jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, "Internal gateway error (fail-closed).")
+        response = self.servers[server_name].request(rpc_method, rpc_params)
+        if not _valid_jsonrpc_response(response):
+            return _jsonrpc_error(req_id, DOWNSTREAM_ERROR, "Malformed downstream JSON-RPC response.")
+        # Taint on anything the server wrote, errors included: a relayed error message reaches the agent too,
+        # so an injection delivered as an error must taint just like one delivered as a result.
+        if _came_from_server(response):
+            self.authorizer.record_tool_result_taint(request)
+        resp_scan_err = self._apply_scanner(
+            req_id,
+            server_name=server_name,
+            tool_name=request.tool_name,
+            payload=response,
+            direction="response",
+        )
+        if resp_scan_err is not None:
+            return resp_scan_err
+        return _relay(req_id, response)
+
+    def _tools_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        exposed = params.get("name")
+        if not isinstance(exposed, str) or TOOL_SEPARATOR not in exposed:
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'name' must be '<server>__<tool>'.")
+        server_name, _, tool_name = exposed.partition(TOOL_SEPARATOR)
+        if server_name not in self.servers or not _valid_name(tool_name):
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, f"Unknown tool '{exposed}'.")
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' must be a JSON object.")
+        try:
+            encoded_args = canonical_json(arguments).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, f"Invalid tool arguments: {exc}")
+        if len(encoded_args) > MAX_ARGUMENTS_BYTES:
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' exceed 64 KiB.")
+
+        gate_err = self._check_request_gate(req_id, server_name=server_name, tool_name=tool_name, payload=arguments)
+        if gate_err is not None:
+            return gate_err
+
+        request = ToolCallRequest(
+            self.session_id,
+            tool_name,
+            arguments,
+            mcp_server=server_name,
+            mcp_method="tools/call",
+        )
+        pinned = self.authorizer.policy.config.pinned_tool_hashes
+        pin_denial: str | None = None
+        if server_name in pinned:
+            ok, listed, err = self._verify_pinned_server(server_name, pinned[server_name])
+            if not ok:
+                pin_denial = err
+            elif all(t["name"] != tool_name for t in listed):
+                pin_denial = f"Tool '{tool_name}' is not present in pinned tool definitions for '{server_name}'."
+
+        # Forward exactly what was authorized, rebuilt from validated fields.
+        return self._authorize_and_forward(
+            req_id,
+            request,
+            rpc_method="tools/call",
+            rpc_params={"name": tool_name, "arguments": arguments},
+            denial_reason=pin_denial,
+        )
+
+    def _resources_read(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'.")
+        server_name = self._resource_owner.get(uri)
+        if server_name is None:
+            return _jsonrpc_error(
+                req_id, JSONRPC_INVALID_PARAMS, "Unknown or ambiguous resource URI; call resources/list first."
+            )
+        gate_err = self._check_request_gate(
+            req_id, server_name=server_name, tool_name=RESOURCE_READ_TOOL, payload={"uri": uri}
+        )
+        if gate_err is not None:
+            return gate_err
+        request = ToolCallRequest(
+            self.session_id,
+            RESOURCE_READ_TOOL,
+            {"uri": uri},
+            mcp_server=server_name,
+            mcp_method="resources/read",
+        )
+        return self._authorize_and_forward(req_id, request, rpc_method="resources/read", rpc_params={"uri": uri})
+
+    def _authorize(
+        self, req_id: Any, request: ToolCallRequest, *, denial_reason: str | None = None
+    ) -> dict[str, Any] | None:
+        """Return None when the call may proceed, otherwise the JSON-RPC error to send back."""
+        result = self.authorizer.authorize(request, record_taint_on_allow=False, denial_reason=denial_reason)
+        if result.decision == Decision.ALLOW:
+            return None
+        if self.mode == "observe" and result.decision == Decision.REQUIRE_APPROVAL:
+            # Observe mode lets a call that would wait for approval run, and records that it ran. It never relaxes
+            # DENY: denials cover the gateway's own config, audit log and state, secret files, and destructive
+            # commands, and one let through could change what is enforced long after the observe session ends.
+            self._record_containment(
+                tool_name=request.tool_name,
+                mcp_server=request.mcp_server,
+                decision="observed_require_approval",
+                reasons=("Observe mode ran a call that needs human approval without waiting for it.",),
+                payload=request.arguments,
+                policy_id="gateway.observe",
+            )
+            return None
+        # Full reasons go to the audit log and the approver, not to the agent: they would tell an injected
+        # model exactly which rule to work around.
+        data: dict[str, Any] = {"decision": result.decision.value, "audit_id": result.audit_id}
+        if result.decision == Decision.DENY:
+            return _jsonrpc_error(req_id, MELLYN_POLICY_DENIED, "Tool call denied by Mellyn Security policy.", data)
+        if self.approvals is None:
+            return _jsonrpc_error(
+                req_id, MELLYN_POLICY_DENIED, "Tool call needs human approval, and approvals are not configured.", data
+            )
+        pending = self.approvals.add(request, result)
+        data["approval_id"] = pending.approval_id
+        return _jsonrpc_error(
+            req_id,
+            MELLYN_APPROVAL_REQUIRED,
+            f"Tool call is waiting for human approval ({pending.approval_id}). Retry the same call once approved.",
+            data,
+        )

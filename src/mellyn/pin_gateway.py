@@ -147,7 +147,7 @@ def _scan_tool_warnings(tools: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
 def _inspect_downstream_tools(
     server: Any, *, name: str, timeout_seconds: float
 ) -> tuple[tuple[dict[str, Any], ...], str, tuple[str, ...]]:
-    from mellyn.mcp_gateway import compute_tools_hash, fetch_tools_strict, initialize_downstream
+    from mellyn.gateway_protocol import compute_tools_hash, fetch_tools_strict, initialize_downstream
 
     deadline = time.monotonic() + timeout_seconds
     try:
@@ -220,9 +220,8 @@ def inspect_gateway_server(
     Launch `command` briefly inside a quarantined minimal environment, run `initialize` and strict paginated
     `tools/list`, kill the child immediately, and compute the canonical `tools_sha256` digest.
     """
-    # Lazy import avoids importing `mellyn.mcp_gateway` during `mellyn.__init__` so
-    # `python -m mellyn.mcp_gateway` does not import the module twice.
-    from mellyn.mcp_gateway import StdioDownstream
+    # Import `StdioDownstream` directly so `mellyn.__init__` never imports `mellyn.mcp_gateway`.
+    from mellyn.stdio_downstream import StdioDownstream
 
     clean_preset, effective_trusted = _validate_pin_common(
         name, preset=preset, trusted=trusted, timeout_seconds=timeout_seconds
