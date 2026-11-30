@@ -103,3 +103,25 @@ python -m evals.agentdojo.stats \
   --compare-model "Qwen3-14B=outputs/agentdojo_dial/logs" \
   --compare-model "gpt-4.1-mini=outputs/openai_gpt41mini/logs"
 ```
+
+## Running on Modal (Stateless GPU Enclaves)
+
+If Colab GPU slots are unavailable, `evals/modal_eval.py` runs the exact same harnesses inside stateless Modal GPU containers (`L4`, `A100-40GB`, or `A100-80GB`), fans out AgentDojo suites in parallel, caches HuggingFace weights on `mellyn-hf-cache`, writes ledgers/traces to `mellyn-eval-outputs`, and verifies every `*_audit.jsonl` with `mellyn.ir_lab.reconstruct`.
+
+```powershell
+# 1. Install Modal into the project venv (use .venv\Scripts\python.exe on Windows to bypass the Store stub)
+.\.venv\Scripts\python.exe -m pip install modal
+.\.venv\Scripts\modal.exe setup
+
+# 2. Preview planned jobs offline (zero GPU spend)
+.\.venv\Scripts\python.exe -m evals.modal_eval --preset heldout --gpu a100-40gb --dry-run
+
+# 3. Launch detached Modal GPU runs (A100-40GB defaults to Qwen/Qwen3-32B-AWQ; L4 defaults to Qwen/Qwen3-14B-AWQ)
+.\.venv\Scripts\modal.exe run --detach evals/modal_eval.py --preset heldout --gpu a100-40gb --run-id r1_heldout
+.\.venv\Scripts\modal.exe run --detach evals/modal_eval.py --preset dial --gpu a100-40gb --run-id r1_qwen32b
+.\.venv\Scripts\modal.exe run --detach evals/modal_eval.py --preset multiseed --gpu l4 --run-id r1_l4_seeds
+.\.venv\Scripts\modal.exe run --detach evals/modal_eval.py --preset heldout-attacks --gpu l4 --run-id r1_l4_attacks
+
+# 4. Pull artifacts locally from the persistent volume
+.\.venv\Scripts\modal.exe volume get mellyn-eval-outputs r1_heldout ./outputs/modal_r1_heldout
+```

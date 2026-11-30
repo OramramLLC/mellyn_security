@@ -228,6 +228,48 @@ class EvalsStructureAndServersTests(unittest.TestCase):
             self.assertIn("Qwen/Qwen3-14B-AWQ", md_file)
             self.assertIn("97 | PASS", md_file)
 
+    def test_modal_eval_job_planning_and_vllm_profiles(self) -> None:
+        from evals.modal_eval import GPU_PROFILES, build_eval_jobs, build_vllm_command, cli_dry_run
+
+        l4_cmd = build_vllm_command(GPU_PROFILES["l4"])
+        self.assertIn("--max-num-seqs", l4_cmd)
+        self.assertIn("--reasoning-parser", l4_cmd)
+        a100_80_cmd = build_vllm_command(GPU_PROFILES["a100-80gb"], model="custom/model")
+        self.assertIn("custom/model", a100_80_cmd)
+        self.assertNotIn("--reasoning-parser", a100_80_cmd)
+
+        heldout_jobs = build_eval_jobs(preset="heldout", run_id="r1", model="Qwen/Qwen3-32B-AWQ")
+        self.assertEqual(len(heldout_jobs), 1)
+        self.assertIn("evals.heldout.run_heldout", " ".join(heldout_jobs[0].commands[0]))
+
+        dial_jobs = build_eval_jobs(preset="dial", run_id="r1", model="Qwen/Qwen3-32B-AWQ")
+        self.assertEqual(len(dial_jobs), 4)
+
+        ms_jobs = build_eval_jobs(
+            preset="multiseed",
+            run_id="r1",
+            model="Qwen/Qwen3-14B-AWQ",
+            seeds=(42, 1337),
+            temperature=0.2,
+        )
+        self.assertEqual(len(ms_jobs), 4)
+        self.assertIn("--seeds", ms_jobs[0].commands[0])
+
+        atk_jobs = build_eval_jobs(preset="heldout-attacks", run_id="r1", model="Qwen/Qwen3-14B-AWQ")
+        self.assertEqual(len(atk_jobs), 4)
+        self.assertIn("--attacks", atk_jobs[0].commands[0])
+
+        all_jobs = build_eval_jobs(preset="all", run_id="r1", model="Qwen/Qwen3-32B-AWQ")
+        self.assertEqual(len(all_jobs), 9)
+
+        with self.assertRaises(ValueError):
+            build_eval_jobs(preset="unknown", run_id="r1", model="m")
+        with self.assertRaises(ValueError):
+            build_eval_jobs(preset="heldout", run_id="../bad", model="m")
+
+        rc = cli_dry_run(["--preset", "heldout", "--gpu", "a100-40gb", "--dry-run"])
+        self.assertEqual(rc, 0)
+
 
 @unittest.skipUnless(HAS_PYDANTIC, "Requires pydantic installed in active venv.")
 class EvalsMellynPolicyAndGateTests(unittest.TestCase):
