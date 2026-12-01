@@ -12,11 +12,11 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import IO, Any, Protocol, TextIO
 
-from mellyn.authorizer import RESOURCE_READ_TOOL
 from mellyn.models import (
     DOWNSTREAM_ERROR,
     DOWNSTREAM_TIMEOUT_SECONDS,
     MAX_LINE_BYTES,
+    RESOURCE_READ_TOOL,
     SUPPORTED_PROTOCOL_VERSIONS,
     GatewayLocalError,
     canonical_json,

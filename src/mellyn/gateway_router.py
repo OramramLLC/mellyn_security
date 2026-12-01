@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from mellyn.approvals import PendingApprovals
-from mellyn.authorizer import RESOURCE_READ_TOOL, Authorizer
+from mellyn.authorizer import Authorizer
 from mellyn.gateway_protocol import (
     _DOWNSTREAM_METHODS,
     FORWARDED_SERVER_NOTIFICATIONS,
@@ -39,6 +39,7 @@ from mellyn.gateway_protocol import (
 )
 from mellyn.models import (
     DOWNSTREAM_ERROR,
+    RESOURCE_READ_TOOL,
     SUPPORTED_PROTOCOL_VERSIONS,
     Decision,
     TaintSource,

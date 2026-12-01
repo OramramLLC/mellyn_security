@@ -186,6 +186,8 @@ MAX_LINE_BYTES = 4 * 1024 * 1024
 DOWNSTREAM_TIMEOUT_SECONDS = 60.0
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-06-18", "2025-03-26", "2024-11-05")
 DOWNSTREAM_ERROR = -32000
+# MCP resources/read is authorized as a pseudo-tool of this name, with arguments {"uri": ...}.
+RESOURCE_READ_TOOL = "resources/read"
 
 
 class GatewayLocalError(dict):  # type: ignore[type-arg]

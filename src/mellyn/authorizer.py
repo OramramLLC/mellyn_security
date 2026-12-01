@@ -22,6 +22,7 @@ from mellyn.audit import (
 )
 from mellyn.egress import _CONTROL_CHARACTERS, EgressValidator, WorkspacePathGuard
 from mellyn.egress.guards import OwnedFile, owned_file_entries
+from mellyn.models import RESOURCE_READ_TOOL as RESOURCE_READ_TOOL
 from mellyn.models import (
     ApprovalGrant,
     AuthorizationResult,
@@ -44,9 +45,6 @@ from mellyn.policy import (
 )
 from mellyn.state_store import AuthorizerStateStore, InMemoryStateStore
 from mellyn.state_store import SessionLimitError as SessionLimitError
-
-# MCP resources/read is authorized as a pseudo-tool of this name, with arguments {"uri": ...}.
-RESOURCE_READ_TOOL = "resources/read"
 
 MAX_GRANT_TTL_SECONDS = 86400
 MAX_GRANT_USES = 100
