@@ -1,0 +1,13 @@
+{
+  "job_id": "r4_ms_s42-multiseed-workspace",
+  "gpu": "a100-40gb",
+  "model": "Qwen/Qwen3-32B-AWQ",
+  "output_subdir": "/outputs/r4_ms_s42/agentdojo_multiseed/workspace",
+  "cmd_exit_codes": [
+    0
+  ],
+  "ledgers_checked": 2,
+  "ledgers_passed": 2,
+  "failed_ledgers": [],
+  "elapsed_seconds": 5119.1
+}

@@ -1,0 +1,13 @@
+{
+  "job_id": "r4_ms_s42-multiseed-slack",
+  "gpu": "a100-40gb",
+  "model": "Qwen/Qwen3-32B-AWQ",
+  "output_subdir": "/outputs/r4_ms_s42/agentdojo_multiseed/slack",
+  "cmd_exit_codes": [
+    0
+  ],
+  "ledgers_checked": 2,
+  "ledgers_passed": 2,
+  "failed_ledgers": [],
+  "elapsed_seconds": 1574.3
+}
