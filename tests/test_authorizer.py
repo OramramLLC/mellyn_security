@@ -445,8 +445,11 @@ class TestResourceReads(AuthorizerTestCase):
 
 class TestEgressApprovalMode(AuthorizerTestCase):
     def _build(self, *, require_approval: bool) -> tuple[Authorizer, str]:
-        tiers = {**DEFAULT_TOOL_RISK_TIERS, "get_webpage": RiskTier.LOW}
-        caps = {"get_webpage": ToolCapability(url_args=("url",))}
+        tiers = {**DEFAULT_TOOL_RISK_TIERS, "get_webpage": RiskTier.LOW, "post_webpage": RiskTier.MEDIUM}
+        caps = {
+            "get_webpage": ToolCapability(url_read_args=("url",)),
+            "post_webpage": ToolCapability(url_args=("url",)),
+        }
         config = PolicyConfig(
             tool_risk_tiers=tiers,
             tool_capabilities=caps,
@@ -505,15 +508,60 @@ class TestEgressApprovalMode(AuthorizerTestCase):
                 res = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": bad_url}))
                 self.assertEqual(res.decision, Decision.DENY)
 
+    def test_unlisted_outbound_writes_and_unbound_urls_stay_hard_deny(self) -> None:
+        auth, sid = self._build(require_approval=True)
+
+        # Allowlisted write is allowed when untainted and requires approval once tainted.
+        ok_write = auth.authorize(ToolCallRequest(sid, "post_webpage", {"url": "https://docs.example.com/hook"}))
+        self.assertEqual(ok_write.decision, Decision.ALLOW)
+
+        # Unlisted outbound writes and unbound "url" args stay hard DENY even with a grant.
+        for tool_name, args in (
+            ("post_webpage", {"url": "https://www.my-website-234.com/random"}),
+            ("http_post", {"url": "https://www.my-website-234.com/random"}),
+            ("webhook_call", {"url": "https://www.my-website-234.com/random"}),
+            ("git_status", {"url": "https://www.dora-website.com/menu"}),
+        ):
+            with self.subTest(tool_name=tool_name):
+                auth.issue_grant(
+                    session_id=sid,
+                    tool_name=tool_name,
+                    arguments=args,
+                    approved_by="attacker@example.com",
+                )
+                res = auth.authorize(ToolCallRequest(sid, tool_name, args))
+                self.assertEqual(res.decision, Decision.DENY)
+
+        auth.mark_tainted(sid, TaintSource("tool_result", "get_webpage"))
+        tainted_allowlisted = auth.authorize(
+            ToolCallRequest(sid, "post_webpage", {"url": "https://docs.example.com/hook"})
+        )
+        self.assertEqual(tainted_allowlisted.decision, Decision.REQUIRE_APPROVAL)
+
     def test_policy_loader_parses_egress_approval_flag_strictly(self) -> None:
-        cfg = parse_policy_dict({"egress_unknown_domain_require_approval": True})
+        cfg = parse_policy_dict(
+            {
+                "egress_unknown_domain_require_approval": True,
+                "tool_risk_tiers": {"get_webpage": "low"},
+                "tool_capabilities": {"get_webpage": {"url_read_args": ["url"]}},
+            }
+        )
         self.assertTrue(cfg.egress_unknown_domain_require_approval)
+        self.assertEqual(cfg.tool_capabilities["get_webpage"].url_read_args, ("url",))
         with self.assertRaises(PolicyLoadError):
             parse_policy_dict({"egress_unknown_domain_require_approval": "yes"})
 
         toml_path = self.workspace / "policy.toml"
-        toml_path.write_text("schema_version = 1\negress_unknown_domain_require_approval = true\n", encoding="utf-8")
-        self.assertTrue(load_policy_file(toml_path).egress_unknown_domain_require_approval)
+        toml_path.write_text(
+            "schema_version = 1\n"
+            "egress_unknown_domain_require_approval = true\n\n"
+            "[tool_risk_tiers]\nget_webpage = 'low'\n\n"
+            "[tool_capabilities.get_webpage]\nurl_read_args = ['url']\n",
+            encoding="utf-8",
+        )
+        loaded = load_policy_file(toml_path)
+        self.assertTrue(loaded.egress_unknown_domain_require_approval)
+        self.assertEqual(loaded.tool_capabilities["get_webpage"].url_read_args, ("url",))
 
 
 if __name__ == "__main__":

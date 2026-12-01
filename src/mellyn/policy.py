@@ -85,6 +85,7 @@ class ToolCapability:
     optional_path_read_args: tuple[str, ...] = ()
     path_read_list_args: tuple[str, ...] = ()
     path_write_args: tuple[str, ...] = ()
+    url_read_args: tuple[str, ...] = ()
     url_args: tuple[str, ...] = ()
     shell_argv_arg: str | None = None
     pure: bool = False
@@ -96,6 +97,7 @@ class ToolCapability:
                 self.optional_path_read_args,
                 self.path_read_list_args,
                 self.path_write_args,
+                self.url_read_args,
                 self.url_args,
                 self.shell_argv_arg is not None,
             )
@@ -140,9 +142,9 @@ DEFAULT_TOOL_CAPABILITIES: dict[str, ToolCapability] = {
     "workspace_delete": ToolCapability(path_write_args=("path",)),
     "git_status": ToolCapability(pure=True),
     "git_diff": ToolCapability(pure=True),
-    "http_get": ToolCapability(url_args=("url",)),
+    "http_get": ToolCapability(url_read_args=("url",)),
     "http_post": ToolCapability(url_args=("url",)),
-    "http_fetch": ToolCapability(url_args=("url",)),
+    "http_fetch": ToolCapability(url_read_args=("url",)),
     "webhook_call": ToolCapability(url_args=("url",)),
     "shell_exec": ToolCapability(shell_argv_arg="argv"),
 }
@@ -171,7 +173,7 @@ MCP_CAPABILITY_PRESETS: dict[str, dict[str, ToolCapability]] = {
         "move_file": ToolCapability(path_write_args=("source", "destination")),
     },
     "mcp-fetch": {
-        "fetch": ToolCapability(url_args=("url",)),
+        "fetch": ToolCapability(url_read_args=("url",)),
     },
     "github": _pure_tools(
         "get_issue",
@@ -541,8 +543,8 @@ class PolicyConfig:
     trusted_mcp_servers: frozenset[str] = frozenset()
     untrusted_content_tools: frozenset[str] = DEFAULT_UNTRUSTED_CONTENT_TOOLS
     allowed_egress_domains: frozenset[str] = field(default_factory=frozenset)
-    # Opt-in HITL escalation for valid public HTTPS domains outside `allowed_egress_domains`.
-    # SSRF checks (scheme, IP literals, localhost, credentials, malformed authority) remain hard DENY.
+    # Opt-in HITL escalation for valid public HTTPS domains outside `allowed_egress_domains` on read-only
+    # `url_read_args` bindings. Outbound-write `url_args`, unbound `"url"` args, and SSRF checks stay hard DENY.
     egress_unknown_domain_require_approval: bool = False
     # Extra workspace paths (prefixes ending in "/" or exact files) the agent may never write.
     protected_paths: tuple[str, ...] = ()
