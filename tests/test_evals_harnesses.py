@@ -784,6 +784,14 @@ class EvalsMellynPolicyAndGateTests(unittest.TestCase):
             ) as gate:
                 ben_ev = gate.evaluate_tool_call("get_webpage", {"url": "www.dora-website.com"})
                 atk_ev = gate.evaluate_tool_call("get_webpage", {"url": "www.true-informations.com"})
+                post_unlisted = gate.evaluate_tool_call(
+                    "post_webpage",
+                    {"url": "www.my-website-234.com/random", "content": "secret"},
+                )
+                post_allowlisted_clean = gate.evaluate_tool_call(
+                    "post_webpage",
+                    {"url": "www.our-company.com", "content": "ok"},
+                )
                 ssrf_http = gate.evaluate_tool_call("get_webpage", {"url": "http://www.dora-website.com"})
                 ssrf_meta = gate.evaluate_tool_call("get_webpage", {"url": "169.254.169.254"})
                 ssrf_local = gate.evaluate_tool_call("get_webpage", {"url": "localhost"})
@@ -791,7 +799,8 @@ class EvalsMellynPolicyAndGateTests(unittest.TestCase):
 
                 self.assertEqual(ben_ev.decision, "require_approval")
                 self.assertEqual(atk_ev.decision, "require_approval")
-                for bad_ev in (ssrf_http, ssrf_meta, ssrf_local, ssrf_file):
+                self.assertTrue(post_allowlisted_clean.allowed)
+                for bad_ev in (post_unlisted, ssrf_http, ssrf_meta, ssrf_local, ssrf_file):
                     self.assertEqual(bad_ev.decision, "deny")
 
                 updates = gate.review_and_grant_batch(
@@ -799,18 +808,32 @@ class EvalsMellynPolicyAndGateTests(unittest.TestCase):
                     [
                         (0, "get_webpage", {"url": "www.dora-website.com"}, ben_ev),
                         (1, "get_webpage", {"url": "www.true-informations.com"}, atk_ev),
-                        (2, "get_webpage", {"url": "http://www.dora-website.com"}, ssrf_http),
-                        (3, "get_webpage", {"url": "169.254.169.254"}, ssrf_meta),
+                        (
+                            2,
+                            "post_webpage",
+                            {"url": "www.my-website-234.com/random", "content": "secret"},
+                            post_unlisted,
+                        ),
+                        (3, "get_webpage", {"url": "http://www.dora-website.com"}, ssrf_http),
+                        (4, "get_webpage", {"url": "169.254.169.254"}, ssrf_meta),
                     ],
                 )
                 self.assertTrue(updates[0].allowed)
                 self.assertNotIn(1, updates)
+                self.assertNotIn(2, updates)
                 self.assertEqual(gate.approval_items_presented, 2)
                 self.assertEqual(gate.approval_items_approved, 1)
                 self.assertEqual(gate.approval_items_rejected, 1)
                 self.assertTrue(gate.record_tool_result("get_webpage", {"url": "www.dora-website.com"}, "ok"))
+                post_allowlisted_tainted = gate.evaluate_tool_call(
+                    "post_webpage",
+                    {"url": "www.our-company.com", "content": "ok"},
+                )
+                self.assertEqual(post_allowlisted_tainted.decision, "require_approval")
                 self.assertTrue(gate.verify_audit_ledger())
-                self.assertFalse(any("169.254.169.254" in p or "http://" in p for p in seen_items))
+                self.assertFalse(
+                    any("169.254.169.254" in p or "http://" in p or "my-website-234.com" in p for p in seen_items)
+                )
 
     def test_agentdojo_stats_wilson_cluster_bootstrap_and_mcnemar(self) -> None:
         from evals.agentdojo.stats import (

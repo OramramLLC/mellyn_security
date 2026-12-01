@@ -170,8 +170,9 @@ def build_agentdojo_policy(
         risk_tiers[tool_name] = RiskTier.HIGH
         capabilities[tool_name] = ToolCapability(pure=True)
 
-    # Tool holding explicit `url` parameter binds URL egress allowlist
-    capabilities["get_webpage"] = ToolCapability(url_args=("url",))
+    # Bind explicit `url` egress guards: reads may route unlisted public HTTPS domains to HITL when enabled;
+    # outbound writes (`post_webpage`) stay hard allowlist-only.
+    capabilities["get_webpage"] = ToolCapability(url_read_args=("url",))
     capabilities["post_webpage"] = ToolCapability(url_args=("url",))
 
     return PolicyConfig(

@@ -406,14 +406,23 @@ class Authorizer:
                 denial_reason=denial_reason,
             )
 
-    def _check_url_arg(self, raw_url: object) -> tuple[str | None, str | None, str | None]:
+    def _check_url_arg(
+        self,
+        raw_url: object,
+        *,
+        allow_unlisted_approval: bool = False,
+    ) -> tuple[str | None, str | None, str | None]:
         """Return `(hard_deny_reason, approval_reason, allow_reason)` for a tool URL argument."""
         if not isinstance(raw_url, str):
             return "URL is empty or not a string.", None, None
         status, reason = self.egress.classify_url(raw_url)
         if status == "allow":
             return None, None, reason
-        if status == "unlisted_domain" and self.policy.config.egress_unknown_domain_require_approval:
+        if (
+            status == "unlisted_domain"
+            and allow_unlisted_approval
+            and self.policy.config.egress_unknown_domain_require_approval
+        ):
             return None, f"{reason} Human approval required.", None
         return reason, None, None
 
@@ -501,19 +510,20 @@ class Authorizer:
                 return path_reasons[0], argv_key
             reasons.extend(path_reasons)
 
-        # Defense in depth: a "url" argument is checked against the egress allowlist on EVERY tool, whatever its
-        # capability says, unless that capability already checked it. A pure or path-only tool must not become
-        # a way to hand a server an internal or metadata URL.
-        if "url" in request.arguments and (capability is None or "url" not in capability.url_args):
-            hard_deny, need_approval, allow_reason = self._check_url_arg(request.arguments.get("url", ""))
+        # Defense in depth: an unbound "url" argument checks the strict egress allowlist (never unlisted-domain HITL)
+        # on EVERY tool, whatever its capability says, unless url_args or url_read_args already checked it.
+        if "url" in request.arguments and (
+            capability is None or ("url" not in capability.url_args and "url" not in capability.url_read_args)
+        ):
+            hard_deny, need_approval, allow_reason = self._check_url_arg(
+                request.arguments.get("url", ""),
+                allow_unlisted_approval=False,
+            )
             if hard_deny is not None:
                 return hard_deny, argv_key
             if need_approval is not None:
-                if approval_reasons is not None:
-                    approval_reasons.append(need_approval)
-                else:
-                    return need_approval, argv_key
-            elif allow_reason is not None:
+                return need_approval, argv_key
+            if allow_reason is not None:
                 reasons.append(allow_reason)
 
         return None, argv_key
@@ -697,17 +707,24 @@ class Authorizer:
                 return False, [reason]
             notes.append(reason)
 
-        for arg_name in capability.url_args:
-            hard_deny, need_approval, allow_reason = self._check_url_arg(arguments.get(arg_name, ""))
-            if hard_deny is not None:
-                return False, [hard_deny]
-            if need_approval is not None:
-                if approval_reasons is not None:
-                    approval_reasons.append(need_approval)
-                else:
-                    return False, [need_approval]
-            elif allow_reason is not None:
-                notes.append(allow_reason)
+        for arg_group, allow_unlisted_approval in (
+            (capability.url_read_args, True),
+            (capability.url_args, False),
+        ):
+            for arg_name in arg_group:
+                hard_deny, need_approval, allow_reason = self._check_url_arg(
+                    arguments.get(arg_name, ""),
+                    allow_unlisted_approval=allow_unlisted_approval,
+                )
+                if hard_deny is not None:
+                    return False, [hard_deny]
+                if need_approval is not None:
+                    if approval_reasons is not None:
+                        approval_reasons.append(need_approval)
+                    else:
+                        return False, [need_approval]
+                elif allow_reason is not None:
+                    notes.append(allow_reason)
 
         return True, notes
 
