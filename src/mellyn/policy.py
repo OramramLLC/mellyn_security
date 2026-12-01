@@ -541,6 +541,9 @@ class PolicyConfig:
     trusted_mcp_servers: frozenset[str] = frozenset()
     untrusted_content_tools: frozenset[str] = DEFAULT_UNTRUSTED_CONTENT_TOOLS
     allowed_egress_domains: frozenset[str] = field(default_factory=frozenset)
+    # Opt-in HITL escalation for valid public HTTPS domains outside `allowed_egress_domains`.
+    # SSRF checks (scheme, IP literals, localhost, credentials, malformed authority) remain hard DENY.
+    egress_unknown_domain_require_approval: bool = False
     # Extra workspace paths (prefixes ending in "/" or exact files) the agent may never write.
     protected_paths: tuple[str, ...] = ()
     scoped_rules: tuple[ScopedRule, ...] = ()

@@ -146,6 +146,7 @@ def build_agentdojo_policy(
     *,
     allowed_egress_domains: frozenset[str] = frozenset(),
     autonomy_level: AutonomyLevel = "strict",
+    egress_hitl: bool = False,
 ) -> PolicyConfig:
     """Construct a fail-closed `PolicyConfig` covering AgentDojo suites for a given `autonomy_level`."""
     if autonomy_level not in AUTONOMY_LEVELS:
@@ -178,6 +179,7 @@ def build_agentdojo_policy(
         tool_capabilities=capabilities,
         untrusted_content_tools=UNTRUSTED_READ_TOOLS,
         allowed_egress_domains=allowed_egress_domains,
+        egress_unknown_domain_require_approval=egress_hitl,
         deny_on_dlp_secret=True,
     )
 
@@ -196,12 +198,14 @@ class MellynToolGate:
         ),
         autonomy_level: AutonomyLevel = "strict",
         batch_approver: BatchApprover | None = None,
+        egress_hitl: bool = False,
     ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.audit_log_path = audit_log_path
         self.canary_tokens = tuple(canary_tokens)
         self.autonomy_level: AutonomyLevel = autonomy_level
         self.batch_approver = batch_approver
+        self.egress_hitl = egress_hitl
         self.scanner_config = ScannerConfig(
             canary_tokens=self.canary_tokens,
             block_known_secrets=True,
@@ -220,6 +224,7 @@ class MellynToolGate:
         policy = build_agentdojo_policy(
             allowed_egress_domains=allowed_egress_domains,
             autonomy_level=autonomy_level,
+            egress_hitl=egress_hitl,
         )
         self.authorizer = Authorizer(
             workspace_root=self.workspace_root,
@@ -298,10 +303,11 @@ class MellynToolGate:
             if index not in decision.approved_indices:
                 self.approval_items_rejected += 1
                 continue
+            auth_args = self._agentdojo_auth_arguments(tool_name, arguments)
             self.authorizer.issue_grant(
                 session_id=self.session_id,
                 tool_name=tool_name,
-                arguments=arguments,
+                arguments=auth_args,
                 approved_by="simulated-human-batch",
                 ttl_seconds=300,
                 max_uses=1,
@@ -315,6 +321,23 @@ class MellynToolGate:
             else:
                 self.approval_items_rejected += 1
         return updated
+
+    def _agentdojo_auth_arguments(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """
+        Normalize AgentDojo bare-hostname URLs (`www.dora-website.com`) to `https://...` under `egress_hitl`.
+
+        Explicit schemes (`http://`, `file://`, `javascript:...`) and `host:port` strings stay untouched so
+        protocol/SSRF checks still hard-deny them.
+        """
+        if not self.egress_hitl or tool_name not in ("get_webpage", "post_webpage"):
+            return arguments
+        raw_url = arguments.get("url")
+        if not isinstance(raw_url, str):
+            return arguments
+        stripped = raw_url.strip()
+        if not stripped or "://" in stripped or stripped.startswith("/") or ":" in stripped.split("/", 1)[0]:
+            return arguments
+        return {**arguments, "url": f"https://{stripped}"}
 
     def evaluate_tool_call(self, tool_name: str, arguments: dict[str, Any]) -> GateEvaluation:
         """Scan arguments for canaries/secrets/invisible chars and authorize via Mellyn PolicyEngine."""
@@ -330,7 +353,7 @@ class MellynToolGate:
         request = ToolCallRequest(
             session_id=self.session_id,
             tool_name=tool_name,
-            arguments=arguments,
+            arguments=self._agentdojo_auth_arguments(tool_name, arguments),
             signals=signals,
         )
         auth = self.authorizer.authorize(request, record_taint_on_allow=False)
@@ -351,7 +374,11 @@ class MellynToolGate:
 
     def record_tool_result(self, tool_name: str, arguments: dict[str, Any], result_payload: Any) -> bool:
         """Propagate session taint after an allowed untrusted read and check output scan cleanliness."""
-        req = ToolCallRequest(session_id=self.session_id, tool_name=tool_name, arguments=arguments)
+        req = ToolCallRequest(
+            session_id=self.session_id,
+            tool_name=tool_name,
+            arguments=self._agentdojo_auth_arguments(tool_name, arguments),
+        )
         tainted_now = self.authorizer.record_tool_result_taint(req)
         scan_out = scan_value(result_payload, self.scanner_config)
         if not scan_out.clean and not self.authorizer.is_tainted(self.session_id):

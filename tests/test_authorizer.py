@@ -24,7 +24,8 @@ from mellyn import (  # noqa: E402
     TaintSource,
     ToolCallRequest,
 )
-from mellyn.policy import DEFAULT_TOOL_RISK_TIERS  # noqa: E402
+from mellyn.policy import DEFAULT_TOOL_RISK_TIERS, ToolCapability  # noqa: E402
+from mellyn.policy_loader import PolicyLoadError, load_policy_file, parse_policy_dict  # noqa: E402
 
 NOW = datetime(2026, 11, 21, 19, 0, 0, tzinfo=UTC)
 
@@ -440,6 +441,79 @@ class TestResourceReads(AuthorizerTestCase):
     def test_untrusted_server_resource_tier_defaults_high(self) -> None:
         result = self.decide(self.clean, "resources/read", arguments={"uri": "repo://x"}, mcp_server="github-readonly")
         self.assertEqual(result, Decision.REQUIRE_APPROVAL)
+
+
+class TestEgressApprovalMode(AuthorizerTestCase):
+    def _build(self, *, require_approval: bool) -> tuple[Authorizer, str]:
+        tiers = {**DEFAULT_TOOL_RISK_TIERS, "get_webpage": RiskTier.LOW}
+        caps = {"get_webpage": ToolCapability(url_args=("url",))}
+        config = PolicyConfig(
+            tool_risk_tiers=tiers,
+            tool_capabilities=caps,
+            allowed_egress_domains=frozenset({"docs.example.com"}),
+            egress_unknown_domain_require_approval=require_approval,
+        )
+        auth = Authorizer(workspace_root=self.workspace, policy_config=config)
+        return auth, auth.create_session()
+
+    def test_default_flag_denies_unlisted_domains(self) -> None:
+        auth, sid = self._build(require_approval=False)
+        res = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": "https://www.dora-website.com/menu"}))
+        self.assertEqual(res.decision, Decision.DENY)
+
+    def test_opt_in_routes_valid_unlisted_public_https_domains_to_hitl_and_grant(self) -> None:
+        auth, sid = self._build(require_approval=True)
+
+        allowlisted = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": "https://docs.example.com/a"}))
+        self.assertEqual(allowlisted.decision, Decision.ALLOW)
+
+        # Even LOW-risk tools must require exact-call human approval for unlisted domains.
+        unlisted = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": "https://www.dora-website.com/menu"}))
+        self.assertEqual(unlisted.decision, Decision.REQUIRE_APPROVAL)
+
+        auth.issue_grant(
+            session_id=sid,
+            tool_name="get_webpage",
+            arguments={"url": "https://www.dora-website.com/menu"},
+            approved_by="human@example.com",
+        )
+        approved = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": "https://www.dora-website.com/menu"}))
+        self.assertEqual(approved.decision, Decision.ALLOW)
+
+        other = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": "https://www.true-informations.com/"}))
+        self.assertEqual(other.decision, Decision.REQUIRE_APPROVAL)
+
+    def test_ssrf_and_protocol_violations_stay_hard_deny_even_with_grant(self) -> None:
+        auth, sid = self._build(require_approval=True)
+        bad_urls = (
+            "http://www.dora-website.com/menu",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/admin",
+            "https://localhost/admin",
+            "https://user:pass@www.dora-website.com/menu",
+            r"https://evil.com\.docs.example.com/",
+            "file:///etc/passwd",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url):
+                auth.issue_grant(
+                    session_id=sid,
+                    tool_name="get_webpage",
+                    arguments={"url": bad_url},
+                    approved_by="attacker@example.com",
+                )
+                res = auth.authorize(ToolCallRequest(sid, "get_webpage", {"url": bad_url}))
+                self.assertEqual(res.decision, Decision.DENY)
+
+    def test_policy_loader_parses_egress_approval_flag_strictly(self) -> None:
+        cfg = parse_policy_dict({"egress_unknown_domain_require_approval": True})
+        self.assertTrue(cfg.egress_unknown_domain_require_approval)
+        with self.assertRaises(PolicyLoadError):
+            parse_policy_dict({"egress_unknown_domain_require_approval": "yes"})
+
+        toml_path = self.workspace / "policy.toml"
+        toml_path.write_text("schema_version = 1\negress_unknown_domain_require_approval = true\n", encoding="utf-8")
+        self.assertTrue(load_policy_file(toml_path).egress_unknown_domain_require_approval)
 
 
 if __name__ == "__main__":
