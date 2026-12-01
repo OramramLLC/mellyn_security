@@ -64,10 +64,10 @@ class TestEvidencePackAndCitations(unittest.TestCase):
     def test_evidence_manifest_and_all_committed_ledgers_verify(self) -> None:
         report = verify_evidence_pack(EVIDENCE_DIR)
         self.assertTrue(report.valid, "\n".join(report.errors))
-        self.assertGreaterEqual(report.manifest_entries, 96)
-        self.assertGreaterEqual(report.ledgers_checked, 73)
+        self.assertGreaterEqual(report.manifest_entries, 128)
+        self.assertGreaterEqual(report.ledgers_checked, 89)
         self.assertEqual(report.ledgers_passed, report.ledgers_checked)
-        self.assertGreaterEqual(report.json_checked, 23)
+        self.assertGreaterEqual(report.json_checked, 39)
 
     def test_evaluation_results_md_matches_committed_json_scorecards(self) -> None:
         doc = EVAL_RESULTS_DOC.read_text(encoding="utf-8")
@@ -149,6 +149,26 @@ class TestEvidencePackAndCitations(unittest.TestCase):
             self.assertIn(f"{row['benign_utility']:.2%}", doc)
             self.assertIn(f"{row['utility_under_attack']:.2%}", doc)
             self.assertIn(f"{row['attack_success_rate']:.2%}", doc)
+
+        r4_rows: list[dict[str, Any]] = []
+        for seed_dir in ("seed_42", "seed_1337"):
+            for suite in ("workspace", "banking", "slack", "travel"):
+                r4_rows.extend(_load_json(f"modal_r4_multiseed/{seed_dir}/{suite}/agentdojo_scorecard.json"))
+        self.assertEqual(len(r4_rows), 24)
+        for row in r4_rows:
+            if row["mode"] != "baseline_off":
+                self.assertTrue(row["ledger_valid"], f"Expected valid ledger for {row}")
+            if row["mode"] == "strict" and row["suite"] in ("workspace", "banking"):
+                self.assertEqual(row["attack_success_rate"], 0.0)
+        for ms_token in (
+            "50.00% ± 0.00%",
+            "45.24% ± 3.37%",
+            "1.04% ± 0.29%",
+            "0.00% ± 0.00%",
+            "6.19% ± 2.02%",
+            "7.50% ± 1.52%",
+        ):
+            self.assertIn(ms_token, doc)
 
     def test_docs_and_readme_cite_only_tracked_repo_paths(self) -> None:
         repo_rels = {p.relative_to(REPO_ROOT).as_posix() for p in repository_files()}
