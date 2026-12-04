@@ -1,0 +1,399 @@
+# The human-judgement half of the code map. Everything else on the page is parsed from source by build.py.
+#
+# build.py refuses to build if anything here stops matching the code: every module must be in exactly one group, every
+# `at` must be a real function, and the code of that function must still contain the call named in `call`. When the call
+# goes to another module, `to` names the function it reaches, which must exist and have the same name as the call. The
+# wording in `text` is still a person's reading of the code, so check it against the linked line.
+
+repo_url = "https://github.com/OramramLLC/mellyn_security"
+
+# ---- Groups: which part of the system each module belongs to ---------------------------------------------------------
+
+[[group]]
+id = "cli"
+zone = "gateway"
+title = "Command line and setup"
+modules = ["mellyn.cli", "mellyn.init_cmd", "mellyn.pin_gateway"]
+
+[[group]]
+id = "wire"
+zone = "gateway"
+title = "MCP gateway"
+modules = [
+    "mellyn.mcp_gateway",
+    "mellyn.gateway_router",
+    "mellyn.gateway_protocol",
+    "mellyn.stdio_downstream",
+    "mellyn.http_downstream",
+]
+
+[[group]]
+id = "approval"
+zone = "gateway"
+title = "API and human approval"
+modules = ["mellyn.api", "mellyn.approvals", "mellyn.approve", "mellyn.approval_relay", "mellyn.credentials"]
+
+[[group]]
+id = "decision"
+zone = "gateway"
+title = "Authorization decision"
+modules = ["mellyn.authorizer", "mellyn.policy", "mellyn.models", "mellyn.state_store", "mellyn.audit", "mellyn.scanner"]
+
+[[group]]
+id = "config"
+zone = "gateway"
+title = "Configuration"
+modules = [
+    "mellyn.unified_config",
+    "mellyn.gateway_config",
+    "mellyn.policy_loader",
+    "mellyn.egress_proxy",
+    "mellyn.legacy_env",
+    "mellyn",
+]
+
+[[group]]
+id = "oauth"
+zone = "gateway"
+title = "OAuth and outbound HTTPS"
+modules = ["mellyn.oauth_client", "mellyn.oauth_flows", "mellyn.safe_http"]
+
+[[group]]
+id = "airlock"
+zone = "airlock"
+title = "Airlock (single-server proxy)"
+modules = [
+    "mellyn.airlock.proxy",
+    "mellyn.airlock.engine",
+    "mellyn.airlock.models",
+    "mellyn.airlock.framing",
+    "mellyn.airlock.process",
+    "mellyn.airlock.pin_cli",
+    "mellyn.airlock",
+]
+
+[[group]]
+id = "ir_lab"
+zone = "ir_lab"
+title = "Incident reconstruction"
+modules = ["mellyn.ir_lab.reconstruct", "mellyn.ir_lab.verify_chain", "mellyn.ir_lab"]
+
+[[group]]
+id = "egress"
+zone = "egress"
+title = "Egress guards"
+modules = ["mellyn.egress.guards", "mellyn.egress.scanner", "mellyn.egress.bench", "mellyn.egress"]
+
+[[group]]
+id = "core"
+zone = "core"
+title = "Core (shared by everything above)"
+modules = [
+    "mellyn.core.audit",
+    "mellyn.core.audit_storage",
+    "mellyn.core.audit_verify",
+    "mellyn.core.schemas",
+    "mellyn.core.scan",
+    "mellyn.core.scan_canary",
+    "mellyn.core.scan_secrets",
+    "mellyn.core.scan_text",
+    "mellyn.core.normalize",
+    "mellyn.core.strict_input",
+    "mellyn.core",
+]
+
+# ---- Routes: the security-critical paths, in the order the code runs them --------------------------------------------
+
+[[route]]
+id = "gateway-call"
+title = "Tool call through the gateway"
+summary = "An agent asks for a tool. The gateway scans it, decides, forwards it, then scans and taints on the reply."
+
+[[route.step]]
+at = "mellyn.mcp_gateway:run_stdio_proxy"
+call = "strict_json_loads"
+to = "mellyn.core.strict_input:strict_json_loads"
+text = "Untrusted bytes arrive from the agent in size-limited frames and go through the strict JSON parser."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway.handle_message"
+call = "_valid_request_id"
+text = "The envelope is checked, then only a fixed set of MCP methods is dispatched. Anything else is refused."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._tools_call"
+call = "self._check_request_gate"
+text = "Arguments are capped at 64 KiB and scanned for canaries and secrets before any decision is made."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._tools_call"
+call = "self._verify_pinned_server"
+text = "For a pinned server, tool definitions are fetched and hashed again at call time. A mismatch becomes a denial."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._authorize"
+call = "self.authorizer.authorize"
+to = "mellyn.authorizer:Authorizer.authorize"
+text = "The router hands the exact call to the authorizer. Only ALLOW proceeds, except that observe mode also runs calls that would need approval."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer._authorize_locked"
+call = "self._check_hard_boundaries"
+text = "Once the session is known to be real, hard limits come first: allowed server, safe paths, safe argv, allowed URLs. A grant cannot override a denial here. Only an unlisted domain on a read-only URL argument can be sent to a person instead."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer._enforce_capability"
+call = "self.path_guard.validate_path"
+to = "mellyn.egress.guards:WorkspacePathGuard.validate_path"
+text = "Each argument that the tool's capability marks as a path is checked against the workspace."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer._authorize_locked"
+call = "self._evaluate_base_decision"
+text = "Risk tier, session taint and any matching policy rule give the base decision. Explicit deny rules have already won by here."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer._finalize"
+call = "self.audit.record"
+to = "mellyn.audit:AuditLogger.record"
+text = "The decision is written to the audit ledger before it is returned. If the write fails, the call does not go ahead."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._authorize_and_forward"
+call = "self.servers[server_name].request"
+to = "mellyn.stdio_downstream:StdioDownstream.request"
+text = "The call is forwarded to the downstream server, rebuilt from the fields that were authorized."
+
+[[route.step]]
+at = "mellyn.stdio_downstream:StdioDownstream.request"
+call = "self._write_with_deadline"
+text = "For a local server, the request is written to the child process with a deadline. Remote servers use http_downstream instead."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._authorize_and_forward"
+call = "self.authorizer.record_tool_result_taint"
+to = "mellyn.authorizer:Authorizer.record_tool_result_taint"
+text = "If the server wrote the reply, errors included, the session is tainted when that tool brings in untrusted content."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._apply_scanner"
+call = "scan_value"
+to = "mellyn.core.scan:scan_value"
+text = "If a scanner is configured, the reply is scanned before the agent sees it. In enforce mode with aad_kill_on_leak on, a canary match severs every server in the session."
+
+[[route]]
+id = "airlock-call"
+title = "Tool call through the Airlock"
+summary = "The single-server proxy: strict frames in, a pure policy verdict, a ledger entry, then the same checks on the reply."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy.run"
+call = "spawn_contained_subprocess"
+to = "mellyn.airlock.process:spawn_contained_subprocess"
+text = "The downstream server starts with an explicit minimal environment, inside a process group or Windows job."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._pump_client"
+call = "self._client_frames.read_frame"
+to = "mellyn.airlock.framing:BoundedLineReader.read_frame"
+text = "Client bytes are read in bounded lines. Oversized frames are dropped before parsing."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._handle_client_frame"
+call = "parse_jsonrpc_bytes"
+to = "mellyn.airlock.models:parse_jsonrpc_bytes"
+text = "The frame must match a strict JSON-RPC model. It is then re-encoded, and those exact bytes are what gets checked and forwarded."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._handle_client_request"
+call = "evaluate_tool_call"
+to = "mellyn.airlock.engine:evaluate_tool_call"
+text = "The proxy asks the policy engine for a verdict."
+
+[[route.step]]
+at = "mellyn.airlock.engine:evaluate_tool_call"
+call = "_evaluate_path_rules"
+text = "The engine checks size, canaries, tool allowlist, argument names, paths, regex rules, hidden Unicode and secrets. It has no network or disk-write side effects."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._handle_verdicted_client_call"
+call = "self._record_event"
+which = "last" # the first calls are the observe-mode records
+text = "The verdict is applied and recorded. A tool missing from the verified tools/list is blocked even if policy allows it."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._forward_in_flight"
+call = "self._write_downstream_bytes"
+text = "The request ID is tracked and the bytes go to the downstream server."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._handle_server_frame"
+call = "evaluate_tool_response"
+to = "mellyn.airlock.engine:evaluate_tool_response"
+which = "last" # the first call handles replies that arrive after a timeout
+text = "A reply must match an in-flight request ID. It is scanned before it is forwarded to the client."
+
+[[route]]
+id = "approval"
+title = "Human approval"
+summary = "How a blocked call becomes a short-lived grant for that exact call, and why the agent's own key cannot do it."
+
+[[route.step]]
+at = "mellyn.gateway_router:MCPGateway._authorize"
+call = "self.approvals.add"
+to = "mellyn.approvals:PendingApprovals.add"
+text = "The call is refused for now. The agent gets only an approval ID, not the reasons."
+
+[[route.step]]
+at = "mellyn.approvals:PendingApprovals.add"
+call = "extract_sensitive_targets"
+text = "The exact call is held in memory, with a redacted copy of its arguments for the person to read."
+
+[[route.step]]
+at = "mellyn.approvals:_ApprovalHandler._authorized"
+call = "self.server.credentials.verify"
+to = "mellyn.credentials:CredentialConfig.verify"
+text = "Every approval request must carry the approver key."
+
+[[route.step]]
+at = "mellyn.credentials:CredentialConfig.verify"
+call = "hmac.compare_digest"
+text = "The key is compared in constant time against a peppered digest for that role."
+
+[[route.step]]
+at = "mellyn.approvals:PendingApprovals.approve"
+call = "self._issue_and_audit"
+text = "The pending call is removed from the queue, so one approval ID is used once."
+
+[[route.step]]
+at = "mellyn.approvals:PendingApprovals._issue_and_audit"
+call = "self.authorizer.issue_grant"
+to = "mellyn.authorizer:Authorizer.issue_grant"
+text = "A grant is issued for that session, server, tool and full argument set, then audited."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer.issue_grants"
+call = "self._state.issue_grants"
+to = "mellyn.state_store:AuthorizerStateStore.issue_grants"
+text = "The state store saves the grant."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer._authorize_locked"
+call = "self._state.consume_grant"
+to = "mellyn.state_store:AuthorizerStateStore.consume_grant"
+text = "When the agent retries, the grant is spent atomically after every other check has passed."
+
+[[route]]
+id = "http-api"
+title = "Decision over the HTTP API"
+summary = "The route for custom harnesses. It protects only the calls that the harness chooses to submit."
+
+[[route.step]]
+at = "mellyn.api:_StrictJsonBodyLimitMiddleware.__call__"
+call = "strict_json_loads"
+to = "mellyn.core.strict_input:strict_json_loads"
+text = "Body size and JSON strictness are enforced before FastAPI parses the request."
+
+[[route.step]]
+at = "mellyn.api:create_app"
+call = "loaded.verify"
+to = "mellyn.credentials:CredentialConfig.verify"
+text = "Agent routes need the agent key and grant routes need the approver key. With no credentials configured, they answer 503."
+
+[[route.step]]
+at = "mellyn.api:create_app"
+call = "authorizer.authorize"
+to = "mellyn.authorizer:Authorizer.authorize"
+text = "The handler calls the same authorizer that the gateway uses."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer.authorize"
+call = "self._authorize_locked"
+text = "One lock covers the whole decision."
+
+[[route.step]]
+at = "mellyn.authorizer:Authorizer._finalize"
+call = "self.audit.record"
+to = "mellyn.audit:AuditLogger.record"
+text = "The decision is written to the audit ledger before it is returned."
+
+[[route]]
+id = "kill-switch"
+title = "Canary kill switch"
+summary = "What the Airlock does in enforce mode when a planted canary token shows up: record, kill, confirm, and only then answer."
+
+[[route.step]]
+at = "mellyn.airlock.engine:_scan_with_policy"
+call = "scan_payload"
+to = "mellyn.egress.scanner:scan_payload"
+text = "The engine scans with the policy's canary tokens. A match gives an AAD_FIRE verdict."
+
+[[route.step]]
+at = "mellyn.core.scan:scan_payload_core"
+call = "_canary_present_in_json_extracted"
+to = "mellyn.core.scan_canary:_canary_present_in_json_extracted"
+text = "The shared scanner looks for the canary through encodings and split fields."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._trigger_aad"
+call = "self._record_event"
+text = "The trigger is written to the ledger first. A failed write is reported but does not stop the kill."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._contain_downstream"
+call = "_hard_kill_subprocess"
+to = "mellyn.airlock.process:_hard_kill_subprocess"
+text = "The server's input is closed and the process is killed and reaped."
+
+[[route.step]]
+at = "mellyn.airlock.process:_hard_kill_subprocess"
+call = "job.terminate"
+text = "Windows ends the job object. POSIX kills the process group."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._trigger_aad"
+call = "self._record_aad_containment_confirmed"
+text = "Once the process has exited, a second linked entry confirms containment."
+
+[[route.step]]
+at = "mellyn.airlock.proxy:AirlockProxy._trigger_aad"
+call = "self._emit_client_error"
+text = "Only now does the client get its error, so a stalled client cannot delay the kill."
+
+[[route]]
+id = "audit-write"
+title = "Writing an audit entry"
+summary = "Hash first, redact second, chain third, check for surviving canaries, then write and sync."
+
+[[route.step]]
+at = "mellyn.audit:AuditLogger.record"
+call = "hash_arguments"
+text = "Arguments are reduced to a hash. Names that the policy does not know are hashed too."
+
+[[route.step]]
+at = "mellyn.audit:AuditLogger._emit"
+call = "self._core.append"
+to = "mellyn.core.audit:CoreAuditLedger.append"
+text = "Reasons and labels are scrubbed, then passed to the shared ledger. Any write error is raised to the caller."
+
+[[route.step]]
+at = "mellyn.core.audit:CoreAuditLedger._append_locked"
+call = "_sanitize_json_event"
+text = "Under an OS file lock, secrets and canaries are redacted a second time."
+
+[[route.step]]
+at = "mellyn.core.audit:CoreAuditLedger._write_entry"
+call = "sha256_canonical"
+to = "mellyn.core.normalize:sha256_canonical"
+text = "The entry is hashed together with the previous entry's hash."
+
+[[route.step]]
+at = "mellyn.core.audit:CoreAuditLedger._write_entry"
+call = "canary_present"
+to = "mellyn.core.scan_canary:canary_present"
+text = "The finished line is checked once more. If any canary survived, the write is refused."
+
+[[route.step]]
+at = "mellyn.core.audit:CoreAuditLedger._write_entry"
+call = "os.fsync"
+text = "The line is appended and synced to disk before the function returns."
