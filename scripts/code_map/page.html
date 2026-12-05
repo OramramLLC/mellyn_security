@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mellyn Code Map</title>
+<style>
+/* VOICE work: a reviewer's reference, dense and ordered
+   IDEA a transit map: modules are stations, security paths are numbered lines drawn across them
+   PICTURE the whole package on one board, with the chosen route, threat or module lit
+   COLOUR deep green board, white stations, pale lime route, sky for importers, coral for gaps
+   TYPE the system sans, so the file works offline and loads nothing
+   LAYOUT board left and reading panel right; below 860px the board sits on top of the panel */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0d1513);--ink:light-dark(#10211d,#e7efec);--soft:light-dark(#4d615b,#a3b5af);--rule:light-dark(#d5dfdb,#2a3a35);--tint:light-dark(#eef4f1,#16221e);--link:light-dark(#00594c,#9fe0cd);--gap:light-dark(#b8321c,#ff8f7c);
+--board:#00463c;--zone:#0a5247;--station:#11685a;--lime:#e6f5c8;--sky:#8fd0ff;--coral:#ff8a76}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;display:grid;grid-template:auto minmax(0,1fr)/minmax(0,1fr) clamp(360px,33vw,480px)}
+button,input{font:inherit;color:inherit}
+a{color:var(--link)}
+code{font:.875em/1.4 ui-monospace,"Cascadia Mono",Consolas,Menlo,monospace;overflow-wrap:anywhere}
+:focus-visible{outline:3px solid #ffb84d;outline-offset:2px}
+header{grid-column:1/-1;background:var(--board);color:#fff;display:flex;flex-wrap:wrap;align-items:center;gap:8px 28px;padding:14px 20px 12px;border-bottom:1px solid #2c7568}
+h1{font-size:26px;line-height:1.1;letter-spacing:-.02em;margin:0;font-weight:700}
+header p{margin:2px 0 0;font-size:14px;color:#cfe3dd}
+header p a{color:var(--lime)}
+header .find{margin-left:auto;display:flex;gap:8px;flex:0 1 360px}
+#q{width:100%;height:44px;border:1px solid #7fb3a7;border-radius:6px;background:#fff;color:#10211d;padding:0 12px;font-size:16px}
+#q::placeholder{color:#566a64}
+#boardbox{background:var(--board);color:#fff;overflow:auto;position:relative}
+#board{position:relative;padding:14px 20px 22px;display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.25fr) minmax(0,.95fr);align-content:start;gap:18px 18px;font-size:calc(14px*var(--z,1));width:calc(100%*var(--z,1))}
+#board svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.group{background:var(--zone);border-radius:8px;padding:8px 12px 14px}
+.group h2{font-size:1em;font-weight:600;margin:0 0 14px;color:#cfe3dd;position:relative;z-index:2}
+.group[data-id=airlock],.group[data-id=core]{grid-column:span 2}
+.stations{display:flex;flex-wrap:wrap;gap:12px 10px}
+.st{line-height:1.3;position:relative;z-index:2;background:var(--station);border:1.5px solid #4d9285;border-radius:6px;color:#fff;padding:.3em .6em;min-height:2.15em;cursor:pointer;text-align:left;display:inline-flex;gap:.5em;align-items:center}
+.st:hover{border-color:#fff}
+.st small{font-size:.93em;color:#b9d6ce;font-variant-numeric:tabular-nums}
+.lit .st:not(.on,.in,.out,.warn){opacity:.42}
+.st.on{background:#fff;border-color:#fff;color:#06332c;font-weight:600}
+.st.on small{color:#3c5a53;font-weight:400}
+.st.out{border-color:var(--lime);background:#2b7a57}
+.st.in{border-color:var(--sky);border-style:dashed;background:#1a5f76}
+.st.in small,.st.out small{color:#e3f0ec}
+.st.warn{border-color:var(--coral);border-width:2.5px}
+.st b{position:absolute;top:-.95em;right:-.4em;background:var(--lime);color:#06332c;border-radius:1em;font-size:.93em;line-height:1.45;padding:0 .5em;font-weight:700;white-space:nowrap}
+.st b.now{background:#ffb84d}
+.zoom{position:sticky;left:0;bottom:0;height:0;z-index:4}
+.zoom div{position:absolute;right:14px;bottom:14px;display:flex;background:#fff;color:#06332c;border-radius:6px;overflow:hidden}
+.zoom button{width:44px;height:44px;border:0;background:none;font-size:20px;cursor:pointer}
+.zoom button:hover{background:#e3efe9}
+aside{border-left:1px solid var(--rule);overflow:auto;background:var(--bg);scroll-padding-top:60px}
+nav{position:sticky;top:0;z-index:3;display:flex;background:var(--bg);border-bottom:1px solid var(--rule);padding:0 12px}
+nav a{flex:1;text-align:center;padding:11px 4px;min-height:46px;color:var(--soft);text-decoration:none;border-bottom:3px solid transparent;font-weight:600;font-size:15px}
+nav a:hover{color:var(--ink)}
+nav a[aria-current]{color:var(--ink);border-color:var(--link)}
+#panel{padding:18px 20px 48px}
+#panel h2{font-size:22px;line-height:1.2;letter-spacing:-.01em;margin:0 0 6px;overflow-wrap:anywhere}
+#panel h3{font-size:16px;margin:26px 0 6px}
+#panel p{margin:0 0 12px}
+.soft{color:var(--soft);font-size:14px}
+.pick{list-style:none;margin:0 0 20px;padding:0;border:1px solid var(--rule);border-radius:8px;overflow:hidden}
+.pick li+li{border-top:1px solid var(--rule)}
+.pick a{display:flex;gap:10px;padding:10px 12px;min-height:44px;color:inherit;text-decoration:none;align-items:baseline}
+.pick a:hover{background:var(--tint)}
+.pick a[aria-current]{background:var(--board);color:#fff;font-weight:600}
+.pick span{margin-left:auto;color:var(--soft);font-size:14px;white-space:nowrap}
+.pick a[aria-current] span{color:#cfe3dd}
+.steps{list-style:none;margin:14px 0;padding:0}
+.steps li{display:grid;grid-template-columns:32px minmax(0,1fr);gap:0 10px;padding:8px;border-radius:8px;position:relative}
+.steps li.now{background:var(--tint)}
+.steps button{width:32px;height:32px;border-radius:50%;border:0;background:var(--board);color:#fff;font-weight:700;font-size:14px;cursor:pointer;position:relative;z-index:1}
+.steps li.now button{background:#ffb84d;color:#2c1c00}
+.steps li:not(:last-child)::before{content:"";position:absolute;left:22px;top:24px;bottom:-12px;width:3px;background:var(--rule)}
+.steps p{margin:3px 0 2px!important}
+.rows{list-style:none;margin:0;padding:0;border-top:1px solid var(--rule)}
+.rows li{padding:8px 0;border-bottom:1px solid var(--rule)}
+.rows .r{float:right;margin-left:12px;color:var(--soft);font-size:14px;white-space:nowrap}
+.rows div{color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+.facts{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;gap:4px 16px;margin:14px 0;border-block:1px solid var(--rule);padding:10px 0}
+.facts dd{margin:0;font-size:22px;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums}
+.facts dt{font-size:14px;color:var(--soft);order:2}
+.facts div{display:flex;flex-direction:column}
+.key{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;color:var(--soft);margin:0 0 10px;padding:0;list-style:none}
+.key i{display:inline-block;width:22px;border-top:4px solid;vertical-align:middle;margin-right:6px}
+.gap{color:var(--gap);font-weight:600}
+details{margin-top:2px}
+summary{cursor:pointer;font-size:14px;color:var(--soft)}
+@media(max-width:860px){
+html,body{height:auto}
+body{display:block}
+header .find{margin-left:0;flex:1 1 100%}
+#boardbox{max-height:58vh}
+#board{padding:12px 14px 20px;gap:22px 12px}
+aside{border:0;overflow:visible}
+}
+@media(max-width:600px){
+#board{grid-template-columns:minmax(0,1fr)}
+.group,.group[data-id]{grid-column:auto}
+h1{font-size:23px}
+#panel{padding-inline:16px}
+nav{padding:0 6px}
+}
+@media(prefers-reduced-motion:no-preference){.st{transition:opacity .15s}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Mellyn Security code map</h1><p id="meta"></p></div>
+  <div class="find"><input id="q" type="search" autocomplete="off" aria-label="Search modules, classes and functions" placeholder="Search modules, classes, functions"></div>
+</header>
+<main id="boardbox" aria-label="Map of modules"><div id="board"></div>
+  <div class="zoom"><div><button id="zout" aria-label="Zoom out">−</button><button id="zin" aria-label="Zoom in">+</button></div></div>
+</main>
+<aside aria-label="Details">
+  <nav id="tabs"></nav>
+  <div id="panel" aria-live="polite"></div>
+</aside>
+<script type="application/json" id="data">__CODE_MAP_DATA__</script>
+<script>
+{
+const D = JSON.parse(document.getElementById('data').textContent);
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const rich = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+const plural = (n, one, many = one + 's') => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+const M = new Map(D.modules.map(m => [m.id, m]));
+const short = id => id === 'mellyn' ? 'mellyn package' : M.get(id).path.endsWith('__init__.py') ? id.split('.').pop() + ' package' : id.split('.').pop();
+const full = id => id.replace(/^mellyn\./, '');
+const slug = id => 'm-' + full(id).replace(/[._]/g, '-');
+const bySlug = new Map(D.modules.map(m => [slug(m.id), m.id]));
+const src = (path, line) => `${D.repo}/blob/${D.commit}/${path}${line ? '#L' + line : ''}`;
+const at = (path, line) => `<a href="${esc(src(path, line))}" target="_blank" rel="noopener">${line ? 'line ' + line : 'source'}</a>`;
+const mod = id => `<a href="#${slug(id)}">${esc(full(id))}</a>`;
+const importers = new Map(D.modules.map(m => [m.id, []]));
+for (const m of D.modules) for (const i of m.imports) importers.get(i.target).push({...i, from: m.id});
+const uniq = list => [...new Set(list)];
+const outOf = id => uniq(M.get(id).imports.map(i => i.target));
+const into = id => uniq(importers.get(id).map(i => i.from));
+const testCount = m => Object.values(m.tests).reduce((a, b) => a + b, 0);
+const links = D.modules.reduce((n, m) => n + outOf(m.id).length, 0);
+const TOUCH = {
+  process: ['Starts or kills processes', 'Direct calls that launch or signal another program.'],
+  network: ['Uses the network', 'Opens sockets, makes HTTP requests, or listens for them.'],
+  files: ['Changes files', 'Creates, writes, moves, deletes or re-permissions files.'],
+  environment: ['Reads environment variables', 'Where configuration and secrets can enter.'],
+  sqlite: ['Opens a SQLite database', 'Durable session, taint and grant state.'],
+  json: ['Parses JSON', 'Calls to the strict parser and to the plain json module.'],
+  crypto: ['Uses hashing or randomness', 'Calls into hmac, hashlib and secrets.'],
+};
+const TABS = [['routes', 'Routes'], ['threats', 'Threats'], ['reach', 'Reach'], ['checks', 'Checks']];
+let step = -1, zoom = 1, lines = [];
+
+$('meta').innerHTML = `${plural(D.modules.length, 'module')} and ${plural(links, 'import link')}, parsed from <a href="${esc(D.repo)}/tree/${esc(D.commit)}" target="_blank" rel="noopener">commit ${esc(D.commit.slice(0, 7))}</a> on ${esc(D.built)}${D.dirty ? '. Built with uncommitted changes, so some line links may be off' : ''}`;
+$('board').innerHTML = '<svg id="back" aria-hidden="true"></svg>' + D.groups.map(g => `<section class="group" data-id="${esc(g.id)}"><h2>${esc(g.title)}</h2><div class="stations">${g.modules.map(id => `<button class="st" data-m="${esc(id)}" title="${esc(M.get(id).path)}">${esc(short(id))} <small>${M.get(id).lines}</small></button>`).join('')}</div></section>`).join('') + '<svg id="front" aria-hidden="true" style="z-index:1"></svg>';
+const st = new Map([...document.querySelectorAll('.st')].map(b => [b.dataset.m, b]));
+
+// ---- Drawing ----
+const box = id => {
+  const a = st.get(id).getBoundingClientRect(), b = $('board').getBoundingClientRect();
+  return {x: a.left - b.left + a.width / 2, y: a.top - b.top + a.height / 2, w: a.width / 2, h: a.height / 2};
+};
+const edgePoint = (b, to, pad) => {
+  const dx = to.x - b.x, dy = to.y - b.y, k = Math.min((b.w + pad) / (Math.abs(dx) || 1e-6), (b.h + pad) / (Math.abs(dy) || 1e-6));
+  return {x: b.x + dx * Math.min(k, 1), y: b.y + dy * Math.min(k, 1)};
+};
+const curve = (from, to, bend) => {
+  const a = box(from), b = box(to), len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  const c = {x: (a.x + b.x) / 2 - (b.y - a.y) / len * bend, y: (a.y + b.y) / 2 + (b.x - a.x) / len * bend};
+  const p = edgePoint(a, c, 0), q = edgePoint(b, c, 5);
+  return `M${p.x.toFixed(1)} ${p.y.toFixed(1)}Q${c.x.toFixed(1)} ${c.y.toFixed(1)} ${q.x.toFixed(1)} ${q.y.toFixed(1)}`;
+};
+const marker = (id, color) => `<marker id="${id}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="${id === 'ar' ? 4 : 6}" markerHeight="${id === 'ar' ? 4 : 6}" orient="auto"><path d="M0 0L8 4L0 8z" fill="${color}"/></marker>`;
+const draw = () => {
+  $('back').innerHTML = $('board').classList.contains('lit') ? '' : D.modules.flatMap(m => outOf(m.id).map(t => `<path d="${curve(m.id, t, 18)}" fill="none" stroke="#bfe0d6" stroke-opacity=".2"/>`)).join('');
+  $('front').innerHTML = `<defs>${marker('al', '#e6f5c8')}${marker('as', '#8fd0ff')}${marker('ar', '#e6f5c8')}${marker('an', '#ffb84d')}</defs>` + lines.map(l => {
+    const [color, head, width, dash] = {out: ['#e6f5c8', 'al', 2, ''], in: ['#8fd0ff', 'as', 2, '6 4'], route: ['#e6f5c8', 'ar', 4.5, ''], now: ['#ffb84d', 'an', 5, '']}[l.kind];
+    return `<path d="${curve(l.from, l.to, l.kind === 'route' || l.kind === 'now' ? 26 : 14)}" fill="none" stroke="${color}" stroke-width="${width}" stroke-dasharray="${dash}" stroke-linecap="round" marker-end="url(#${head})"/>`;
+  }).join('');
+};
+const light = (classes, newLines = [], badges = new Map(), reveal = true) => {
+  lines = newLines;
+  for (const [id, b] of st) {
+    b.classList.remove('on', 'in', 'out', 'warn');
+    b.querySelector('b')?.remove();
+    for (const c of classes.get(id) || []) b.classList.add(c);
+    if (badges.has(id)) { const tag = document.createElement('b'); tag.textContent = badges.get(id).text; if (badges.get(id).now) tag.className = 'now'; b.append(tag); }
+  }
+  $('board').classList.toggle('lit', classes.size > 0);
+  draw();
+  const first = [...classes].find(([, c]) => c.includes('on'))?.[0];
+  if (reveal && first) {
+    const b = st.get(first).getBoundingClientRect(), v = $('boardbox').getBoundingClientRect();
+    if (b.top < v.top + 10 || b.bottom > v.bottom - 10) $('boardbox').scrollTop += b.top - v.top - v.height / 3;
+  }
+};
+
+// ---- Panels ----
+const showRoute = id => {
+  const r = D.routes.find(x => x.id === id) || D.routes[0];
+  if (step >= r.steps.length) step = -1;
+  const classes = new Map(), where = new Map(), path = [];
+  r.steps.forEach((s, i) => { if (s.to) { classes.set(s.to.module, ['out']); path.push({from: s.module, to: s.to.module, kind: i === step ? 'now' : 'out'}); } });
+  r.steps.forEach((s, i) => { classes.set(s.module, ['on']); where.set(s.module, [...(where.get(s.module) || []), i + 1]); });
+  r.steps.forEach((s, i) => { if (i && r.steps[i - 1].module !== s.module) path.push({from: r.steps[i - 1].module, to: s.module, kind: i === step ? 'now' : 'route'}); });
+  const drawn = new Map(), rank = {out: 0, route: 1, now: 2};
+  path.forEach(l => { const k = l.from + '>' + l.to; if (!drawn.has(k) || rank[l.kind] > rank[drawn.get(k).kind]) drawn.set(k, l); });
+  const runs = ns => ns.reduce((out, n) => { const l = out[out.length - 1]; if (l && l[1] === n - 1) l[1] = n; else out.push([n, n]); return out; }, []).map(([a, b]) => a === b ? a : `${a}–${b}`).join(', ');
+  light(classes, [...drawn.values()].sort((a, b) => rank[a.kind] - rank[b.kind]), new Map([...where].map(([m, ns]) => [m, {text: runs(ns), now: ns.includes(step + 1)}])));
+  $('panel').innerHTML = `<ul class="pick">${D.routes.map(x => `<li><a href="#r-${esc(x.id)}"${x === r ? ' aria-current="true"' : ''}>${esc(x.title)}<span>${x.steps.length} steps</span></a></li>`).join('')}</ul>
+    <h2>${esc(r.title)}</h2><p>${esc(r.summary)}</p><p class="soft">White stations run the numbered steps. Green ones are called along the way. Pick a number to highlight that step on the map.</p>
+    <ol class="steps">${r.steps.map((s, i) => `<li${i === step ? ' class="now"' : ''}><button data-step="${i}" aria-label="Show step ${i + 1} on the map">${i + 1}</button><div><p>${esc(s.text)}</p><div class="soft">${mod(s.module)} <code>${esc(s.scope)}</code> calls <code>${esc(s.call)}</code>, ${at(M.get(s.module).path, s.line)}${s.to ? `, which reaches ${mod(s.to.module)} <code>${esc(s.to.scope)}</code>, ${at(M.get(s.to.module).path, s.to.line)}` : ''}</div></div></li>`).join('')}</ol>
+    <p class="soft">The order and wording are a person's reading of the code, kept in <code>scripts/code_map/annotations.toml</code>. The build confirms that each function exists and still contains the linked call. Where a call could reach more than one class, such as local and remote servers, one is shown.</p>`;
+};
+const showThreats = id => {
+  const t = D.threats.find(x => x.id.toLowerCase() === id);
+  const list = `<ul class="pick">${D.threats.map(x => `<li><a href="#t-${x.id.toLowerCase()}"${x === t ? ' aria-current="true"' : ''}><code>${esc(x.id)}</code> ${rich(x.title)}</a></li>`).join('')}</ul>`;
+  if (!t) {
+    light(new Map());
+    $('panel').innerHTML = `<h2>${plural(D.threats.length, 'documented threat')}</h2><p>Pick one to light up the modules that its entry in <code>docs/THREAT_MODEL.md</code> names and the modules that its cited tests use.</p>${list}`;
+    return;
+  }
+  const classes = new Map();
+  t.tested.forEach(m => classes.set(m, ['in']));
+  t.named.forEach(m => classes.set(m, ['on']));
+  light(classes);
+  $('panel').innerHTML = `<p><a href="#threats">All threats</a></p><h2>${esc(t.id)}: ${rich(t.title)}</h2>
+    ${t.scenario ? `<h3>Attack</h3><p>${rich(t.scenario)}</p>` : ''}<h3>Mitigation, as documented</h3><p>${rich(t.mitigation)}</p><p class="soft"><a href="${esc(src('docs/THREAT_MODEL.md', t.line))}" target="_blank" rel="noopener">docs/THREAT_MODEL.md, line ${t.line}</a></p>
+    <h3>Modules the entry names (white on the map)</h3><p>${t.named.map(mod).join(', ') || 'None by exact name.'}</p>
+    ${t.tests.length ? `<h3>Modules its cited tests use (dashed blue)</h3><p>${t.tested.map(mod).join(', ') || 'None found.'}</p><h3>Cited tests</h3><ul class="rows">${t.tests.map(x => `<li><code>${esc(x.scope || x.path)}</code><div>${esc(x.path)}, ${at(x.path, x.line)}</div></li>`).join('')}</ul>` : '<h3>Cited tests</h3><p class="gap">This entry cites no tests.</p><p class="soft">Tests may still exist. The Airlock table in the threat model has no “Verified By” column.</p>'}`;
+};
+const showReach = kind => {
+  const all = k => D.modules.filter(m => m.touches[k]);
+  const current = TOUCH[kind] ? kind : 'process';
+  const hits = all(current);
+  light(new Map(hits.map(m => [m.id, ['on']])));
+  $('panel').innerHTML = `<ul class="pick">${Object.entries(TOUCH).map(([k, [name]]) => `<li><a href="#x-${k}"${k === current ? ' aria-current="true"' : ''}>${name}<span>${plural(all(k).length, 'module')}</span></a></li>`).join('')}</ul>
+    <h2>${TOUCH[current][0]}</h2><p>${TOUCH[current][1]}</p>${hits.map(m => `<h3>${mod(m.id)}</h3>${touchRows(m, current)}`).join('')}
+    <p class="soft" style="margin-top:20px">Only direct calls to the standard library and known packages are found. A module that reaches these through another module, or through an object it was handed, is not listed.</p>`;
+};
+const touchRows = (m, k) => `<ul class="rows">${m.touches[k].map(h => `<li><span class="r">${at(m.path, h.line)}</span><code>${esc(h.name)}</code><div>${h.in ? 'in ' + esc(h.in) : 'at module level'}</div></li>`).join('')}</ul>`;
+const showChecks = () => {
+  const code = D.modules.filter(m => !m.path.endsWith('__init__.py'));
+  const none = code.filter(m => !testCount(m));
+  const thin = code.filter(m => testCount(m)).sort((a, b) => b.lines / testCount(b) - a.lines / testCount(a)).slice(0, 8);
+  const top = code.slice().sort((a, b) => into(b.id).length - into(a.id).length).slice(0, 8);
+  const uncited = D.threats.filter(t => !t.tests.length);
+  light(new Map([...none, ...thin].map(m => [m.id, ['warn']])));
+  $('panel').innerHTML = `<h2>What to look at first</h2>
+    <h3>${none.length ? `${plural(none.length, 'module')} no test uses` : 'Every module is used by at least one test'}</h3>
+    ${none.length ? `<p class="gap">${none.map(m => mod(m.id)).join(', ')}</p>` : ''}
+    <p>These have the most code per test function that uses them. They are outlined in coral on the map.</p>
+    <ul class="rows">${thin.map(m => `<li><span class="r">${plural(m.lines, 'line')}, ${plural(testCount(m), 'test')}</span>${mod(m.id)}</li>`).join('')}</ul>
+    <p class="soft">A test counts when it refers to the module, directly or through helpers in <code>tests/</code>. This is not code coverage: a module can also run because another module calls it. ${plural(D.totalTests, 'test function')} in ${plural(D.testFiles, 'file')} were read.</p>
+    <h3>${D.drift.length ? `${plural(D.drift.length, 'place')} where the docs and code disagree` : 'No stale file names found in the docs'}</h3>
+    <ul class="rows">${D.drift.map(d => `<li>${esc(d.text)}<div><a href="${esc(src(d.doc, d.line))}" target="_blank" rel="noopener">${esc(d.doc)}, line ${d.line}</a></div></li>`).join('')}</ul>
+    <h3>${uncited.length ? `${plural(uncited.length, 'threat entry', 'threat entries')} without a cited test` : 'Every threat entry cites a test'}</h3>
+    <p>${uncited.map(t => `<a href="#t-${t.id.toLowerCase()}">${esc(t.id)}</a>`).join(', ')}</p>
+    <h3>${D.cycles.length ? `${plural(D.cycles.length, 'import cycle')}` : 'No import cycles'}</h3>
+    <p>${D.cycles.length ? D.cycles.map(c => c.map(mod).join(', ')).join('<br>') : 'No group of modules imports itself in a circle at load time.'}</p>
+    <h3>Most depended on</h3><p>A mistake in one of these reaches furthest, so they are good modules to read early.</p>
+    <ul class="rows">${top.map(m => `<li><span class="r">imported by ${into(m.id).length}</span>${mod(m.id)}</li>`).join('')}</ul>`;
+};
+const WHEN = {load: '', call: 'only when a function runs', types: 'for type checking only'};
+const importRows = (list, key, owner) => {
+  const groups = uniq(list.map(i => i[key])).sort();
+  return groups.length ? `<ul class="rows">${groups.map(g => `<li>${mod(g)}${list.filter(i => i[key] === g).map(i => `<div>${i.names.length ? `<code>${esc(i.names.join(', '))}</code>, ` : ''}${at(M.get(owner || i.from).path, i.line)}${i.via ? `, through ${esc(i.via)}` : ''}${WHEN[i.when] ? `, ${WHEN[i.when]}` : ''}</div>`).join('')}</li>`).join('')}</ul>` : '<p class="soft">None inside this package.</p>';
+};
+const showModule = id => {
+  const m = M.get(id), o = outOf(id), n = into(id), classes = new Map();
+  n.forEach(x => classes.set(x, ['in'])); o.forEach(x => classes.set(x, ['out'])); classes.set(id, ['on']);
+  light(classes, [...n.map(x => ({from: x, to: id, kind: 'in'})), ...o.map(x => ({from: id, to: x, kind: 'out'}))]);
+  const routes = D.routes.filter(r => r.steps.some(s => s.module === id || s.to?.module === id));
+  const threats = D.threats.filter(t => t.named.includes(id) || t.tested.includes(id));
+  const tests = Object.entries(m.tests), touched = Object.keys(TOUCH).filter(k => m.touches[k]);
+  $('panel').innerHTML = `<h2>${esc(full(id))}</h2><p class="soft"><a href="${esc(src(m.path))}" target="_blank" rel="noopener">${esc(m.path)}</a>${m.commands.length ? `, run as <code>${esc(m.commands.join(', '))}</code>` : m.runnable ? `, run as <code>python -m ${esc(id)}</code>` : ''}</p>
+    <p>${rich(m.doc) || 'No module docstring.'}</p>
+    <dl class="facts"><div><dt>lines</dt><dd>${m.lines}</dd></div><div><dt>imports</dt><dd>${o.length}</dd></div><div><dt>imported by</dt><dd>${n.length}</dd></div><div><dt>tests using it</dt><dd>${testCount(m)}</dd></div></dl>
+    <ul class="key"><li><i style="border-color:#5f9c2f"></i>it imports</li><li><i style="border-color:#2f8fd0;border-top-style:dashed"></i>imports it</li></ul>
+    ${routes.length ? `<h3>Security routes through it</h3><p>${routes.map(r => `<a href="#r-${esc(r.id)}">${esc(r.title)}</a>`).join(', ')}</p>` : ''}
+    ${threats.length ? `<h3>Threat entries linked to it</h3><p>${threats.map(t => `<a href="#t-${t.id.toLowerCase()}" title="${esc(t.title)}">${esc(t.id)}</a>`).join(', ')}</p>` : ''}
+    <h3>Defines</h3>${m.symbols.length ? `<ul class="rows">${m.symbols.map(s => `<li><span class="r">${at(m.path, s.line)}</span><code>${esc(s.name)}${s.kind === 'function' ? '()' : ''}</code>${s.doc ? `<div>${rich(s.doc)}</div>` : ''}${s.methods.length ? `<details><summary>${plural(s.methods.length, 'method')}</summary>${s.methods.map(x => `<div><code>${esc(x.name)}</code>, ${at(m.path, x.line)}</div>`).join('')}</details>` : ''}</li>`).join('')}</ul>` : '<p class="soft">No classes or functions. It only re-exports names.</p>'}
+    <h3>Imports</h3>${importRows(m.imports, 'target', id)}
+    <h3>Imported by</h3>${importRows(importers.get(id), 'from')}
+    ${touched.map(k => `<h3>${TOUCH[k][0]}</h3>${touchRows(m, k)}`).join('')}
+    <h3>Tests that use it</h3>${tests.length ? `<ul class="rows">${tests.map(([p, c]) => `<li><span class="r">${plural(c, 'test')}</span><a href="${esc(src(p))}" target="_blank" rel="noopener">${esc(p.replace('tests/', ''))}</a></li>`).join('')}</ul>` : '<p class="gap">No test refers to this module.</p>'}`;
+};
+const showSearch = q => {
+  const want = q.toLowerCase(), found = [];
+  for (const m of D.modules) {
+    const hits = m.symbols.flatMap(s => [{name: s.name, line: s.line}, ...s.methods.map(x => ({name: `${s.name}.${x.name}`, line: x.line}))]).filter(s => s.name.toLowerCase().includes(want));
+    const named = full(m.id).toLowerCase().includes(want) || m.path.toLowerCase().includes(want);
+    if (named || hits.length) found.push({m, hits, named});
+  }
+  found.sort((a, b) => b.named - a.named || b.hits.length - a.hits.length);
+  light(new Map(found.map(f => [f.m.id, ['on']])));
+  $('panel').innerHTML = `<h2>${found.length ? `${plural(found.length, 'module')} matching “${esc(q)}”` : `Nothing matches “${esc(q)}”`}</h2>
+    ${found.length ? `<ul class="rows">${found.map(f => `<li>${mod(f.m.id)}${f.hits.slice(0, 12).map(h => `<div><code>${esc(h.name)}</code>, ${at(f.m.path, h.line)}</div>`).join('')}${f.hits.length > 12 ? `<div>and ${f.hits.length - 12} more</div>` : ''}</li>`).join('')}</ul>` : '<p>Search covers module paths, class names, functions and methods.</p>'}`;
+};
+
+// ---- Navigation: the hash is the only state, so every view can be linked and Back works ----
+const render = () => {
+  const q = $('q').value.trim(), h = location.hash.slice(1);
+  const tab = q || bySlug.has(h) ? '' : h === 'threats' || h.startsWith('t-') ? 'threats' : h === 'reach' || h.startsWith('x-') ? 'reach' : h === 'checks' ? 'checks' : 'routes';
+  $('tabs').innerHTML = TABS.map(([id, name]) => `<a href="#${id}"${id === tab ? ' aria-current="page"' : ''}>${name}</a>`).join('');
+  if (q) showSearch(q);
+  else if (bySlug.has(h)) showModule(bySlug.get(h));
+  else if (tab === 'threats') showThreats(h.slice(2));
+  else if (tab === 'reach') showReach(h.slice(2));
+  else if (tab === 'checks') showChecks();
+  else showRoute(h.slice(2));
+};
+const go = () => { step = -1; $('q').value = ''; render(); document.querySelector('aside').scrollTop = 0; };
+addEventListener('hashchange', go);
+$('q').addEventListener('input', render);
+$('board').addEventListener('click', e => { const b = e.target.closest('.st'); if (b) { if (location.hash === '#' + slug(b.dataset.m)) go(); else location.hash = slug(b.dataset.m); } });
+document.querySelector('aside').addEventListener('click', e => {
+  const b = e.target.closest('[data-step]'), a = e.target.closest('a[href^="#"]');
+  if (b) { const n = +b.dataset.step; step = step === n ? -1 : n; render(); document.querySelector(`[data-step="${n}"]`).focus({preventScroll: true}); }
+  else if (a && a.getAttribute('href') === location.hash) { e.preventDefault(); go(); }
+});
+addEventListener('keydown', e => {
+  if (e.key === '/' && document.activeElement !== $('q')) { e.preventDefault(); $('q').focus(); }
+  if (e.key === 'Escape' && $('q').value) { $('q').value = ''; render(); }
+});
+const setZoom = z => { zoom = Math.min(2, Math.max(.8, z)); $('board').style.setProperty('--z', zoom); draw(); };
+$('zin').addEventListener('click', () => setZoom(zoom + .2));
+$('zout').addEventListener('click', () => setZoom(zoom - .2));
+const resized = new ResizeObserver(draw);
+resized.observe($('board'));
+render();
+}
+</script>
+</body>
+</html>
