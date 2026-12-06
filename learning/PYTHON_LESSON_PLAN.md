@@ -1,9 +1,11 @@
 # Python from zero, using Mellyn
 
-This plan takes you from no Python to reading Mellyn's authorizer and building a small airlock of your own.
+This plan takes you from no Python to reading Mellyn's authorizer and building a small airlock of your own, then to
+explaining and changing Mellyn's code while an interviewer asks why.
 Every lesson teaches a language feature through code that is already in this repository.
 
-- **Size:** 22 lessons of roughly 60 to 90 minutes. At three a week, that is about two months.
+- **Size:** 22 lessons of roughly 60 to 90 minutes. At three a week, that is about two months. Eight interview practice
+  sessions follow.
 - **Order:** each lesson uses only what earlier ones covered, so do them in sequence.
 - **You need:** this repository, a terminal and a text editor. You do not need any prior programming.
 
@@ -67,6 +69,7 @@ Save each exercise there as `lesson01.py`, `lesson02.py` and so on, and run it f
 | 4. Structure | 12–16 | Mellyn's models, schemas and tests |
 | 5. Systems | 17–20 | Process isolation, the grant store, the API, stdio framing |
 | 6. Putting it together | 21–22 | The authorizer, end to end |
+| 7. Interview practice | Interviews 1–8 | Any of it, out loud, under questioning |
 
 ---
 
@@ -502,6 +505,135 @@ with yours, work out which is right and why. Write half a page on what your airl
 
 ---
 
+## Unit 7: Interview practice
+
+These sessions turn what you have learned into answers you can give under pressure. An AI plays the interviewer.
+Start each session with:
+
+*"Run Interview 3 from learning/PYTHON_LESSON_PLAN.md. Be the interviewer. Ask one question at a time, don't hint unless
+I ask, and score me against Done when at the end."*
+
+- **Answer out loud first,** then type what you said. Interviews are spoken.
+- **When you don't know, say what you would check and where.** "I'd look at the order of checks in `classify_url`" is a
+  good answer. A confident guess is not.
+- **Make live changes on a practice branch** (`git switch -c practice`) and undo them afterwards, as in Lesson 16.
+- **Repeat any session that ends with something you couldn't explain.** Interview 8 is meant to be repeated.
+
+Interview 1 needs no Python. Do it before your first job application, even if that comes before the course ends.
+
+### Interview 1: Your pitch and the honest answer
+
+- **Prepare:** the opening of the [README](../README.md), its Request Flow diagram and its "Threat-Model Scope" section.
+  Then choose three entries in the [CHANGELOG decision log](../CHANGELOG.md) that you can explain: the problem, what was
+  chosen and what was given up.
+- **Expect:** "Tell me about a project you're proud of." "Why did you build it?" "Who wrote the code?" "What doesn't it
+  protect against?" "What would you change?"
+- **The honest answer:** say plainly who designed it, who wrote the code, and what you have learned since. If AI coding
+  agents wrote most of it under your review, say so once, then show that you can explain it. Don't hide it and don't
+  apologise for it.
+- **Done when:** you can give a two-minute pitch without notes that a non-engineer could follow, answer "who wrote it?" in
+  one honest sentence, and name two things Mellyn deliberately does not do.
+
+### Interview 2: The URL check
+
+- **Prepare:** [`classify_url`](../src/mellyn/egress/guards.py#L154-L208), last read in Lesson 4.
+- **Expect:** walk through it from top to bottom, saying what each `return` stops. Then: why check both `parsed.scheme`
+  and `startswith("https://")`? Why refuse `https://example.com@evil.com/`? Why refuse IP addresses, even public ones?
+  Why is `unlisted_domain` a different answer from `deny`? What does the class docstring's warning about DNS rebinding
+  mean?
+- **Live change:** refuse any URL that names a port other than 443. Decide where in the function the check belongs, then
+  try it in the Python prompt (`.\.venv\Scripts\python.exe`):
+
+```python
+from mellyn.egress.guards import EgressValidator
+
+v = EgressValidator(frozenset({"example.com"}))
+for url in ["https://example.com/", "https://example.com:443/", "https://example.com:8443/"]:
+    print(url, v.classify_url(url))
+```
+
+- **Done when:** the first two are allowed, the third is denied with your reason, `tests.unit.test_guard_boundaries`
+  still passes, and you can say why your check sits where it does.
+
+### Interview 3: The file path check
+
+- **Prepare:** [`validate_path`](../src/mellyn/egress/guards.py#L302-L358), last read in Lessons 7 and 13.
+- **Expect:** why are trailing dots and spaces checked before `resolve()`? Why resolve the path and then check that the
+  result is inside the workspace, instead of searching the text for `..`? What does `resolve()` do with a symbolic link,
+  and why does that matter? Why is `.env.example` let through? Why are guardrail paths protected only from writes?
+- **Live change:** an interviewer says backups keep leaking. Change one line so that no path through a folder named
+  `backups` can be read, then show:
+
+```python
+from pathlib import Path
+
+from mellyn.egress.guards import WorkspacePathGuard
+
+g = WorkspacePathGuard(Path.cwd())
+for p in ["README.md", "backups/db.sql", "BACKUPS/db.sql", "src/backups.py"]:
+    print(p, g.validate_path(p))
+```
+
+- **Done when:** only `README.md` and `src/backups.py` are allowed, the guard tests still pass, and you can explain why
+  the uppercase spelling is caught without any extra code.
+
+### Interview 4: Pinned tools and the rug pull
+
+- **Prepare:** [`verify_tools_list`](../src/mellyn/airlock/engine.py#L140-L209).
+- **Expect:** what is a rug pull, and how does a SHA-256 pin catch one? Why is invisible Unicode checked before the pins?
+  Why does a missing pin get `BLOCK` while a mismatch gets `AAD_FIRE`? What can a pin *not* catch? Think about a tool that
+  was already malicious on the day you pinned it.
+- **Live coding, without changing Mellyn:** in a new file, write `changed_tools(old, new)`. Both arguments are
+  dictionaries from tool name to pin. Return three sorted lists: the tools added, removed and changed. Test it with fake
+  pins such as `"a" * 64`.
+- **Done when:** your function handles a tool that is added, one that is removed, one that changes and one that stays
+  the same, and you can explain each `return` in `verify_tools_list` in one sentence.
+
+### Interview 5: The audit log
+
+- **Prepare:** [`_write_entry`](../src/mellyn/core/audit.py#L618-L675) and your Lesson 10 chain.
+- **Expect:** what goes into `entry_hash`, and why is `prev_hash` part of it? Why is the event redacted before it is
+  written? What does the canary loop just before the write do, and why raise an error instead of writing? What does
+  `fsync` add? Could someone who can edit the file rewrite every entry and recompute every hash? What would catch that?
+- **Live coding, without notes:** in 20 minutes, write `build_chain` and `first_bad_entry` from Lesson 10 again, without
+  opening your old file.
+- **Done when:** your chain catches an edited entry, and you can explain why removing entries from the end needs an
+  anchor and why a plain hash chain is not a signature.
+
+### Interview 6: One tool call, start to finish
+
+- **Prepare:** your Lesson 21 notes and [`_authorize_locked`](../src/mellyn/authorizer.py#L531-L662).
+- **Expect:** the interviewer names one of the Lesson 21 calls and asks for its decision and the line responsible. Then:
+  which checks run before policy and grants, and why in that order? What is taint, and why does it never wear off? Why is
+  a grant used once and tied to exact arguments? What should happen if an unexpected error is raised halfway through?
+- **Live:** the interviewer gives you two calls you have not seen. Predict each decision before running it with the
+  `ask` helper from Lesson 21.
+- **Done when:** you can explain any decision in under a minute while pointing at the line, and each prediction is either
+  right or you can say exactly where your reasoning went wrong.
+
+### Interview 7: Defend the numbers, then attack the design
+
+- **Prepare:** the README's Evaluation Snapshot; the "Cross-Suite Summary" and "Honest Trade-Offs & Limitations" sections
+  of [EVALUATION_RESULTS.md](../docs/EVALUATION_RESULTS.md); and the "Residual Risks" and "Non-Goals" sections of
+  [THREAT_MODEL.md](../docs/THREAT_MODEL.md).
+- **Expect:** what does attack success rate measure? What does `0/629` show, and what does it not show? Why does strict
+  mode lower benign task completion? Then the question every security interview gets to: "How would you attack Mellyn?"
+- **Done when:** you can explain the headline result and its caveat in plain words, and name three realistic attacks
+  with the layer that stops each one, or say honestly that none does. Approval fatigue, a compromised allowlisted domain
+  and a tool misused within its own rules are good places to start.
+
+### Interview 8: Full mock interview
+
+- **Prepare:** nothing new.
+- **Format:** 45 minutes. Your pitch, one walkthrough from Interviews 2 to 6 chosen by the interviewer, one live change
+  you have not seen, one "how would you attack it?" question, and one story about a bug you found, in your own exercises
+  or in Mellyn. [VERIFICATION_ARCHITECTURE.md](../docs/VERIFICATION_ARCHITECTURE.md) lists nine real bugs caught during
+  verification; know at least one well.
+- **Done when:** you finish without notes and the feedback lists nothing you couldn't explain. Repeat it before each
+  real interview.
+
+---
+
 ## What this plan leaves out
 
 | Skipped | Why |
@@ -545,3 +677,11 @@ After the capstone, continue with the "Reviewer Audit Map" in the [README](../RE
 - [ ] 20 Just enough async
 - [ ] 21 Follow one tool call through Mellyn
 - [ ] 22 Capstone, your own mini airlock
+- [ ] Interview 1 Your pitch and the honest answer
+- [ ] Interview 2 The URL check
+- [ ] Interview 3 The file path check
+- [ ] Interview 4 Pinned tools and the rug pull
+- [ ] Interview 5 The audit log
+- [ ] Interview 6 One tool call, start to finish
+- [ ] Interview 7 Defend the numbers, then attack the design
+- [ ] Interview 8 Full mock interview
