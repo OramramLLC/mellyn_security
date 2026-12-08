@@ -61,8 +61,9 @@ See [docs/VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md) for v
 | **Held-Out Unseen MCP Tools & Dev Corpus** | `10` zero-overlap MCP tools (`modal_r1_heldout`) + `76` real dev calls across `18` sessions | Unseen tools: **0/12** (`0.00%`) ASR vs. `9/12` baseline; Dev corpus: **0/76 (0.00%)** hard-deny FPR | `schema_blind_supervised` hit **100.00% (8/8)** benign utility; dev corpus `7.89%–13.16%` approval friction (`p50 < 6 ms`). |
 | **`mcp-fuzzer` & `Promptfoo`** | Live stdio protocol fuzzer (`25` runs + `8` smoke probes) & `12`-case A/B suite | **8 / 8** smoke PASS; `0/5` malformed `InitializeRequest`; **12 / 12** Promptfoo PASS (vs. `6/12` off) | `26` grouped fuzzer findings triaged to `0` confirmed defects against `mellyn-ir` ledger evidence. |
 | **Cryptographic Ledger Audit (`mellyn-ir`)** | SHA-256 hash-chain + manifest verification (`python scripts/verify_evidence_pack.py`) | **89 / 89** committed audit ledgers `PASS` (`exit=0`) across `39` JSON scorecards/reports | Reperformability gate pinned in [`tests/test_evidence_reperformability.py`](tests/test_evidence_reperformability.py) via [MANIFEST.sha256](evals/evidence/MANIFEST.sha256). |
+| **Load & Cost-of-Security** | Linux `enterprise` suite (`evals/loadtest/`): `20`-session Airlock fleet + separate-process `mellyn.api` (`c=1..64`) | **`2 / 2`** concurrent AAD kills (`0` sibling errors, `0` canary leaks); **`22 / 22`** & **`6,559`-entry** ledgers `VALID` | Airlock adds **`+6.38 ms` p50** (`934.3 calls/s`); durable HTTP Authorizer hits **`856.5 RPS`** (`734 RPS` at `c=64`, **`76.4 MiB`** server RSS). See [docs/PERFORMANCE_AND_SIZING.md](docs/PERFORMANCE_AND_SIZING.md). |
 
-Full methodology, 95% confidence intervals, paired McNemar tests, and per-suite breakdowns live in [docs/EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md) and [evals/README.md](evals/README.md).
+Full methodology, 95% confidence intervals, paired McNemar tests, and per-suite breakdowns live in [docs/EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), [docs/PERFORMANCE_AND_SIZING.md](docs/PERFORMANCE_AND_SIZING.md), and [evals/README.md](evals/README.md).
 
 ---
 
@@ -142,7 +143,7 @@ See [deploy/README.md](deploy/README.md) for container networking, secret-file c
 - `deploy/` — Hardened Docker Compose & Squid egress proxy stack ([deploy/README.md](deploy/README.md)) and pinned lockfiles.
 - `evals/` — Harnesses for `mcp-fuzzer`, `Promptfoo`, `AgentDojo`, unseen-tool held-out & benign-corpus suites, Modal GPU runner (`evals/modal_eval.py`), Colab L4/A100 notebook, and primary [`evals/evidence/`](evals/evidence/) (`MANIFEST.sha256`) ([evals/README.md](evals/README.md)).
 - `examples/airlock_demo/` — Self-contained end-to-end Airlock demo and reviewed starter policy.
-- `docs/` — [ARCHITECTURE.md](docs/ARCHITECTURE.md), [THREAT_MODEL.md](docs/THREAT_MODEL.md), [VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md), [EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), and [docs/grc/](docs/grc/) governance/control evidence alongside [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [RISK_REGISTER.md](RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](INCIDENT_DRILL_001.md).
+- `docs/` — [ARCHITECTURE.md](docs/ARCHITECTURE.md), [THREAT_MODEL.md](docs/THREAT_MODEL.md), [VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md), [EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), [PERFORMANCE_AND_SIZING.md](docs/PERFORMANCE_AND_SIZING.md), and [docs/grc/](docs/grc/) governance/control evidence alongside [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [RISK_REGISTER.md](RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](INCIDENT_DRILL_001.md).
 - `tests/` — Unit, property/stateful fuzzing, OpenAPI/wire fuzzing, AST architecture invariants, HTTP/OAuth, gateway, and end-to-end suites.
 
 ---

@@ -456,6 +456,7 @@ class AuditLogger:
         session_known: bool = True,
         tool_known: bool = True,
         server_known: bool = True,
+        args_sha256: str | None = None,
     ) -> AuditEvent:
         safe_session = session_id if session_known else hash_untrusted_identifier("unknown_ses", session_id)
         safe_tool = tool_name if tool_known else hash_untrusted_identifier("untrusted_tool", tool_name)
@@ -488,7 +489,7 @@ class AuditLogger:
             risk_tier=risk_tier.value,
             tainted=tainted,
             taint_sources=rendered_taints,
-            args_sha256=hash_arguments(arguments),
+            args_sha256=args_sha256 if args_sha256 is not None else hash_arguments(arguments),
             reasons=list(reasons),
             policy_id=policy_id,
             grant_id=grant_id,

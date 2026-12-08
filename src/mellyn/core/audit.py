@@ -130,6 +130,10 @@ from mellyn.core.scan_canary import (
     _split_fragments_cover_canary as _split_fragments_cover_canary,
 )
 from mellyn.core.scan_canary import (
+    any_canary_present,
+    any_canary_present_in_json,
+)
+from mellyn.core.scan_canary import (
     canary_present as canary_present,
 )
 from mellyn.core.scan_canary import (
@@ -191,7 +195,7 @@ def _redact_json_value(
 
 
 def _split_canary_in(value: JsonValue, canary_tokens: tuple[str, ...]) -> bool:
-    return any(canary_present_in_json(value, canary) for canary in canary_tokens)
+    return any_canary_present_in_json(value, canary_tokens)
 
 
 def _carries_canary_piece(value: JsonValue, canary_tokens: tuple[str, ...]) -> bool:
@@ -256,7 +260,7 @@ def _sanitize_json_event(
             if scrubbed.get(field) is not None:
                 scrubbed[field] = "[REDACTED_CANARY]"
         sid = scrubbed.get("session_id")
-        if isinstance(sid, str) and any(canary_present(sid, c) for c in canary_tokens):
+        if isinstance(sid, str) and any_canary_present(sid, canary_tokens):
             scrubbed["session_id"] = "[REDACTED_CANARY]"
         if isinstance(scrubbed.get("metadata"), dict):
             scrubbed["metadata"] = {"redacted": "[REDACTED_CANARY]"}
@@ -350,7 +354,7 @@ def _sanitize_event(
                 for rec in safe_redactions
             ]
             sid = safe_meta.get("session_id")
-            keep_sid = isinstance(sid, str) and not any(canary_present(sid, c) for c in canary_tokens)
+            keep_sid = isinstance(sid, str) and not any_canary_present(sid, canary_tokens)
             safe_meta = (
                 {"session_id": sid, "redacted": "[REDACTED_CANARY]"} if keep_sid else {"redacted": "[REDACTED_CANARY]"}
             )
@@ -646,9 +650,12 @@ class CoreAuditLedger:
         line_text = line_bytes.decode("utf-8")
 
         # Hard defense-in-depth invariant: refuse to flush if any canary form survived sanitization.
-        for canary in self.canary_tokens:
-            if canary in line_text or canary_present(line_text, canary) or canary_present_in_json(entry_obj, canary):
-                raise RuntimeError("Audit redaction invariant violated: canary value survived sanitization.")
+        if self.canary_tokens and (
+            any(canary in line_text for canary in self.canary_tokens)
+            or any_canary_present(line_text, self.canary_tokens)
+            or any_canary_present_in_json(entry_obj, self.canary_tokens)
+        ):
+            raise RuntimeError("Audit redaction invariant violated: canary value survived sanitization.")
 
         if fd is not None:
             payload_line = line_bytes + b"\n"

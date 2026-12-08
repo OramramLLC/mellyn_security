@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator
 from urllib.parse import unquote
 
 from mellyn.core.normalize import normalize_str
-from mellyn.core.scan_canary import redact_canary_in_text
+from mellyn.core.scan_canary import redact_canaries_in_text
 from mellyn.core.scan_text import (
     _ENCODED_SECRET_DECODERS,
     ScanFinding,
@@ -263,10 +263,7 @@ def redact_core_secrets(
     Base32, Base64, reversed, interleaved) and all 13 known credential patterns (raw, normalized, 1x/2x
     percent-decoded, escaped, and encoded). High-entropy strings without a rule/canary match stay intact.
     """
-    sanitized = text
-    for canary in canary_tokens:
-        if canary:
-            sanitized, _ = redact_canary_in_text(sanitized, canary)
+    sanitized = redact_canaries_in_text(text, canary_tokens) if canary_tokens else text
 
     scratch_findings: list[ScanFinding] = []
     if sanitized == "[REDACTED_CANARY]" and text != "[REDACTED_CANARY]":

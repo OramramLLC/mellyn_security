@@ -152,13 +152,22 @@ class ApprovalGrant:
         check_time = now or utc_now()
         return check_time < self.expires_at
 
-    def matches(self, request: ToolCallRequest, now: datetime | None = None) -> bool:
+    def matches(
+        self,
+        request: ToolCallRequest,
+        now: datetime | None = None,
+        *,
+        request_arguments_json: str | None = None,
+    ) -> bool:
         if not self.is_valid(now):
             return False
-        try:
-            req_json = canonical_json(request.arguments)
-        except (TypeError, ValueError):
-            return False
+        if request_arguments_json is not None:
+            req_json = request_arguments_json
+        else:
+            try:
+                req_json = canonical_json(request.arguments)
+            except (TypeError, ValueError):
+                return False
         return (
             self.session_id == request.session_id
             and self.tool_name == request.tool_name

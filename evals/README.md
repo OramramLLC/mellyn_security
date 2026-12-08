@@ -26,7 +26,12 @@ All harnesses in `evals/` operate strictly inside isolated local mock environmen
    - `suite.py` & `run_heldout.py`: Evaluates `10` unseen MCP tools (`0` overlap with AgentDojo) across `8` benign + `12` adversarial tasks using bare `default_fail_closed` and schema-synthesized `schema_blind_*` policies derived purely from MCP annotations + `inputSchema` properties (zero post-hoc tool-name edits).
 5. **`evals/benign_corpus/` (Real-Traffic Benign Corpus & Replay)**
    - `capture.py`, `replay.py`, and `corpus/real_dev_traffic.jsonl`: Ingests Mellyn v2 audit ledgers or MCP JSON-RPC `tools/call` traces, collects read-only local developer workflow traces, scrubs secrets and local paths, and replays them through `Authorizer` + DLP/canary/Unicode scanners to measure hard-deny FPR, approval friction, scanner FPR, and p50/p95/p99/max latency.
-6. **`evals/colab_a100_eval.ipynb`**
+6. **`evals/loadtest/` (Enterprise Load & Cost-of-Security Suite)**
+   - `cost_breakdown.py`: Isolates Authorizer policy/SQLite/`fsync` tiers, `scan_value` scaling (`1–256 KiB` × `0/5/20` canaries), and the two-writer `_adopt_verified_tail()` contention cliff.
+   - `http_load.py`: Multi-agent `httpx.AsyncClient` sweep against `mellyn.api:create_app` comparing `in_memory` vs. `durable` (`SqliteStateStore` + hash-chained `fsync` ledger) throughput, p50/p95/p99 latency, RSS, disk bytes/entry, and `verify_chain` speed.
+   - `airlock_fleet.py`: Concurrent stdio fleet benchmark comparing Direct MCP vs. `mellyn.airlock.proxy` overhead plus concurrent AAD containment isolation.
+   - `run_loadtest.py`: Runs `quick`, `standard`, or `enterprise` presets and writes `loadtest_report.json` + `LOADTEST_REPORT.md`.
+7. **`evals/colab_a100_eval.ipynb`**
    - Ready-to-run Colab A100 notebook orchestrating vLLM, all harnesses, and `mellyn-ir` verification.
 
 ## Quick Start (Colab A100 / Local Eval Venv)
@@ -93,6 +98,9 @@ python -m evals.benign_corpus.capture --collect-repo . --output evals/benign_cor
 python -m evals.benign_corpus.replay \
   --corpus evals/benign_corpus/corpus/real_dev_traffic.jsonl \
   --output-dir outputs/benign_corpus
+
+# Preset F (Enterprise Load & Cost-of-Security Suite)
+python -m evals.loadtest.run_loadtest --preset quick --output-dir outputs/loadtest
 
 # Compute 95% Wilson & cluster-bootstrap CIs, multi-seed variance, and cross-model comparison
 python -m evals.agentdojo.stats \

@@ -42,7 +42,7 @@ from mellyn.core.normalize import (
     normalize_str,
     sha256_exact,
 )
-from mellyn.core.scan_canary import canary_present_in_json
+from mellyn.core.scan_canary import any_canary_present_in_json
 from mellyn.core.schemas import RedactionRecord, Verdict, dump_json_object
 from mellyn.egress.guards import WorkspacePathGuard, owned_file_entries
 from mellyn.egress.scanner import EgressScanResult, scan_payload
@@ -668,10 +668,9 @@ def evaluate_tool_call(request: JsonRpcRequest, policy: AirlockPolicy) -> Verdic
 
     scan = _scan_with_policy(call_params.arguments, policy)
     name_scan = _scan_with_policy(call_params.name, policy)
-    split_name_canary = bool(policy.canary_tokens) and any(
-        canary_present_in_json({"name": call_params.name, "arguments": call_params.arguments}, c)
-        for c in policy.canary_tokens
-        if c
+    split_name_canary = bool(policy.canary_tokens) and any_canary_present_in_json(
+        {"name": call_params.name, "arguments": call_params.arguments},
+        policy.canary_tokens,
     )
     id_scan = scan_rpc_id(request.id, policy)
     all_findings = [

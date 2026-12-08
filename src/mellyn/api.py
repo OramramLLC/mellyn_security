@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import contextlib
+import hashlib
+import importlib
+import itertools
 import json
+import math
 import os
+import queue
+import socket
 import sys
-from collections.abc import AsyncIterator, Callable, Sequence
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, Literal
+from typing import IO, Any, Literal, TypeVar
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -29,7 +42,17 @@ from mellyn.unified_config import load_policy_and_canaries_any as _load_policy_a
 
 MAX_ARGUMENTS_BYTES = 64 * 1024
 MAX_REQUEST_BODY_BYTES = 128 * 1024
+DEFAULT_MAX_AGENT_IN_FLIGHT = 64
+DEFAULT_MAX_APPROVER_IN_FLIGHT = 16
+DEFAULT_QUEUE_TIMEOUT_SECONDS = 10.0
+
+_RAW_BODY_SCOPE_KEY = "_mellyn_raw_body"
+_PARSED_JSON_SCOPE_KEY = "_mellyn_parsed_json"
+_APPROVER_PRIORITY = 0
+_AGENT_PRIORITY = 1
+_SHUTDOWN_PRIORITY = 2
 _STRICT = ConfigDict(extra="forbid", strict=True)
+_T = TypeVar("_T")
 
 
 async def _reject_json(scope: Scope, receive: Receive, send: Send, status_code: int, detail: str) -> None:
@@ -41,6 +64,7 @@ class _StrictJsonBodyLimitMiddleware:
     """Enforce a pre-parse raw body size cap and reject duplicate keys, NaN/Infinity, and over-deep nesting.
 
     It runs before authentication, so every rejection here must be a 4xx, never an unhandled exception.
+    Parsed JSON is stashed on `scope` so `_PreParsedJsonRoute` skips a duplicate `json.loads` pass downstream.
     """
 
     def __init__(self, app: ASGIApp, *, max_body_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
@@ -86,6 +110,7 @@ class _StrictJsonBodyLimitMiddleware:
             more_body = bool(message.get("more_body", False))
 
         raw_body = b"".join(chunks)
+        scope[_RAW_BODY_SCOPE_KEY] = raw_body
         if raw_body:
             if raw_body.startswith(b"\xef\xbb\xbf") or b"\x00" in raw_body:
                 await _reject_json(
@@ -97,11 +122,12 @@ class _StrictJsonBodyLimitMiddleware:
                 )
                 return
             try:
-                strict_json_loads(raw_body)
+                parsed = strict_json_loads(raw_body)
             except (StrictJsonError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 detail = str(exc) if isinstance(exc, StrictJsonError) else "Malformed UTF-8 JSON request body."
                 await _reject_json(scope, receive, send, status.HTTP_400_BAD_REQUEST, detail)
                 return
+            scope[_PARSED_JSON_SCOPE_KEY] = parsed
 
         body_sent = False
 
@@ -113,6 +139,196 @@ class _StrictJsonBodyLimitMiddleware:
             return await receive()
 
         await self.app(scope, _replay_receive, send)
+
+
+class _PreParsedJsonRoute(APIRoute):
+    """Attach middleware-validated JSON onto `Request` so FastAPI avoids re-parsing the body."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_route_handler = super().get_route_handler()
+
+        async def custom_route_handler(request: Request) -> Response:
+            raw_body = request.scope.get(_RAW_BODY_SCOPE_KEY)
+            if isinstance(raw_body, bytes):
+                request._body = raw_body
+            if _PARSED_JSON_SCOPE_KEY in request.scope:
+                request._json = request.scope[_PARSED_JSON_SCOPE_KEY]
+            return await original_route_handler(request)
+
+        return custom_route_handler
+
+
+@dataclass(slots=True)
+class _WorkItem:
+    fn: Callable[[], Any]
+    role: Role
+    loop: asyncio.AbstractEventLoop
+    future: asyncio.Future[Any]
+    cancelled: threading.Event
+    deadline_monotonic: float
+
+
+def _settle_result(fut: asyncio.Future[Any], value: Any) -> None:
+    if not fut.done():
+        fut.set_result(value)
+
+
+def _settle_exception(fut: asyncio.Future[Any], exc: BaseException) -> None:
+    if not fut.done():
+        fut.set_exception(exc)
+
+
+def _settle_cancelled(fut: asyncio.Future[Any]) -> None:
+    if not fut.done():
+        fut.cancel()
+
+
+class _SerializedAuthorizerExecutor:
+    """
+    Bounded, awaited single-worker queue serializing Authorizer/SQLite/fsync operations.
+
+    Invariants:
+    - Never fire-and-forget: callers `await` completion before replying.
+    - Bounded per-role admissions: `Role.AGENT` cannot starve reserved `Role.APPROVER` capacity (`RSK-07`),
+      and `Role.APPROVER` executes at higher priority (`_APPROVER_PRIORITY < _AGENT_PRIORITY`).
+    - Ghost-mutation guard: cancelled or expired jobs abort before executing `fn()`.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_agent_in_flight: int = DEFAULT_MAX_AGENT_IN_FLIGHT,
+        max_approver_in_flight: int = DEFAULT_MAX_APPROVER_IN_FLIGHT,
+        queue_timeout_seconds: float = DEFAULT_QUEUE_TIMEOUT_SECONDS,
+    ) -> None:
+        if max_agent_in_flight <= 0:
+            raise ValueError("max_agent_in_flight must be positive.")
+        if max_approver_in_flight <= 0:
+            raise ValueError("max_approver_in_flight must be positive.")
+        if not math.isfinite(queue_timeout_seconds) or queue_timeout_seconds <= 0.0:
+            raise ValueError("queue_timeout_seconds must be a finite positive number.")
+        self.max_agent_in_flight = max_agent_in_flight
+        self.max_approver_in_flight = max_approver_in_flight
+        self.queue_timeout_seconds = queue_timeout_seconds
+
+        self._lock = threading.Lock()
+        self._in_flight: dict[Role, int] = {Role.AGENT: 0, Role.APPROVER: 0}
+        self._closing = False
+        self._started = False
+        self._seq = itertools.count()
+        self._queue: queue.PriorityQueue[tuple[int, int, _WorkItem | None]] = queue.PriorityQueue()
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started_locked(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        thread = threading.Thread(
+            target=self._worker_loop,
+            name="mellyn-authorizer-worker",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            _, _, item = self._queue.get()
+            if item is None:
+                break
+            try:
+                if item.cancelled.is_set():
+                    with contextlib.suppress(RuntimeError):
+                        item.loop.call_soon_threadsafe(_settle_cancelled, item.future)
+                    continue
+                if time.monotonic() > item.deadline_monotonic:
+                    with contextlib.suppress(RuntimeError):
+                        item.loop.call_soon_threadsafe(
+                            _settle_exception,
+                            item.future,
+                            TimeoutError("Authorizer queue deadline exceeded."),
+                        )
+                    continue
+                try:
+                    result = item.fn()
+                except BaseException as exc:  # propagate route/domain errors back to awaited future
+                    with contextlib.suppress(RuntimeError):
+                        item.loop.call_soon_threadsafe(_settle_exception, item.future, exc)
+                else:
+                    with contextlib.suppress(RuntimeError):
+                        item.loop.call_soon_threadsafe(_settle_result, item.future, result)
+            finally:
+                with self._lock:
+                    self._in_flight[item.role] -= 1
+
+    def in_flight_count(self, role: Role | None = None) -> int:
+        """Return current admitted + executing count for `role` (or across all roles)."""
+        with self._lock:
+            if role is None:
+                return sum(self._in_flight.values())
+            return self._in_flight[role]
+
+    async def run(self, fn: Callable[[], _T], *, role: Role, timeout_seconds: float | None = None) -> _T:
+        if role not in (Role.AGENT, Role.APPROVER):
+            raise ValueError(f"Unsupported executor role: {role!r}")
+        eff_timeout = self.queue_timeout_seconds if timeout_seconds is None else timeout_seconds
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            raise ValueError("timeout_seconds must be a finite positive number.")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[_T] = loop.create_future()
+        cancelled = threading.Event()
+        deadline = time.monotonic() + eff_timeout
+
+        with self._lock:
+            if self._closing:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Authorizer is shutting down (fail-closed).",
+                )
+            if role == Role.AGENT and self._in_flight[Role.AGENT] >= self.max_agent_in_flight:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Authorizer agent queue saturated; retry later.",
+                )
+            if role == Role.APPROVER and self._in_flight[Role.APPROVER] >= self.max_approver_in_flight:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Authorizer approval queue saturated; retry later.",
+                )
+            self._in_flight[role] += 1
+            self._ensure_started_locked()
+            priority = _APPROVER_PRIORITY if role == Role.APPROVER else _AGENT_PRIORITY
+            item = _WorkItem(
+                fn=fn,
+                role=role,
+                loop=loop,
+                future=fut,
+                cancelled=cancelled,
+                deadline_monotonic=deadline,
+            )
+            self._queue.put((priority, next(self._seq), item))
+
+        try:
+            return await asyncio.wait_for(fut, timeout=eff_timeout)
+        except TimeoutError as exc:
+            cancelled.set()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authorizer worker queue timed out (fail-closed).",
+            ) from exc
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def close(self, timeout: float = 5.0) -> None:
+        thread: threading.Thread | None = None
+        with self._lock:
+            self._closing = True
+            if self._started and self._thread is not None:
+                self._queue.put((_SHUTDOWN_PRIORITY, next(self._seq), None))
+                thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
 
 
 class RiskSignalsPayload(BaseModel):
@@ -153,14 +369,20 @@ class GrantPayload(BaseModel):
     max_uses: int = Field(default=1, ge=1, le=MAX_GRANT_USES)
 
 
-def _check_arguments_size(arguments: dict[str, Any]) -> None:
+def _canonicalize_arguments(arguments: dict[str, Any]) -> tuple[str, str]:
     try:
-        encoded = canonical_json(arguments).encode("utf-8")
+        canon = canonical_json(arguments)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    encoded = canon.encode("utf-8")
     if len(encoded) > MAX_ARGUMENTS_BYTES:
         # Literal 413: the named constant differs across Starlette versions.
         raise HTTPException(status_code=413, detail="Tool arguments too large.")
+    return canon, hashlib.sha256(encoded).hexdigest()
+
+
+def _check_arguments_size(arguments: dict[str, Any]) -> None:
+    _canonicalize_arguments(arguments)
 
 
 def create_app(
@@ -171,6 +393,9 @@ def create_app(
     state_store: AuthorizerStateStore | None = None,
     *,
     owned_files: Sequence[OwnedFile] = (),
+    max_agent_in_flight: int = DEFAULT_MAX_AGENT_IN_FLIGHT,
+    max_approver_in_flight: int = DEFAULT_MAX_APPROVER_IN_FLIGHT,
+    queue_timeout_seconds: float = DEFAULT_QUEUE_TIMEOUT_SECONDS,
     _owned_sink: IO[str] | LedgerHandle | None = None,
     _owned_state_store: AuthorizerStateStore | None = None,
 ) -> FastAPI:
@@ -183,6 +408,11 @@ def create_app(
     `owned_files` names the service's own files (its policy) for the path guard to protect; the Authorizer adds
     the audit ledger's and state database's files itself.
     """
+    executor = _SerializedAuthorizerExecutor(
+        max_agent_in_flight=max_agent_in_flight,
+        max_approver_in_flight=max_approver_in_flight,
+        queue_timeout_seconds=queue_timeout_seconds,
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -190,11 +420,14 @@ def create_app(
             yield
         finally:
             try:
-                if _owned_state_store is not None:
-                    _owned_state_store.close()
+                executor.close()
             finally:
-                if _owned_sink is not None and not _owned_sink.closed:
-                    _owned_sink.close()
+                try:
+                    if _owned_state_store is not None:
+                        _owned_state_store.close()
+                finally:
+                    if _owned_sink is not None and not _owned_sink.closed:
+                        _owned_sink.close()
 
     # redirect_slashes=False: "/v1/sessions/" is a 404, not a 307 to another route with an empty non-JSON body.
     app = FastAPI(
@@ -203,6 +436,7 @@ def create_app(
         lifespan=_lifespan,
         redirect_slashes=False,
     )
+    app.router.route_class = _PreParsedJsonRoute
     # Unconditional: a missing `add_middleware` must fail loudly rather than silently drop the body limits.
     app.add_middleware(_StrictJsonBodyLimitMiddleware, max_body_bytes=MAX_REQUEST_BODY_BYTES)
     authorizer = Authorizer(
@@ -227,8 +461,8 @@ def create_app(
         except CredentialConfigError:
             loaded = None
 
-    def require(role: Role) -> Callable[..., None]:
-        def dependency(x_mellyn_api_key: str | None = Header(default=None)) -> None:
+    def require(role: Role) -> Callable[..., Coroutine[Any, Any, None]]:
+        async def dependency(x_mellyn_api_key: str | None = Header(default=None)) -> None:
             if loaded is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -249,21 +483,24 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown session.")
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
-        """Public health check (the only unauthenticated route)."""
+    async def healthz() -> dict[str, str]:
+        """Public health check (the only unauthenticated route; never touches the worker queue)."""
         return {"status": "ok"}
 
     @app.post("/v1/sessions", dependencies=agent_only, status_code=status.HTTP_201_CREATED)
-    def create_session() -> dict[str, Any]:
-        try:
-            session_id = authorizer.create_session()
-        except SessionLimitError as exc:
-            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
-        return {"session_id": session_id, "tainted": False}
+    async def create_session() -> dict[str, Any]:
+        def _do_create() -> dict[str, Any]:
+            try:
+                session_id = authorizer.create_session()
+            except SessionLimitError as exc:
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+            return {"session_id": session_id, "tainted": False}
+
+        return await executor.run(_do_create, role=Role.AGENT)
 
     @app.post("/v1/agent/authorize", dependencies=agent_only)
-    def authorize_tool_call(payload: AuthorizePayload) -> dict[str, Any]:
-        _check_arguments_size(payload.arguments)
+    async def authorize_tool_call(payload: AuthorizePayload) -> dict[str, Any]:
+        args_json, args_sha256 = _canonicalize_arguments(payload.arguments)
         request = ToolCallRequest(
             session_id=payload.session_id,
             tool_name=payload.tool_name,
@@ -276,44 +513,58 @@ def create_app(
                 notes=tuple(payload.signals.notes),
             ),
         )
-        result = authorizer.authorize(request)
-        return {
-            "decision": result.decision.value,
-            "risk_tier": result.risk_tier.value,
-            "tainted": result.tainted,
-            "reasons": list(result.reasons),
-            "policy_id": result.policy_id,
-            "grant_id": result.grant_id,
-            "audit_id": result.audit_id,
-        }
+
+        def _do_authorize() -> dict[str, Any]:
+            result = authorizer.authorize(request, arguments_json=args_json, args_sha256=args_sha256)
+            return {
+                "decision": result.decision.value,
+                "risk_tier": result.risk_tier.value,
+                "tainted": result.tainted,
+                "reasons": list(result.reasons),
+                "policy_id": result.policy_id,
+                "grant_id": result.grant_id,
+                "audit_id": result.audit_id,
+            }
+
+        return await executor.run(_do_authorize, role=Role.AGENT)
 
     @app.post("/v1/sessions/{session_id}/taint", dependencies=agent_only)
-    def taint_session(session_id: str, payload: TaintPayload) -> dict[str, Any]:
-        known_session(session_id)
-        authorizer.mark_tainted(session_id, TaintSource(source_type=payload.source_type, origin=payload.origin))
-        return {"session_id": session_id, "tainted": True}
+    async def taint_session(session_id: str, payload: TaintPayload) -> dict[str, Any]:
+        source = TaintSource(source_type=payload.source_type, origin=payload.origin)
+
+        def _do_taint() -> dict[str, Any]:
+            known_session(session_id)
+            authorizer.mark_tainted(session_id, source)
+            return {"session_id": session_id, "tainted": True}
+
+        return await executor.run(_do_taint, role=Role.AGENT)
 
     @app.post("/v1/sessions/{session_id}/grants", dependencies=approver_only, status_code=status.HTTP_201_CREATED)
-    def create_grant(session_id: str, payload: GrantPayload) -> dict[str, Any]:
-        known_session(session_id)
-        _check_arguments_size(payload.arguments)
-        grant = authorizer.issue_grant(
-            session_id=session_id,
-            tool_name=payload.tool_name,
-            mcp_server=payload.mcp_server,
-            mcp_method=payload.mcp_method,
-            arguments=payload.arguments,
-            approved_by=payload.approved_by,
-            ttl_seconds=payload.ttl_seconds,
-            max_uses=payload.max_uses,
-        )
-        return {
-            "grant_id": grant.grant_id,
-            "session_id": grant.session_id,
-            "tool_name": grant.tool_name,
-            "max_uses": grant.max_uses,
-            "expires_at": grant.expires_at.isoformat(),
-        }
+    async def create_grant(session_id: str, payload: GrantPayload) -> dict[str, Any]:
+        args_json, _ = _canonicalize_arguments(payload.arguments)
+
+        def _do_grant() -> dict[str, Any]:
+            known_session(session_id)
+            grant = authorizer.issue_grant(
+                session_id=session_id,
+                tool_name=payload.tool_name,
+                mcp_server=payload.mcp_server,
+                mcp_method=payload.mcp_method,
+                arguments=payload.arguments,
+                approved_by=payload.approved_by,
+                ttl_seconds=payload.ttl_seconds,
+                max_uses=payload.max_uses,
+                arguments_json=args_json,
+            )
+            return {
+                "grant_id": grant.grant_id,
+                "session_id": grant.session_id,
+                "tool_name": grant.tool_name,
+                "max_uses": grant.max_uses,
+                "expires_at": grant.expires_at.isoformat(),
+            }
+
+        return await executor.run(_do_grant, role=Role.APPROVER)
 
     return app
 
@@ -384,3 +635,45 @@ def create_app_from_env() -> FastAPI:
             if sink is not None and not sink.closed:
                 sink.close()
         raise
+
+
+def bind_tcp_nodelay_socket(host: str, port: int, *, backlog: int = 2048) -> socket.socket:
+    """Bind a listening TCP stream socket with `TCP_NODELAY` enabled to prevent 40 ms delayed-ACK stalls."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    if not infos:
+        raise OSError(f"Could not resolve listen address {host!r}:{port}.")
+    family, socktype, proto, _, sockaddr = infos[0]
+    sock = socket.socket(family, socktype, proto)
+    try:
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.bind(sockaddr)
+        sock.listen(backlog)
+    except Exception:
+        sock.close()
+        raise
+    return sock
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Serve `mellyn.api:create_app_from_env` with Uvicorn over a `TCP_NODELAY`-configured socket."""
+    uvicorn = importlib.import_module("uvicorn")
+
+    parser = argparse.ArgumentParser(description="Run the Mellyn Security HTTP Authorizer API server.")
+    parser.add_argument("--host", default="127.0.0.1", help="Listen host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8000, help="Listen port (default: 8000).")
+    parser.add_argument("--backlog", type=int, default=2048, help="TCP listen backlog (default: 2048).")
+    args = parser.parse_args(argv)
+
+    app = create_app_from_env()
+    sock = bind_tcp_nodelay_socket(args.host, args.port, backlog=args.backlog)
+    try:
+        uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port)).run(sockets=[sock])
+    finally:
+        sock.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
