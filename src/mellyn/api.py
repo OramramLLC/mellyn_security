@@ -38,6 +38,7 @@ from mellyn.legacy_env import check_no_legacy_env
 from mellyn.models import RiskSignals, TaintSource, ToolCallRequest, canonical_json
 from mellyn.policy import PolicyConfig
 from mellyn.state_store import AuthorizerStateStore, SqliteStateStore, StateStoreError
+from mellyn.telemetry import AuthorizerTelemetry, render_prometheus, snapshot_to_json
 from mellyn.unified_config import load_policy_and_canaries_any as _load_policy_and_canaries
 
 MAX_ARGUMENTS_BYTES = 64 * 1024
@@ -166,6 +167,7 @@ class _WorkItem:
     future: asyncio.Future[Any]
     cancelled: threading.Event
     deadline_monotonic: float
+    enqueued_perf: float
 
 
 def _settle_result(fut: asyncio.Future[Any], value: Any) -> None:
@@ -200,6 +202,7 @@ class _SerializedAuthorizerExecutor:
         max_agent_in_flight: int = DEFAULT_MAX_AGENT_IN_FLIGHT,
         max_approver_in_flight: int = DEFAULT_MAX_APPROVER_IN_FLIGHT,
         queue_timeout_seconds: float = DEFAULT_QUEUE_TIMEOUT_SECONDS,
+        telemetry: AuthorizerTelemetry | None = None,
     ) -> None:
         if max_agent_in_flight <= 0:
             raise ValueError("max_agent_in_flight must be positive.")
@@ -210,6 +213,7 @@ class _SerializedAuthorizerExecutor:
         self.max_agent_in_flight = max_agent_in_flight
         self.max_approver_in_flight = max_approver_in_flight
         self.queue_timeout_seconds = queue_timeout_seconds
+        self._telemetry = telemetry
 
         self._lock = threading.Lock()
         self._in_flight: dict[Role, int] = {Role.AGENT: 0, Role.APPROVER: 0}
@@ -249,6 +253,8 @@ class _SerializedAuthorizerExecutor:
                             TimeoutError("Authorizer queue deadline exceeded."),
                         )
                     continue
+                if self._telemetry is not None:
+                    self._telemetry.observe_queue_wait_ms((time.perf_counter() - item.enqueued_perf) * 1000.0)
                 try:
                     result = item.fn()
                 except BaseException as exc:  # propagate route/domain errors back to awaited future
@@ -277,20 +283,28 @@ class _SerializedAuthorizerExecutor:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[_T] = loop.create_future()
         cancelled = threading.Event()
-        deadline = time.monotonic() + eff_timeout
+        now_mono = time.monotonic()
+        deadline = now_mono + eff_timeout
+        enqueued_perf = time.perf_counter()
 
         with self._lock:
             if self._closing:
+                if self._telemetry is not None:
+                    self._telemetry.record_rejection("queue_closing")
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Authorizer is shutting down (fail-closed).",
                 )
             if role == Role.AGENT and self._in_flight[Role.AGENT] >= self.max_agent_in_flight:
+                if self._telemetry is not None:
+                    self._telemetry.record_rejection("agent_queue_full")
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail="Authorizer agent queue saturated; retry later.",
                 )
             if role == Role.APPROVER and self._in_flight[Role.APPROVER] >= self.max_approver_in_flight:
+                if self._telemetry is not None:
+                    self._telemetry.record_rejection("approver_queue_full")
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Authorizer approval queue saturated; retry later.",
@@ -305,6 +319,7 @@ class _SerializedAuthorizerExecutor:
                 future=fut,
                 cancelled=cancelled,
                 deadline_monotonic=deadline,
+                enqueued_perf=enqueued_perf,
             )
             self._queue.put((priority, next(self._seq), item))
 
@@ -312,6 +327,8 @@ class _SerializedAuthorizerExecutor:
             return await asyncio.wait_for(fut, timeout=eff_timeout)
         except TimeoutError as exc:
             cancelled.set()
+            if self._telemetry is not None:
+                self._telemetry.record_rejection("queue_timeout")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Authorizer worker queue timed out (fail-closed).",
@@ -408,10 +425,12 @@ def create_app(
     `owned_files` names the service's own files (its policy) for the path guard to protect; the Authorizer adds
     the audit ledger's and state database's files itself.
     """
+    telemetry = AuthorizerTelemetry()
     executor = _SerializedAuthorizerExecutor(
         max_agent_in_flight=max_agent_in_flight,
         max_approver_in_flight=max_approver_in_flight,
         queue_timeout_seconds=queue_timeout_seconds,
+        telemetry=telemetry,
     )
 
     @asynccontextmanager
@@ -446,9 +465,11 @@ def create_app(
         state_store=state_store,
         owned_files=owned_files,
     )
+    authorizer.audit.set_append_observer(telemetry.observe_ledger_append_ms)
 
     @app.exception_handler(StateStoreError)
     def _handle_state_store_error(_request: Request, _exc: StateStoreError) -> JSONResponse:
+        telemetry.record_rejection("state_store_unavailable")
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": "Authorizer state store unavailable (fail-closed)."},
@@ -464,13 +485,16 @@ def create_app(
     def require(role: Role) -> Callable[..., Coroutine[Any, Any, None]]:
         async def dependency(x_mellyn_api_key: str | None = Header(default=None)) -> None:
             if loaded is None:
+                telemetry.record_rejection("auth_unconfigured")
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Gateway credentials are not configured (fail-closed).",
                 )
             if not x_mellyn_api_key:
+                telemetry.record_rejection("auth_missing")
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing X-Mellyn-API-Key header.")
             if not loaded.verify(x_mellyn_api_key, role):
+                telemetry.record_rejection("auth_forbidden")
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Key is not valid for this route.")
 
         return dependency
@@ -487,13 +511,41 @@ def create_app(
         """Public health check (the only unauthenticated route; never touches the worker queue)."""
         return {"status": "ok"}
 
+    @app.get("/v1/metrics", dependencies=approver_only)
+    async def metrics(request: Request, format: Literal["json", "prometheus"] | None = None) -> Response:
+        """Operational telemetry snapshot (Role.APPROVER only; bypasses worker queue and SQLite)."""
+        snap = telemetry.snapshot(
+            agent_in_flight=executor.in_flight_count(Role.AGENT),
+            max_agent_in_flight=executor.max_agent_in_flight,
+            approver_in_flight=executor.in_flight_count(Role.APPROVER),
+            max_approver_in_flight=executor.max_approver_in_flight,
+            active_sessions=authorizer.cached_session_count,
+            max_sessions=authorizer.max_sessions,
+            ledger_segment_index=authorizer.audit.segment_index,
+            ledger_rotations=authorizer.audit.rotation_count,
+        )
+        use_prometheus = format == "prometheus"
+        if format is None:
+            accept = request.headers.get("accept", "").lower()
+            use_prometheus = ("text/plain" in accept or "application/openmetrics-text" in accept) and (
+                "application/json" not in accept
+            )
+        if use_prometheus:
+            return Response(
+                content=render_prometheus(snap),
+                media_type="text/plain; version=0.0.4; charset=utf-8",
+            )
+        return JSONResponse(content=snapshot_to_json(snap))
+
     @app.post("/v1/sessions", dependencies=agent_only, status_code=status.HTTP_201_CREATED)
     async def create_session() -> dict[str, Any]:
         def _do_create() -> dict[str, Any]:
             try:
                 session_id = authorizer.create_session()
             except SessionLimitError as exc:
+                telemetry.record_rejection("session_limit")
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+            telemetry.record_session_created()
             return {"session_id": session_id, "tainted": False}
 
         return await executor.run(_do_create, role=Role.AGENT)
@@ -515,7 +567,10 @@ def create_app(
         )
 
         def _do_authorize() -> dict[str, Any]:
+            t0 = time.perf_counter()
             result = authorizer.authorize(request, arguments_json=args_json, args_sha256=args_sha256)
+            telemetry.observe_authorize_ms((time.perf_counter() - t0) * 1000.0)
+            telemetry.record_decision(result.decision.value, result.risk_tier.value)
             return {
                 "decision": result.decision.value,
                 "risk_tier": result.risk_tier.value,
@@ -535,6 +590,7 @@ def create_app(
         def _do_taint() -> dict[str, Any]:
             known_session(session_id)
             authorizer.mark_tainted(session_id, source)
+            telemetry.record_taint()
             return {"session_id": session_id, "tainted": True}
 
         return await executor.run(_do_taint, role=Role.AGENT)
@@ -556,6 +612,7 @@ def create_app(
                 max_uses=payload.max_uses,
                 arguments_json=args_json,
             )
+            telemetry.record_grant_issued()
             return {
                 "grant_id": grant.grant_id,
                 "session_id": grant.session_id,

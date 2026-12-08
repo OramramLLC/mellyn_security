@@ -6,7 +6,7 @@ import hashlib
 import json
 import secrets
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, TextIO
@@ -434,6 +434,18 @@ class AuditLogger:
     @property
     def head(self) -> LedgerAnchor | None:
         return self._core.head
+
+    @property
+    def segment_index(self) -> int:
+        return self._core.segment_index if self._core.path is not None else 0
+
+    @property
+    def rotation_count(self) -> int:
+        return self._core.rotation_count
+
+    def set_append_observer(self, callback: Callable[[float], None] | None) -> None:
+        """Register an optional observer notified with append persistence duration in milliseconds."""
+        self._core.set_append_observer(callback)
 
     def owned_files(self) -> tuple[OwnedFile, ...]:
         """The ledger file, its lock and moved-aside siblings, for the path guard to protect (none in memory)."""

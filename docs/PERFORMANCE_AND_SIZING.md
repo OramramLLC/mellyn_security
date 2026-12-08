@@ -151,6 +151,15 @@ Mixed enterprise workload (`65%` clean `ALLOW`, `15%` tainting, `10%` `HIGH`-tie
 - **External state store:** `Authorizer` persists sessions, taint, and single-use grants behind the `AuthorizerStateStore` protocol ([`src/mellyn/state_store.py`](../src/mellyn/state_store.py)), allowing a future Postgres/Redis backend without changing policy or HTTP routes.
 - **Sharded audit logs:** Per-replica `audit-<replica>.jsonl` ledgers with `MELLYN_AUDIT_MAX_BYTES` / `MELLYN_AUDIT_MAX_ENTRIES` segment rotation keep each shard on the `9,195 entries/s` single-writer fast path.
 
+### Operational Telemetry & Alerting (`GET /v1/metrics`)
+- **Authentication & Format:** `GET /v1/metrics` requires **`Role.APPROVER`** (`X-Mellyn-API-Key`), bypasses the serialized worker queue and SQLite completely so scrapes stay non-blocking under saturation, and supports both structured JSON (default) and Prometheus `0.0.4` text exposition (`?format=prometheus` or `Accept: text/plain`).
+- **Privacy & Cardinality Safety:** Implemented in 100% pure stdlib ([`src/mellyn/telemetry.py`](../src/mellyn/telemetry.py)) using strictly closed-enum labels only (`decision`, `risk_tier`, `role`, `reason`). Session IDs, tool names, arguments, origins, and canary tokens never enter metric keys or labels.
+- **Recommended Production Alerts:**
+  - `mellyn_active_sessions / mellyn_max_sessions > 0.80` (sustained) — approaching fail-closed session exhaustion (`session_limit` HTTP `429`).
+  - `increase(mellyn_rejections_total{reason=~"agent_queue_full|approver_queue_full|queue_timeout|state_store_unavailable"}[5m]) > 0` — saturation or store degradation.
+  - `histogram_quantile(0.99, rate(mellyn_ledger_append_ms_bucket[5m]))` or `mellyn_queue_wait_ms_bucket` — monitor disk `fsync` stalls on cloud block volumes.
+  - Sudden spikes in `mellyn_authorize_decisions_total{decision="deny"}` or `rate(mellyn_ledger_rotations_total[5m])` — possible probing or log-volume abuse.
+
 ---
 
 ## 7. Reproducing on Target Hardware

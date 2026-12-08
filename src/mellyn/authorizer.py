@@ -143,6 +143,14 @@ class Authorizer:
     def _grants(self) -> dict[str, ApprovalGrant]:
         return self._state.active_grants_snapshot()
 
+    @property
+    def cached_session_count(self) -> int | None:
+        """Return cached active session count without acquiring locks or querying SQLite, if available."""
+        raw = getattr(self._state, "cached_session_count", None)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        return None
+
     def close(self) -> None:
         """Close the backing state store (idempotent)."""
         self._state.close()

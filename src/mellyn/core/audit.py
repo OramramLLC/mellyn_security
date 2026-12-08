@@ -25,6 +25,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -545,6 +546,8 @@ class CoreAuditLedger:
         self._segment_rotation_event_factory = segment_rotation_event_factory
         self._segment_index = 1
         self._segment_entry_count = 0
+        self._rotation_count = 0
+        self._on_append_ms: Callable[[float], None] | None = None
         self._rotated_segments: list[Path] = []
 
         if self.path is None:
@@ -672,8 +675,16 @@ class CoreAuditLedger:
         return self._segment_index
 
     @property
+    def rotation_count(self) -> int:
+        return self._rotation_count
+
+    @property
     def rotated_segments(self) -> tuple[Path, ...]:
         return tuple(self._rotated_segments)
+
+    def set_append_observer(self, callback: Callable[[float], None] | None) -> None:
+        """Register an optional stdlib observer called with `append()` duration in milliseconds."""
+        self._on_append_ms = callback
 
     def consume_last_rotation_entry(self) -> CoreLedgerEntry | None:
         """Return and clear the continuation entry produced by the most recent segment rotation, if any."""
@@ -742,6 +753,7 @@ class CoreAuditLedger:
         archived_path = _move_to_segment(self.path, segment_index=prev_index)
         self._rotated_segments.append(archived_path)
         self._segment_index = prev_index + 1
+        self._rotation_count += 1
         self._segment_entry_count = 0
         self._known_size = 0
         self._known_tail = b""
@@ -924,14 +936,20 @@ class CoreAuditLedger:
         if self._closed:
             raise LedgerIntegrityError("Audit ledger handle is closed.")
 
+        observer = self._on_append_ms
+        t0 = time.perf_counter() if observer is not None else 0.0
         with self._thread_lock:
             if self._held_lock is not None:
                 with _locked_fd(self._held_lock.get()):
-                    return self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
-            if self._lock_path is not None:
+                    entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
+            elif self._lock_path is not None:
                 with _exclusive_lock(self._lock_path):
-                    return self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
-            return self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
+                    entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
+            else:
+                entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
+        if observer is not None:
+            observer((time.perf_counter() - t0) * 1000.0)
+        return entry
 
 
 class AuditLedger:
