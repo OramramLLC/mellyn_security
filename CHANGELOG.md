@@ -204,6 +204,31 @@ migrations* were accepted.
 
 ### Security
 
+- **Segment rotation is crash-safe without laundering truncation; the writer lease, verifier, and metrics hook are
+  hardened (`core/audit.py`, `core/audit_storage.py`, `core/audit_verify.py`, audit of PR #80).**
+  - *Why:* Six verified defects in the ledger introduced with chained rotation. (1) A crash between POSIX
+    `link(active, segment)` and `unlink(active)` left two names for one file, which every later open refused as
+    tampering. (2) Writer startup "repaired" an empty or missing active file by writing a continuation record, so
+    emptying `audit.jsonl` (or deleting it with the newest segment) turned a detectable truncation into a valid chain.
+    (3) Any file named like `audit.jsonl.seg-000001.bak` or `.gz` refused both startup and `mellyn verify`. (4) An
+    exception from the append observer (metrics) reached the caller after the entry was durable, so an audited
+    `ALLOW` looked failed (grant refunded, `500`). (5) On POSIX the lease lives on the inode: deleting
+    `.writer.lock` while held let a second writer in alongside the first. (6) `mellyn verify` run against a live
+    writer reported false `INVALID` results whenever a rotation landed mid-read.
+  - *Decision & trade-off:* Rotation writes and fsyncs a `<ledger>.rotating` marker pinning the segment's name,
+    index, SHA-256, and last seq/hash before moving the file, and removes it once the continuation record is
+    durable. Startup resumes a missing or empty active ledger only when that marker matches the newest segment, or
+    when the active file is a hard link to it (completed by dropping the active name); otherwise it refuses with a
+    truncation error, so operators must restore the file or move the ledger aside. A writer whose continuation write
+    fails refuses further appends until reopened. Names of the form `.seg-<digits><anything>` are ignored as derived
+    copies; hiding a segment that way is detected like a deletion. Observer exceptions are suppressed. Every append
+    checks that `.writer.lock` still names the locked file and otherwise raises `LedgerWriterLockError` (the
+    displaced writer stops; its successor proceeds). The verifier lists segments and reads the active file under the
+    writer's append lock, opened read-only and held for milliseconds (immutable segments are verified afterwards); a
+    verifier that cannot open the lock file retries a failed verification while the files change or a rotation marker
+    exists (up to 8 attempts and 1 s). Ledgers that crashed mid-rotation under an earlier version without leaving a
+    hard link are refused rather than resumed.
+
 - **Worker-queue timeouts never misreport a committed mutation; grants are refunded when a decision cannot be
   audited; segment rotation no longer fails appends on Windows (`api.py`, `authorizer.py`, `state_store.py`,
   `core/audit.py`, `core/audit_storage.py`, audit of PRs #79-#81).**
