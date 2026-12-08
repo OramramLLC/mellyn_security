@@ -49,6 +49,13 @@ class LedgerWriterLockError(LedgerIntegrityError):
     """Raised fail-closed when another active exclusive writer already holds the audit ledger."""
 
 
+class LedgerRotationBusyError(LedgerIntegrityError):
+    """
+    The active ledger could not be moved to its segment because the OS refused (on Windows: another handle, such as
+    a reader, log shipper, or antivirus scan, has it open). Nothing was moved; the rotation can be retried later.
+    """
+
+
 @dataclass(frozen=True)
 class CoreLedgerEntry:
     """Stdlib representation of one hash-chained `schema_version = 2` audit entry."""
@@ -417,6 +424,12 @@ def _move_to_segment(path: Path, *, segment_index: int) -> Path:
         path.rename(target)
     except FileExistsError as exc:
         raise LedgerIntegrityError(f"Target audit ledger segment already exists: '{target}'.") from exc
+    except PermissionError as exc:
+        if sys.platform == "win32":
+            raise LedgerRotationBusyError(
+                f"Could not move audit ledger '{path}' to segment '{target}' (in use; rotation deferred): {exc}"
+            ) from exc
+        raise LedgerIntegrityError(f"Could not move audit ledger '{path}' to segment '{target}': {exc}") from exc
     except OSError as exc:
         raise LedgerIntegrityError(f"Could not move audit ledger '{path}' to segment '{target}': {exc}") from exc
     _fsync_parent_dir(target)

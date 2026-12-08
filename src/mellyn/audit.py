@@ -443,6 +443,10 @@ class AuditLogger:
     def rotation_count(self) -> int:
         return self._core.rotation_count
 
+    @property
+    def rotation_deferrals(self) -> int:
+        return self._core.rotation_deferrals
+
     def set_append_observer(self, callback: Callable[[float], None] | None) -> None:
         """Register an optional observer notified with append persistence duration in milliseconds."""
         self._core.set_append_observer(callback)

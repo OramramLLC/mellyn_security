@@ -62,6 +62,9 @@ from mellyn.core.audit_storage import (
     LedgerIntegrityError as LedgerIntegrityError,
 )
 from mellyn.core.audit_storage import (
+    LedgerRotationBusyError as LedgerRotationBusyError,
+)
+from mellyn.core.audit_storage import (
     LedgerWriterLockError as LedgerWriterLockError,
 )
 from mellyn.core.audit_storage import (
@@ -465,6 +468,9 @@ def _default_segment_rotation_event(
     }
 
 
+_ROTATION_RETRY_BACKOFF_SECONDS = 1.0
+
+
 def _read_all_fd(fd: int) -> bytes:
     os.lseek(fd, 0, os.SEEK_SET)
     chunks: list[bytes] = []
@@ -547,6 +553,8 @@ class CoreAuditLedger:
         self._segment_index = 1
         self._segment_entry_count = 0
         self._rotation_count = 0
+        self._rotation_deferrals = 0
+        self._rotation_retry_at = 0.0
         self._on_append_ms: Callable[[float], None] | None = None
         self._rotated_segments: list[Path] = []
 
@@ -679,6 +687,11 @@ class CoreAuditLedger:
         return self._rotation_count
 
     @property
+    def rotation_deferrals(self) -> int:
+        """Segment rotations postponed because the OS refused to move the active file (see `_append_locked`)."""
+        return self._rotation_deferrals
+
+    @property
     def rotated_segments(self) -> tuple[Path, ...]:
         return tuple(self._rotated_segments)
 
@@ -736,6 +749,8 @@ class CoreAuditLedger:
 
     def _should_rotate_segment(self, size_before: int) -> bool:
         if self.path is None or size_before <= 0 or self._segment_entry_count <= 0:
+            return False
+        if self._rotation_retry_at and time.monotonic() < self._rotation_retry_at:
             return False
         if self._max_segment_bytes is not None and size_before >= self._max_segment_bytes:
             return True
@@ -847,7 +862,16 @@ class CoreAuditLedger:
                 else:
                     os.close(fd)
                 fd = -1
-                self._rotate_segment_locked(current_raw)
+                try:
+                    self._rotate_segment_locked(current_raw)
+                except LedgerRotationBusyError:
+                    # Nothing was moved (another handle holds the file open on Windows). Failing the append would
+                    # turn every audited decision into an error until that handle closes; rotation only bounds
+                    # segment size, so keep appending to the current segment and retry after a short backoff.
+                    self._rotation_deferrals += 1
+                    self._rotation_retry_at = time.monotonic() + _ROTATION_RETRY_BACKOFF_SECONDS
+                else:
+                    self._rotation_retry_at = 0.0
                 if self._held_ledger is not None:
                     fd = self._held_ledger.get()
                 else:

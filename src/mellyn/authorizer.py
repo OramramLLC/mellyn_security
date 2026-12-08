@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import secrets
 import threading
@@ -659,9 +660,9 @@ class Authorizer:
         # 7. Apply supporting risk signals (escalate ONLY; never downgrade)
         decision = self._apply_risk_signals(request, decision, reasons)
 
+        consumed_grant: ApprovalGrant | None = None
         if decision == Decision.ALLOW and matching_grants:
             # A grant is spent only after risk signals leave ALLOW, and atomically so concurrent callers fail closed.
-            consumed_grant = None
             for candidate in matching_grants:
                 if self._state.consume_grant(candidate.grant_id, now=check_time):
                     consumed_grant = candidate
@@ -675,29 +676,38 @@ class Authorizer:
                 grant_id = None
                 reasons.append("Approval grant was already consumed or expired; requiring approval.")
 
-        if decision == Decision.ALLOW:
-            # The result of this call will enter the agent's context: taint the session (the gateway defers
-            # this to record_tool_result_taint, once it knows whether the server actually replied).
-            if record_taint_on_allow and self.policy.brings_untrusted_content(request):
-                origin, updated = self._record_tool_taint_locked(request, check_time)
-                if updated is not None:
-                    taint_count, taint_entries = updated
-                reasons.append(f"Session tainted by the result of '{origin}'.")
-        elif grant_id is not None:
-            grant_id = None
+        try:
+            if decision == Decision.ALLOW:
+                # The result of this call will enter the agent's context: taint the session (the gateway defers
+                # this to record_tool_result_taint, once it knows whether the server actually replied).
+                if record_taint_on_allow and self.policy.brings_untrusted_content(request):
+                    origin, updated = self._record_tool_taint_locked(request, check_time)
+                    if updated is not None:
+                        taint_count, taint_entries = updated
+                    reasons.append(f"Session tainted by the result of '{origin}'.")
+            elif grant_id is not None:
+                grant_id = None
 
-        return self._finalize(
-            request,
-            decision,
-            risk_tier,
-            tainted,
-            taint_entries,
-            reasons,
-            policy_id=policy_id,
-            grant_id=grant_id,
-            taint_count=taint_count,
-            args_sha256=eff_args_sha256,
-        )
+            return self._finalize(
+                request,
+                decision,
+                risk_tier,
+                tainted,
+                taint_entries,
+                reasons,
+                policy_id=policy_id,
+                grant_id=grant_id,
+                taint_count=taint_count,
+                args_sha256=eff_args_sha256,
+            )
+        except BaseException:
+            # The caller gets an error, not ALLOW, so the call never runs: give the spent use back rather than
+            # leave a consumed grant with no audit record of the decision it paid for. A refund that fails too
+            # loses the use, which is the fail-closed outcome; the original error is the one raised.
+            if consumed_grant is not None:
+                with contextlib.suppress(Exception):
+                    self._state.restore_grant(consumed_grant, now=check_time)
+            raise
 
     def _enforce_capability(
         self,

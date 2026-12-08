@@ -204,6 +204,23 @@ migrations* were accepted.
 
 ### Security
 
+- **Worker-queue timeouts never misreport a committed mutation; grants are refunded when a decision cannot be
+  audited; segment rotation no longer fails appends on Windows (`api.py`, `authorizer.py`, `state_store.py`,
+  `core/audit.py`, `core/audit_storage.py`, audit of PRs #79-#81).**
+  - *Why:* `_SerializedAuthorizerExecutor` checked cancellation only before running a job, so a job that started
+    just before its deadline committed (a grant, a consumed grant, a session) while its caller got a fail-closed
+    `503`; an approver retrying `POST /grants` then issued a duplicate grant. Separately, on Windows any other open
+    handle on the active ledger (a reader, log shipper, antivirus, or `mellyn verify`) made the segment rename fail,
+    so every append raised `AuditChainError` until the handle closed, and `authorize()` had already spent the grant
+    before the audit write failed.
+  - *Decision & trade-off:* The worker and the caller now race for one job state under a lock: a withdrawn job never
+    runs, and a started job's real outcome is always returned (the caller may wait past its queue timeout for a job
+    already running). A `PermissionError` on the segment move raises `LedgerRotationBusyError`; the append then
+    continues in the current segment, which may grow past `MELLYN_AUDIT_MAX_*` until the move succeeds (retried after
+    a 1 s backoff, counted in `mellyn_ledger_rotation_deferrals_total`). If tainting or the audit write fails after a
+    grant was consumed, the new `AuthorizerStateStore.restore_grant` gives that one use back, so every spent use
+    matches an audited `ALLOW`; a refund that also fails loses the use (fail-closed).
+
 - **Strict untrusted JSON boundary and parser-differential closures (`mellyn.core.strict_input`, `api.py`,
   `policy_loader.py`, `approve.py`, PRs #37, #39, #51, #52, #55, #56).**
   - *Why:* Standard `json.loads` and HTTP header parsers accept inputs that create exploitable differentials between

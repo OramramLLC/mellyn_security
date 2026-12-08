@@ -214,6 +214,16 @@ class AuthorizerStateStore(Protocol):
 
     def consume_grant(self, grant_id: str, *, now: datetime) -> bool: ...
 
+    def restore_grant(self, grant: ApprovalGrant, *, now: datetime) -> bool:
+        """
+        Give back one use that `consume_grant` took from `grant`, re-creating a spent grant if it was deleted.
+
+        Only for undoing this caller's own consumption when the decision it paid for could not be audited, so a
+        spent use always matches an audited ALLOW. Returns False, restoring nothing, once the grant has expired or
+        its session is gone.
+        """
+        ...
+
     def active_grants_snapshot(self) -> dict[str, ApprovalGrant]: ...
 
     def close(self) -> None: ...
@@ -398,6 +408,20 @@ class InMemoryStateStore:
                 del self._grants[grant_id]
                 del self._grant_uses[grant_id]
             self._prune_grants_locked(now)
+            return True
+
+    def restore_grant(self, grant: ApprovalGrant, *, now: datetime) -> bool:
+        with self._lock:
+            if not grant.is_valid(now) or grant.session_id not in self._sessions:
+                return False
+            if grant.grant_id in self._grants:
+                uses = self._grant_uses.get(grant.grant_id, 0)
+                if uses <= 0:
+                    return False
+                self._grant_uses[grant.grant_id] = uses - 1
+                return True
+            self._grants[grant.grant_id] = grant
+            self._grant_uses[grant.grant_id] = max(0, grant.max_uses - 1)
             return True
 
     def active_grants_snapshot(self) -> dict[str, ApprovalGrant]:
@@ -862,6 +886,42 @@ class SqliteStateStore:
             # arguments and approver on disk until the session expires.
             conn.execute("DELETE FROM grants WHERE uses >= max_uses OR expires_at_us <= ?", (now_us,))
             return consumed
+
+    def restore_grant(self, grant: ApprovalGrant, *, now: datetime) -> bool:
+        now_us = _dt_to_us(now)
+        expires_us = _dt_to_us(grant.expires_at)
+        if expires_us <= now_us:
+            return False
+        with self._lock, self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE grants SET uses = uses - 1 WHERE grant_id = ? AND uses > 0 AND expires_at_us > ?",
+                (grant.grant_id, now_us),
+            )
+            if cur.rowcount == 1:
+                return True
+            if conn.execute("SELECT 1 FROM grants WHERE grant_id = ?", (grant.grant_id,)).fetchone() is not None:
+                return False  # still stored with no uses spent: nothing of ours to give back
+            if conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grant.session_id,)).fetchone() is None:
+                return False
+            # consume_grant deleted it when the last use was spent: re-create it with exactly that one use back.
+            conn.execute(
+                "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
+                "arguments_json, approved_by, expires_at_us, max_uses, uses) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    grant.grant_id,
+                    grant.session_id,
+                    grant.tool_name,
+                    grant.mcp_server,
+                    grant.mcp_method,
+                    grant.arguments_json,
+                    grant.approved_by,
+                    expires_us,
+                    grant.max_uses,
+                    max(0, grant.max_uses - 1),
+                ),
+            )
+            return True
 
     def active_grants_snapshot(self) -> dict[str, ApprovalGrant]:
         with self._lock, self._read_tx() as conn:
