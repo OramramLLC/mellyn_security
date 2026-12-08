@@ -17,9 +17,11 @@ from typing import Any
 
 from mellyn.core.normalize import JsonValue, normalize_str
 from mellyn.core.scan_canary import (
-    _canary_present_in_json_extracted,
+    _canary_present_in_prepared,
     _extract_split_views_and_pieces,
-    _redact_canary_with_norm,
+    _find_split_canaries_in_extracted,
+    _PreparedCanaryText,
+    _redact_canary_with_prepared,
     canary_present,
 )
 from mellyn.core.scan_canary import (
@@ -32,7 +34,16 @@ from mellyn.core.scan_canary import (
     _iter_json_strings as _iter_json_strings,
 )
 from mellyn.core.scan_canary import (
+    _redact_canary_with_norm as _redact_canary_with_norm,
+)
+from mellyn.core.scan_canary import (
     _split_fragments_cover_canary as _split_fragments_cover_canary,
+)
+from mellyn.core.scan_canary import (
+    any_canary_present as any_canary_present,
+)
+from mellyn.core.scan_canary import (
+    any_canary_present_in_json as any_canary_present_in_json,
 )
 from mellyn.core.scan_canary import (
     canary_present_in_json as canary_present_in_json,
@@ -140,6 +151,8 @@ __all__ = [
     "_redact_canary_with_norm",
     "_scan_secrets_all_layers",
     "_split_fragments_cover_canary",
+    "any_canary_present",
+    "any_canary_present_in_json",
     "canary_present",
     "canary_present_in_json",
     "canary_present_in_text",
@@ -277,14 +290,20 @@ def _scan_single_string(
     entropy_hit = False
     blocked_hit = False
 
-    # 1. Planted canary tokens (run all configured canaries; no early break)
+    # 1. Planted canary tokens (run all configured canaries; no early break; share decoded/normalized views)
     if canary_tokens:
-        norm_text = normalize_str(sanitized)
+        prepared: _PreparedCanaryText | None = _PreparedCanaryText(normalize_str(sanitized))
+        orig_prepared: _PreparedCanaryText | None = None
         for idx, canary in enumerate(canary_tokens):
             rule_id = f"canary-{idx}"
-            next_sanitized, matched = _redact_canary_with_norm(sanitized, norm_text, canary)
-            if not matched and sanitized != text and canary_present(text, canary):
-                matched = True
+            if prepared is None:
+                prepared = _PreparedCanaryText(normalize_str(sanitized))
+            next_sanitized, matched = _redact_canary_with_prepared(sanitized, prepared, canary)
+            if not matched and sanitized != text:
+                if orig_prepared is None:
+                    orig_prepared = _PreparedCanaryText(normalize_str(text))
+                if _canary_present_in_prepared(orig_prepared, canary):
+                    matched = True
             if matched:
                 canary_hit = True
                 matched_canary_indices.add(idx)
@@ -298,7 +317,7 @@ def _scan_single_string(
                 )
             if next_sanitized != sanitized:
                 sanitized = next_sanitized
-                norm_text = normalize_str(sanitized)
+                prepared = None
 
     # 2. All 13 secret rules across raw, normalized, 1x/2x percent-decoded, unescaped, and encoded layers
     if block_known_secrets:
@@ -445,30 +464,28 @@ def scan_payload_core(
             split_target, max_chars=None
         )
         if any(info[1] >= 2 for info in (val_info, key_info, both_info)):
-            split_hit = False
-            for idx, canary in enumerate(clean_canaries):
-                if not redact and idx in matched_canary_indices:
-                    continue
-                if _canary_present_in_json_extracted(
-                    canary,
-                    val_view_info=val_info,
-                    key_view_info=key_info,
-                    both_view_info=both_info,
-                    norm_pieces=norm_pieces,
-                    total_norm_chars=total_norm_chars,
-                    include_single_piece_views=False,
-                ):
-                    c_hit = True
-                    split_hit = True
-                    findings.append(
-                        ScanFinding(
-                            kind="canary",
-                            rule_id=f"canary-{idx}",
-                            field_path="$[split]",
-                            match_sha256=_hash_match(canary),
-                        )
+            split_indices = _find_split_canaries_in_extracted(
+                clean_canaries,
+                skip_indices=set() if redact else matched_canary_indices,
+                val_view_info=val_info,
+                key_view_info=key_info,
+                both_view_info=both_info,
+                norm_pieces=norm_pieces,
+                total_norm_chars=total_norm_chars,
+                include_single_piece_views=False,
+            )
+            for idx in split_indices:
+                canary = clean_canaries[idx]
+                c_hit = True
+                findings.append(
+                    ScanFinding(
+                        kind="canary",
+                        rule_id=f"canary-{idx}",
+                        field_path="$[split]",
+                        match_sha256=_hash_match(canary),
                     )
-            if redact and split_hit:
+                )
+            if redact and split_indices:
                 redacted = "[REDACTED_CANARY]"
 
     if too_deep:
