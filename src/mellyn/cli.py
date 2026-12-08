@@ -355,11 +355,13 @@ def _verify_gateway_ledger_cli(argv: list[str]) -> int:
             "reason": result.reason,
             "anchored": anchor is not None,
             "ledger_format": result.ledger_format,
+            "segment_count": result.segment_count,
         }
         print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     elif result.valid:
+        seg_suffix = f" across {result.segment_count} segments" if result.segment_count > 1 else ""
         print(
-            f"Gateway audit chain VALID ({result.entry_count} entries, "
+            f"Gateway audit chain VALID ({result.entry_count} entries{seg_suffix}, "
             f"last_seq={result.last_seq}, last_hash={result.last_hash})"
         )
     else:

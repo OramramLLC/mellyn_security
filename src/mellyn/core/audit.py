@@ -49,6 +49,9 @@ from mellyn.core.audit_storage import (
     LEDGER_SOURCES as LEDGER_SOURCES,
 )
 from mellyn.core.audit_storage import (
+    SEGMENT_SUFFIX_PREFIX as SEGMENT_SUFFIX_PREFIX,
+)
+from mellyn.core.audit_storage import (
     CoreLedgerEntry as CoreLedgerEntry,
 )
 from mellyn.core.audit_storage import (
@@ -56,6 +59,9 @@ from mellyn.core.audit_storage import (
 )
 from mellyn.core.audit_storage import (
     LedgerIntegrityError as LedgerIntegrityError,
+)
+from mellyn.core.audit_storage import (
+    LedgerWriterLockError as LedgerWriterLockError,
 )
 from mellyn.core.audit_storage import (
     _exclusive_lock as _exclusive_lock,
@@ -70,6 +76,9 @@ from mellyn.core.audit_storage import (
     _locked_fd as _locked_fd,
 )
 from mellyn.core.audit_storage import (
+    _move_to_segment as _move_to_segment,
+)
+from mellyn.core.audit_storage import (
     _open_private_fd as _open_private_fd,
 )
 from mellyn.core.audit_storage import (
@@ -79,6 +88,12 @@ from mellyn.core.audit_storage import (
     _rotate_aside as _rotate_aside,
 )
 from mellyn.core.audit_storage import (
+    _WriterLease as _WriterLease,
+)
+from mellyn.core.audit_storage import (
+    discover_ledger_segments as discover_ledger_segments,
+)
+from mellyn.core.audit_storage import (
     encode_ledger_line as encode_ledger_line,
 )
 from mellyn.core.audit_storage import (
@@ -86,6 +101,9 @@ from mellyn.core.audit_storage import (
 )
 from mellyn.core.audit_storage import (
     read_regular_file_nofollow as read_regular_file_nofollow,
+)
+from mellyn.core.audit_storage import (
+    segment_path_for as segment_path_for,
 )
 from mellyn.core.audit_storage import (
     split_audit_lines as split_audit_lines,
@@ -100,6 +118,12 @@ from mellyn.core.audit_verify import (
     is_legacy_unchained_bytes as is_legacy_unchained_bytes,
 )
 from mellyn.core.audit_verify import (
+    read_and_verify_ledger_chain_core as read_and_verify_ledger_chain_core,
+)
+from mellyn.core.audit_verify import (
+    verify_archived_segments_core as verify_archived_segments_core,
+)
+from mellyn.core.audit_verify import (
     verify_ledger as verify_ledger,
 )
 from mellyn.core.audit_verify import (
@@ -107,6 +131,9 @@ from mellyn.core.audit_verify import (
 )
 from mellyn.core.audit_verify import (
     verify_ledger_bytes_core as verify_ledger_bytes_core,
+)
+from mellyn.core.audit_verify import (
+    verify_ledger_chain_core as verify_ledger_chain_core,
 )
 from mellyn.core.audit_verify import (
     verify_ledger_file_core as verify_ledger_file_core,
@@ -400,13 +427,61 @@ def _default_rotation_event(rotated_path: Path, rotated_format: str, rotated_sha
     }
 
 
+def _default_segment_rotation_event(
+    prev_segment: Path,
+    prev_index: int,
+    segment_index: int,
+    prev_last_seq: int,
+    prev_last_hash: str,
+    prev_sha256: str,
+) -> JsonObject:
+    ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return {
+        "event_id": f"evt_seg_{secrets.token_hex(8)}",
+        "timestamp_utc": ts,
+        "zone": "core",
+        "action": "audit/ledger_segment_rotated",
+        "verdict_allow": True,
+        "severity": "INFO",
+        "rule_id": "core.ledger_segment_rotated",
+        "reason": (
+            f"Rotated audit ledger segment {prev_index} ('{prev_segment.name}') to segment {segment_index} "
+            f"continuing from seq {prev_last_seq}."
+        ),
+        "artifact_sha256": prev_sha256,
+        "tool_name": "audit/ledger",
+        "request_id": None,
+        "redactions": [],
+        "metadata": {
+            "event_type": "ledger_segment_rotated",
+            "segment_index": segment_index,
+            "prev_segment": prev_segment.name,
+            "prev_segment_index": prev_index,
+            "prev_segment_last_seq": prev_last_seq,
+            "prev_segment_last_hash": prev_last_hash,
+            "prev_segment_sha256": prev_sha256,
+        },
+    }
+
+
+def _read_all_fd(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class CoreAuditLedger:
     """
     Unified `schema_version = 2` append-only redacted hash-chained JSONL writer.
 
     Supports file-backed ledgers (with symlink refusal, `0o600` file creation, cross-process OS lock,
-    `fsync`, v1/pre-chain move-aside rotation, and external anchor checks) as well as in-memory / `TextIO`
-    sinks for isolated tests.
+    optional fail-closed single-writer lease, `fsync`, chained segment rotation, v1/pre-chain move-aside
+    rotation, and external anchor checks) as well as in-memory / `TextIO` sinks for isolated tests.
     """
 
     def __init__(
@@ -424,15 +499,26 @@ class CoreAuditLedger:
         now_fn: Callable[[], datetime] | None = None,
         rotation_event_factory: Callable[[Path, str, str], JsonObject] | None = None,
         keep_open: bool = False,
+        exclusive_writer: bool = False,
+        max_segment_bytes: int | None = None,
+        max_segment_entries: int | None = None,
+        segment_rotation_event_factory: Callable[[Path, int, int, int, str, str], JsonObject] | None = None,
     ) -> None:
         """
         `keep_open=True` holds the ledger and lock file descriptors open between appends (see `_HeldFile`); the
-        owner must call `close()`. The gateway/authorizer logger uses it; the Airlock opens per append.
+        owner must call `close()`. `exclusive_writer=True` acquires a non-blocking `.writer.lock` lease and fails
+        closed if another active writer already holds the ledger.
         """
         if source not in LEDGER_SOURCES:
             raise ValueError(f"Unsupported ledger source: {source!r}")
         if path is not None and sink is not None:
             raise ValueError("Cannot specify both a file path and a TextIO sink.")
+        if max_segment_bytes is not None and (isinstance(max_segment_bytes, bool) or max_segment_bytes < 1):
+            raise ValueError("max_segment_bytes must be a positive integer.")
+        if max_segment_entries is not None and (isinstance(max_segment_entries, bool) or max_segment_entries < 1):
+            raise ValueError("max_segment_entries must be a positive integer.")
+        if path is None and (exclusive_writer or max_segment_bytes is not None or max_segment_entries is not None):
+            raise ValueError("exclusive_writer and segment rotation require a file-backed ledger path.")
 
         self.path = path
         self._sink = sink
@@ -449,8 +535,17 @@ class CoreAuditLedger:
         self.rotated_legacy_path: Path | None = None
         self.rotated_legacy_format: str | None = None
         self.rotation_entry: CoreLedgerEntry | None = None
+        self.segment_rotation_entry: CoreLedgerEntry | None = None
+        self._last_rotation_entry: CoreLedgerEntry | None = None
         self._held_ledger: _HeldFile | None = None
         self._held_lock: _HeldFile | None = None
+        self._writer_lease: _WriterLease | None = None
+        self._max_segment_bytes = max_segment_bytes
+        self._max_segment_entries = max_segment_entries
+        self._segment_rotation_event_factory = segment_rotation_event_factory
+        self._segment_index = 1
+        self._segment_entry_count = 0
+        self._rotated_segments: list[Path] = []
 
         if self.path is None:
             self._lock_path: Path | None = None
@@ -465,45 +560,96 @@ class CoreAuditLedger:
         self._lock_path = self.path.with_name(self.path.name + ".lock")
         _reject_symlink_path(self._lock_path)
 
-        with _exclusive_lock(self._lock_path):
-            raw = read_regular_file_nofollow(self.path) if self.path.exists() else b""
-            if raw:
-                check = verify_ledger_bytes_core(raw, anchor=anchor)
-                if check.valid and check.ledger_format == "v2":
+        try:
+            if exclusive_writer:
+                self._writer_lease = _WriterLease.acquire(self.path)
+
+            with _exclusive_lock(self._lock_path):
+                archived = discover_ledger_segments(self.path)
+                raw = read_regular_file_nofollow(self.path) if self.path.exists() else b""
+                if archived and raw:
+                    check = verify_ledger_chain_core(self.path, anchor=anchor)
+                    if not check.valid or check.last_hash is None:
+                        raise LedgerIntegrityError(
+                            f"Refusing to append to tampered segmented audit ledger '{self.path}': {check.reason}"
+                        )
                     self._next_seq = check.entry_count
-                    self._prev_hash = check.last_hash if check.last_hash is not None else GENESIS_PREV_HASH
+                    self._prev_hash = check.last_hash
+                    self._segment_index = check.segment_count
+                    self._segment_entry_count = len(raw[:-1].split(b"\n"))
                     self._known_size = len(raw)
                     self._known_tail = raw[raw.rfind(b"\n", 0, len(raw) - 1) + 1 :]
-                elif check.valid and check.ledger_format in ("v1_airlock", "v1_gateway"):
-                    self._rotate_legacy_locked(
-                        raw=raw,
-                        tag="v1",
-                        rotated_format=check.ledger_format,
-                        rotation_event_factory=rotation_event_factory,
+                    self._rotated_segments = list(archived)
+                elif archived:
+                    check, _, last_seg_sha = verify_archived_segments_core(archived, anchor=anchor)
+                    if not check.valid or check.last_seq is None or check.last_hash is None or last_seg_sha is None:
+                        raise LedgerIntegrityError(
+                            f"Refusing to recover tampered segmented audit ledger '{self.path}': {check.reason}"
+                        )
+                    self._next_seq = check.entry_count
+                    self._prev_hash = check.last_hash
+                    self._segment_index = len(archived) + 1
+                    self._rotated_segments = list(archived)
+                    prev_seg = archived[-1]
+                    factory = self._segment_rotation_event_factory or _default_segment_rotation_event
+                    self.segment_rotation_entry = self._append_locked(
+                        factory(
+                            prev_seg,
+                            len(archived),
+                            self._segment_index,
+                            check.last_seq,
+                            check.last_hash,
+                            last_seg_sha,
+                        ),
+                        source=self.source,
+                        pre_sanitized=False,
+                        allow_rotate=False,
                     )
-                elif not check.valid and anchor is None and is_legacy_unchained_bytes(raw):
-                    self._rotate_legacy_locked(
-                        raw=raw,
-                        tag="pre-chain",
-                        rotated_format="pre_chain",
-                        rotation_event_factory=rotation_event_factory,
-                    )
+                elif raw:
+                    check = verify_ledger_bytes_core(raw, anchor=anchor)
+                    if check.valid and check.ledger_format == "v2":
+                        self._next_seq = check.entry_count
+                        self._prev_hash = check.last_hash if check.last_hash is not None else GENESIS_PREV_HASH
+                        self._segment_entry_count = check.entry_count
+                        self._known_size = len(raw)
+                        self._known_tail = raw[raw.rfind(b"\n", 0, len(raw) - 1) + 1 :]
+                    elif check.valid and check.ledger_format in ("v1_airlock", "v1_gateway"):
+                        self._rotate_legacy_locked(
+                            raw=raw,
+                            tag="v1",
+                            rotated_format=check.ledger_format,
+                            rotation_event_factory=rotation_event_factory,
+                        )
+                    elif not check.valid and anchor is None and is_legacy_unchained_bytes(raw):
+                        self._rotate_legacy_locked(
+                            raw=raw,
+                            tag="pre-chain",
+                            rotated_format="pre_chain",
+                            rotation_event_factory=rotation_event_factory,
+                        )
+                    else:
+                        raise LedgerIntegrityError(
+                            f"Refusing to append to tampered audit ledger '{self.path}': {check.reason}"
+                        )
                 else:
-                    raise LedgerIntegrityError(
-                        f"Refusing to append to tampered audit ledger '{self.path}': {check.reason}"
-                    )
-            else:
-                if anchor is not None:
-                    raise LedgerIntegrityError(
-                        f"Refusing empty/missing audit ledger '{self.path}': anchor expects seq {anchor[0]}."
-                    )
-                if create_empty:
-                    fd = _open_private_fd(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-                    os.close(fd)
+                    if anchor is not None:
+                        raise LedgerIntegrityError(
+                            f"Refusing empty/missing audit ledger '{self.path}': anchor expects seq {anchor[0]}."
+                        )
+                    if create_empty:
+                        fd = _open_private_fd(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+                        os.close(fd)
 
-        if keep_open:
-            self._held_ledger = _HeldFile(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
-            self._held_lock = _HeldFile(self._lock_path, os.O_RDWR | os.O_CREAT)
+            if keep_open:
+                self._held_ledger = _HeldFile(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+                self._held_lock = _HeldFile(self._lock_path, os.O_RDWR | os.O_CREAT)
+        except Exception:
+            for held in (self._held_ledger, self._held_lock):
+                if held is not None:
+                    held.close()
+            if self._writer_lease is not None:
+                self._writer_lease.release()
+            raise
 
     @property
     def next_seq(self) -> int:
@@ -521,16 +667,34 @@ class CoreAuditLedger:
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def segment_index(self) -> int:
+        return self._segment_index
+
+    @property
+    def rotated_segments(self) -> tuple[Path, ...]:
+        return tuple(self._rotated_segments)
+
+    def consume_last_rotation_entry(self) -> CoreLedgerEntry | None:
+        """Return and clear the continuation entry produced by the most recent segment rotation, if any."""
+        entry = self._last_rotation_entry
+        self._last_rotation_entry = None
+        return entry
+
     def close(self) -> None:
         with self._thread_lock:
-            if self._sink is not None and not self._closed:
-                close_fn = getattr(self._sink, "close", None)
-                if callable(close_fn):
-                    close_fn()
-            for held in (self._held_ledger, self._held_lock):
-                if held is not None:
-                    held.close()
-            self._closed = True
+            try:
+                if self._sink is not None and not self._closed:
+                    close_fn = getattr(self._sink, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                for held in (self._held_ledger, self._held_lock):
+                    if held is not None:
+                        held.close()
+            finally:
+                if self._writer_lease is not None:
+                    self._writer_lease.release()
+                self._closed = True
 
     def flush(self) -> None:
         with self._thread_lock:
@@ -556,7 +720,49 @@ class CoreAuditLedger:
             factory(rotated, rotated_format, rotated_sha),
             source=self.source,
             pre_sanitized=False,
+            allow_rotate=False,
         )
+
+    def _should_rotate_segment(self, size_before: int) -> bool:
+        if self.path is None or size_before <= 0 or self._segment_entry_count <= 0:
+            return False
+        if self._max_segment_bytes is not None and size_before >= self._max_segment_bytes:
+            return True
+        if self._max_segment_entries is not None and self._segment_entry_count >= self._max_segment_entries:
+            return True
+        return False
+
+    def _rotate_segment_locked(self, current_raw: bytes) -> CoreLedgerEntry:
+        if self.path is None or self._next_seq < 1:
+            raise LedgerIntegrityError("Cannot rotate an uninitialized or memory-backed audit ledger.")
+        prev_index = self._segment_index
+        prev_last_seq = self._next_seq - 1
+        prev_last_hash = self._prev_hash
+        prev_sha256 = hashlib.sha256(current_raw).hexdigest()
+        archived_path = _move_to_segment(self.path, segment_index=prev_index)
+        self._rotated_segments.append(archived_path)
+        self._segment_index = prev_index + 1
+        self._segment_entry_count = 0
+        self._known_size = 0
+        self._known_tail = b""
+
+        factory = self._segment_rotation_event_factory or _default_segment_rotation_event
+        cont_entry = self._append_locked(
+            factory(
+                archived_path,
+                prev_index,
+                self._segment_index,
+                prev_last_seq,
+                prev_last_hash,
+                prev_sha256,
+            ),
+            source=self.source,
+            pre_sanitized=False,
+            allow_rotate=False,
+        )
+        self.segment_rotation_entry = cont_entry
+        self._last_rotation_entry = cont_entry
+        return cont_entry
 
     def _fd_unchanged_since_last_write(self, fd: int) -> bool:
         """True when the file has not changed on disk since our last append (reads via the append handle)."""
@@ -572,7 +778,7 @@ class CoreAuditLedger:
         if self.path is None:
             return
         _reject_symlink_path(self.path)
-        check = verify_ledger_file_core(self.path, anchor=anchor)
+        check = verify_ledger_chain_core(self.path, anchor=anchor)
         if not check.valid or (check.entry_count > 0 and check.ledger_format != "v2"):
             raise LedgerIntegrityError(
                 f"Refusing to append to tampered audit ledger '{self.path}': "
@@ -580,11 +786,10 @@ class CoreAuditLedger:
             )
         self._next_seq = check.entry_count
         self._prev_hash = check.last_hash if check.last_hash is not None else GENESIS_PREV_HASH
-
-    def _verify_and_write_fd(self, canonical_event: JsonObject, *, source: str, fd: int) -> CoreLedgerEntry:
-        if not self._fd_unchanged_since_last_write(fd):
-            self._adopt_verified_tail(anchor=self.head)
-        return self._write_entry(canonical_event, source=source, fd=fd, size_before=os.fstat(fd).st_size)
+        self._segment_index = check.segment_count
+        self._rotated_segments = discover_ledger_segments(self.path)
+        raw_active = read_regular_file_nofollow(self.path) if self.path.exists() else b""
+        self._segment_entry_count = len(raw_active[:-1].split(b"\n")) if raw_active.endswith(b"\n") else 0
 
     def _append_locked(
         self,
@@ -592,6 +797,7 @@ class CoreAuditLedger:
         *,
         source: str,
         pre_sanitized: bool,
+        allow_rotate: bool = True,
     ) -> CoreLedgerEntry:
         safe_event = (
             event_dict
@@ -607,17 +813,39 @@ class CoreAuditLedger:
         if self.path is None:
             return self._write_entry(canonical_event, source=source, fd=None, size_before=0)
 
+        if allow_rotate:
+            self._last_rotation_entry = None
+
         # One open per append: the tail check, the write and the fsync all use this handle. Reopening the file to
         # compare its tail cost about 8 ms per append on Windows.
+        fd = -1
         if self._held_ledger is not None:
-            return self._verify_and_write_fd(canonical_event, source=source, fd=self._held_ledger.get())
-
-        _reject_symlink_path(self.path)
-        fd = _open_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+            fd = self._held_ledger.get()
+        else:
+            _reject_symlink_path(self.path)
+            fd = _open_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
         try:
-            return self._verify_and_write_fd(canonical_event, source=source, fd=fd)
+            if not self._fd_unchanged_since_last_write(fd):
+                self._adopt_verified_tail(anchor=self.head)
+            size_before = os.fstat(fd).st_size
+            if allow_rotate and self._should_rotate_segment(size_before):
+                current_raw = _read_all_fd(fd)
+                if self._held_ledger is not None:
+                    self._held_ledger.close()
+                else:
+                    os.close(fd)
+                fd = -1
+                self._rotate_segment_locked(current_raw)
+                if self._held_ledger is not None:
+                    fd = self._held_ledger.get()
+                else:
+                    _reject_symlink_path(self.path)
+                    fd = _open_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+                size_before = os.fstat(fd).st_size
+            return self._write_entry(canonical_event, source=source, fd=fd, size_before=size_before)
         finally:
-            os.close(fd)
+            if self._held_ledger is None and fd >= 0:
+                os.close(fd)
 
     def _write_entry(
         self,
@@ -666,6 +894,7 @@ class CoreAuditLedger:
             os.fsync(fd)
             self._known_size = size_before + len(payload_line)
             self._known_tail = payload_line
+            self._segment_entry_count += 1
         elif self._sink is not None:
             self._sink.write(line_text + "\n")
             self._sink.flush()
@@ -719,6 +948,9 @@ class AuditLedger:
         canary_tokens: tuple[str, ...] = (),
         redactor: Callable[[str], str] | None = None,
         anchor: LedgerAnchor | None = None,
+        exclusive_writer: bool = False,
+        max_segment_bytes: int | None = None,
+        max_segment_entries: int | None = None,
     ) -> None:
         self._core = CoreAuditLedger(
             path,
@@ -727,6 +959,9 @@ class AuditLedger:
             redactor=redactor,
             anchor=anchor,
             create_empty=False,
+            exclusive_writer=exclusive_writer,
+            max_segment_bytes=max_segment_bytes,
+            max_segment_entries=max_segment_entries,
         )
         self.path = path
         self.canary_tokens = self._core.canary_tokens
@@ -743,6 +978,17 @@ class AuditLedger:
     def head(self) -> LedgerAnchor | None:
         """`(seq, entry_hash)` of the last entry this instance knows of; persist outside the file as an anchor."""
         return self._core.head
+
+    @property
+    def segment_index(self) -> int:
+        return self._core.segment_index
+
+    @property
+    def rotated_segments(self) -> tuple[Path, ...]:
+        return self._core.rotated_segments
+
+    def close(self) -> None:
+        self._core.close()
 
     @property
     def rotated_legacy_path(self) -> Path | None:

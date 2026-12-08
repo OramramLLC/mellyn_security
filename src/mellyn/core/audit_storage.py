@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,6 +27,10 @@ GENESIS_PREV_HASH = "0" * 64
 LEDGER_SCHEMA_VERSION: Literal[2] = 2
 LEDGER_SOURCES: frozenset[str] = frozenset({"airlock", "gateway", "authorizer"})
 EMPTY_JSON_OBJECT_SHA256 = hashlib.sha256(b"{}").hexdigest()
+SEGMENT_SUFFIX_PREFIX = ".seg-"
+_SEGMENT_INDEX_RE = re.compile(r"^\d{6,}$")
+_WRITER_LEASE_GUARD = threading.Lock()
+_HELD_WRITER_LEASE_IDS: set[tuple[int, int]] = set()
 
 type LedgerAnchor = tuple[int, str]
 """`(seq, entry_hash)` of an entry recorded OUTSIDE the ledger file (e.g. shipped to a log server)."""
@@ -37,6 +43,10 @@ _WIN_LOCK_TIMEOUT_SECONDS = 15.0
 
 class LedgerIntegrityError(ValueError):
     """Raised fail-closed when an audit ledger fails symlink safety, verification, or schema checks."""
+
+
+class LedgerWriterLockError(LedgerIntegrityError):
+    """Raised fail-closed when another active exclusive writer already holds the audit ledger."""
 
 
 @dataclass(frozen=True)
@@ -218,3 +228,196 @@ def _rotate_aside(path: Path, *, tag: str, now_fn: Callable[[], datetime]) -> Pa
         except OSError as exc:
             raise LedgerIntegrityError(f"Could not move legacy audit ledger '{path}' aside: {exc}") from exc
     raise LedgerIntegrityError(f"Could not move legacy audit ledger '{path}' aside: target names exhausted.")
+
+
+def _unlock_lease_fd(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class _WriterLease:
+    """Process- and OS-wide exclusive writer lease on `<ledger>.writer.lock`, failing closed without blocking."""
+
+    def __init__(self, lock_path: Path, fd: int, identity: tuple[int, int]) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = fd
+        self._identity = identity
+        self._guard = threading.Lock()
+
+    @classmethod
+    def acquire(cls, ledger_path: Path) -> _WriterLease:
+        lock_path = ledger_path.with_name(ledger_path.name + ".writer.lock")
+        _reject_symlink_path(lock_path)
+        fd = _open_private_fd(lock_path, os.O_RDWR | os.O_CREAT)
+        registered = False
+        locked = False
+        st = os.fstat(fd)
+        identity = (st.st_dev, st.st_ino)
+        try:
+            with _WRITER_LEASE_GUARD:
+                if identity in _HELD_WRITER_LEASE_IDS:
+                    raise LedgerWriterLockError(
+                        f"Audit ledger '{ledger_path}' is already held by another active exclusive writer "
+                        "(one writer per audit.jsonl is required)."
+                    )
+                _HELD_WRITER_LEASE_IDS.add(identity)
+                registered = True
+
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                raise LedgerWriterLockError(
+                    f"Audit ledger '{ledger_path}' is already held by another active exclusive writer "
+                    "(one writer process per audit.jsonl is required)."
+                ) from exc
+
+            return cls(lock_path, fd, identity)
+        except Exception:
+            if locked:
+                _unlock_lease_fd(fd)
+            if registered:
+                with _WRITER_LEASE_GUARD:
+                    _HELD_WRITER_LEASE_IDS.discard(identity)
+            os.close(fd)
+            raise
+
+    def release(self) -> None:
+        with self._guard:
+            fd = self._fd
+            if fd is None:
+                return
+            self._fd = None
+            try:
+                _unlock_lease_fd(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            finally:
+                with _WRITER_LEASE_GUARD:
+                    _HELD_WRITER_LEASE_IDS.discard(self._identity)
+
+
+def segment_path_for(path: Path, segment_index: int) -> Path:
+    """Return the archived segment path `<name>.seg-NNNNNN` for a 1-based `segment_index`."""
+    if isinstance(segment_index, bool) or segment_index < 1:
+        raise ValueError(f"segment_index must be a positive integer, got {segment_index!r}.")
+    return path.with_name(f"{path.name}{SEGMENT_SUFFIX_PREFIX}{segment_index:06d}")
+
+
+def discover_ledger_segments(path: Path) -> list[Path]:
+    """
+    Discover contiguous archived segments (`<name>.seg-000001`, ...) in sequence order.
+
+    Fails closed on symlinks/junctions, non-regular files, malformed suffixes, or numbering gaps.
+    """
+    _reject_symlink_path(path)
+    parent = path.parent
+    if not parent.exists():
+        return []
+    if not parent.is_dir():
+        raise LedgerIntegrityError(f"Audit ledger parent '{parent}' is not a directory.")
+
+    prefix = f"{path.name}{SEGMENT_SUFFIX_PREFIX}"
+    by_index: dict[int, Path] = {}
+    for entry in parent.iterdir():
+        if not entry.name.startswith(prefix):
+            continue
+        if is_link_or_junction(entry):
+            raise LedgerIntegrityError(f"Refusing symlink or junction audit ledger segment '{entry}'.")
+        if not entry.is_file():
+            raise LedgerIntegrityError(f"Refusing non-regular audit ledger segment '{entry}'.")
+        raw_idx = entry.name[len(prefix) :]
+        if _SEGMENT_INDEX_RE.fullmatch(raw_idx) is None:
+            raise LedgerIntegrityError(f"Malformed audit ledger segment filename '{entry.name}'.")
+        idx = int(raw_idx)
+        expected_suffix = f"{idx:06d}" if idx < 1_000_000 else str(idx)
+        if idx < 1 or raw_idx != expected_suffix:
+            raise LedgerIntegrityError(f"Malformed audit ledger segment index in '{entry.name}'.")
+        if idx in by_index:
+            raise LedgerIntegrityError(f"Duplicate audit ledger segment index {idx} for '{path}'.")
+        by_index[idx] = entry
+
+    if not by_index:
+        return []
+
+    ordered_indices = sorted(by_index)
+    for expected_idx, found_idx in enumerate(ordered_indices, start=1):
+        if found_idx != expected_idx:
+            raise LedgerIntegrityError(
+                f"Missing rotated ledger segment '{segment_path_for(path, expected_idx).name}' "
+                f"before '{by_index[found_idx].name}'."
+            )
+    return [by_index[idx] for idx in ordered_indices]
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _move_to_segment(path: Path, *, segment_index: int) -> Path:
+    """Move an active ledger file to its 1-based archived segment without overwriting existing files."""
+    _reject_symlink_path(path)
+    target = segment_path_for(path, segment_index)
+    _reject_symlink_path(target)
+    if target.exists() or is_link_or_junction(target):
+        raise LedgerIntegrityError(f"Target audit ledger segment already exists: '{target}'.")
+
+    if os.name == "posix" and hasattr(os, "link"):
+        try:
+            os.link(path, target)
+        except FileExistsError as exc:
+            raise LedgerIntegrityError(f"Target audit ledger segment already exists: '{target}'.") from exc
+        except OSError:
+            pass
+        else:
+            try:
+                path.unlink()
+            except OSError as exc:
+                target.unlink(missing_ok=True)
+                raise LedgerIntegrityError(
+                    f"Could not unlink active ledger '{path}' after linking '{target}': {exc}"
+                ) from exc
+            _fsync_parent_dir(target)
+            return target
+
+    if target.exists() or is_link_or_junction(target):
+        raise LedgerIntegrityError(f"Target audit ledger segment already exists: '{target}'.")
+    try:
+        path.rename(target)
+    except FileExistsError as exc:
+        raise LedgerIntegrityError(f"Target audit ledger segment already exists: '{target}'.") from exc
+    except OSError as exc:
+        raise LedgerIntegrityError(f"Could not move audit ledger '{path}' to segment '{target}': {exc}") from exc
+    _fsync_parent_dir(target)
+    return target

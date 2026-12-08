@@ -175,6 +175,7 @@ class LedgerVerification(_StrictModel):
     first_invalid_seq: int | None = None
     reason: str | None = None
     ledger_format: LedgerFormat | None = None
+    segment_count: int = Field(default=1, ge=1)
 
 
 def dump_json_object(

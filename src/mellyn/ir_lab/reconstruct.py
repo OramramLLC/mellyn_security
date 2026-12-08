@@ -196,7 +196,7 @@ def _parse_airlock_record(seq: int, ev_raw: dict[str, Any]) -> _ParsedRecord:
     raw_sid = ev.metadata.get("session_id")
     if isinstance(raw_sid, str) and raw_sid:
         sid = raw_sid
-    elif ev.rule_id == "core.ledger_rotated":
+    elif ev.rule_id in ("core.ledger_rotated", "core.ledger_segment_rotated"):
         sid = "system"
     else:
         sid = "default"
@@ -230,6 +230,7 @@ _GATEWAY_DECISION_MAP: dict[str, tuple[Severity, bool, bool]] = {
     "tainted": ("INFO", True, False),
     "legacy_log_rotated": ("INFO", True, False),
     "v1_log_rotated": ("INFO", True, False),
+    "segment_rotated": ("INFO", True, False),
     "require_approval": ("WARN", False, False),
     "deny": ("BLOCK", False, False),
     "blocked_egress": ("BLOCK", False, False),
@@ -268,7 +269,7 @@ def _parse_gateway_record(seq: int, source: LedgerSource, ev_raw: dict[str, Any]
     severity, verdict_allow, is_observed = _gateway_decision_mapping(decision, enf_mode)
 
     zone: Zone
-    if event_type == "ledger_rotated":
+    if event_type in ("ledger_rotated", "ledger_segment_rotated"):
         zone = "core"
     elif event_type == "containment" and policy_id == "scanner.egress":
         zone = "egress"
@@ -561,10 +562,11 @@ def render_markdown(report: IncidentReport) -> str:
         if v.anchored
         else "NOT checked (no anchor supplied: entries deleted from the end would not be detected)"
     )
+    seg_note = f" across {v.segment_count} segments" if v.segment_count > 1 else ""
     lines = [
         f"# Mellyn Incident Reconstruction ({report.status})",
         "",
-        f"- **Chain Integrity**: VALID (`{v.entry_count}` entries, tail {_code(f'seq={v.last_seq}')}, "
+        f"- **Chain Integrity**: VALID (`{v.entry_count}` entries{seg_note}, tail {_code(f'seq={v.last_seq}')}, "
         f"{_code(f'hash={v.last_hash}')})",
         f"- **Tail truncation**: {tail_note}",
         f"- **Sessions**: `{report.session_count}`",

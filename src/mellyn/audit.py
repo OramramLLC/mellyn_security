@@ -26,6 +26,9 @@ from mellyn.core.audit import (
     verify_ledger_lines_core,
 )
 from mellyn.core.audit import (
+    LedgerWriterLockError as LedgerWriterLockError,
+)
+from mellyn.core.audit import (
     split_audit_lines as split_audit_lines,
 )
 from mellyn.core.scan_secrets import (
@@ -56,6 +59,7 @@ class ChainVerificationResult:
     first_invalid_line: int | None
     reason: str | None
     ledger_format: str | None = None
+    segment_count: int = 1
 
 
 def redact_text(value: str) -> str:
@@ -120,6 +124,7 @@ def _to_chain_result(res: CoreLedgerVerification) -> ChainVerificationResult:
         first_invalid_line=res.first_invalid_line,
         reason=res.reason,
         ledger_format=res.ledger_format,
+        segment_count=res.segment_count,
     )
 
 
@@ -310,6 +315,8 @@ class AuditLogger:
         self.rotated_legacy_format: str | None = self._core.rotated_legacy_format
         if self._core.rotation_entry is not None:
             self._record_core_entry(self._core.rotation_entry)
+        if self._core.segment_rotation_entry is not None:
+            self._record_core_entry(self._core.segment_rotation_entry)
 
     @classmethod
     def open_chained(
@@ -320,6 +327,9 @@ class AuditLogger:
         enforcement_mode: str = "enforce",
         anchor: LedgerAnchor | None = None,
         source: str = "gateway",
+        exclusive_writer: bool = False,
+        max_segment_bytes: int | None = None,
+        max_segment_entries: int | None = None,
     ) -> tuple[AuditLogger, LedgerHandle]:
         """
         Verify any existing ledger at `path` fail-closed (rotating unchained or v1 logs aside), then open for
@@ -352,6 +362,45 @@ class AuditLogger:
                 "enforcement_mode": enforcement_mode,
             }
 
+        def _segment_rotation_event(
+            prev_segment: Path,
+            prev_index: int,
+            segment_index: int,
+            prev_last_seq: int,
+            prev_last_hash: str,
+            prev_sha256: str,
+        ) -> dict[str, Any]:
+            return {
+                "audit_id": f"aud_{secrets.token_hex(12)}",
+                "timestamp": utc_now().isoformat(),
+                "session_id": "system",
+                "tool_name": "audit/ledger",
+                "mcp_server": None,
+                "decision": "segment_rotated",
+                "risk_tier": RiskTier.LOW.value,
+                "tainted": False,
+                "taint_sources": [],
+                "args_sha256": prev_sha256,
+                "reasons": [
+                    f"Rotated audit ledger segment {prev_index} ('{prev_segment.name}') to segment {segment_index} "
+                    f"continuing from seq {prev_last_seq}."
+                ],
+                "policy_id": "audit.rotation",
+                "grant_id": None,
+                "event_type": "ledger_segment_rotated",
+                "taint_count": 0,
+                "enforcement_mode": enforcement_mode,
+                "metadata": {
+                    "event_type": "ledger_segment_rotated",
+                    "segment_index": segment_index,
+                    "prev_segment": prev_segment.name,
+                    "prev_segment_index": prev_index,
+                    "prev_segment_last_seq": prev_last_seq,
+                    "prev_segment_last_hash": prev_last_hash,
+                    "prev_segment_sha256": prev_sha256,
+                },
+            }
+
         try:
             core = CoreAuditLedger(
                 path,
@@ -362,6 +411,10 @@ class AuditLogger:
                 now_fn=utc_now,
                 rotation_event_factory=_rotation_event,
                 keep_open=True,  # closed through the returned handle
+                exclusive_writer=exclusive_writer,
+                max_segment_bytes=max_segment_bytes,
+                max_segment_entries=max_segment_entries,
+                segment_rotation_event_factory=_segment_rotation_event,
             )
         except (LedgerIntegrityError, OSError) as exc:
             raise AuditChainError(str(exc)) from exc
@@ -436,6 +489,9 @@ class AuditLogger:
             core_entry = self._core.append(_gateway_event_payload(draft), source=self._source)
         except (LedgerIntegrityError, OSError) as exc:
             raise AuditChainError(str(exc)) from exc
+        rot_entry = self._core.consume_last_rotation_entry()
+        if rot_entry is not None:
+            self._record_core_entry(rot_entry)
         return self._record_core_entry(core_entry)
 
     def record(

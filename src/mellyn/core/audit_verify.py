@@ -12,7 +12,7 @@ import hmac
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,6 +22,8 @@ from mellyn.core.audit_storage import (
     LEDGER_SCHEMA_VERSION,
     LEDGER_SOURCES,
     LedgerAnchor,
+    LedgerIntegrityError,
+    discover_ledger_segments,
     encode_ledger_line,
     is_link_or_junction,
     read_regular_file_nofollow,
@@ -75,6 +77,7 @@ class CoreLedgerVerification:
     reason: str | None = None
     ledger_format: str | None = None
     sources: tuple[str, ...] = ()
+    segment_count: int = 1
 
 
 def _check_json_finite(value: object) -> bool:
@@ -182,6 +185,7 @@ def _fail_verification(
     first_invalid_line: int | None,
     reason: str,
     ledger_format: str | None = None,
+    segment_count: int = 1,
 ) -> CoreLedgerVerification:
     return CoreLedgerVerification(
         valid=False,
@@ -192,6 +196,7 @@ def _fail_verification(
         first_invalid_line=first_invalid_line,
         reason=reason,
         ledger_format=ledger_format,
+        segment_count=segment_count,
     )
 
 
@@ -287,7 +292,15 @@ def _verify_v1_gateway_entry(obj: dict[str, Any], *, line_no: int, entry_hash: s
     return None
 
 
-def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = None) -> CoreLedgerVerification:
+def verify_ledger_bytes_core(
+    raw_bytes: bytes,
+    *,
+    anchor: LedgerAnchor | None = None,
+    expected_start_seq: int = 0,
+    expected_prev_hash: str = GENESIS_PREV_HASH,
+    allow_anchor_outside_segment: bool = False,
+    require_v2: bool = False,
+) -> CoreLedgerVerification:
     """
     Universal single verifier over raw ledger bytes for `v2`, `v1_airlock`, `v1_gateway`, and empty logs.
 
@@ -303,9 +316,22 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
             first_invalid_line=1,
             reason="Ledger anchor is malformed.",
         )
+    if (
+        isinstance(expected_start_seq, bool)
+        or expected_start_seq < 0
+        or _SHA256_HEX_RE.fullmatch(expected_prev_hash) is None
+    ):
+        return _fail_verification(
+            entry_count=0,
+            last_seq=None,
+            last_hash=None,
+            first_invalid_seq=0,
+            first_invalid_line=1,
+            reason="Segment verification starting sequence or prev_hash is malformed.",
+        )
 
     if not raw_bytes:
-        if anchor is not None:
+        if anchor is not None and not allow_anchor_outside_segment:
             return _fail_verification(
                 entry_count=0,
                 last_seq=None,
@@ -320,28 +346,29 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
     has_trailing_nl = raw_bytes.endswith(b"\n")
     lines = raw_bytes[:-1].split(b"\n") if has_trailing_nl else raw_bytes.split(b"\n")
 
-    expected_prev = GENESIS_PREV_HASH
-    last_hash: str | None = None
+    expected_prev = expected_prev_hash
+    last_hash: str | None = expected_prev_hash if expected_start_seq > 0 else None
     detected_format: str | None = None
     seen_sources: set[str] = set()
     count = 0
 
-    def _fail_line(seq_idx: int, reason: str, *, fmt: str | None = None) -> CoreLedgerVerification:
+    def _fail_line(seq_idx: int, line_no: int, reason: str, *, fmt: str | None = None) -> CoreLedgerVerification:
         return _fail_verification(
             entry_count=count,
-            last_seq=seq_idx - 1 if count else None,
+            last_seq=seq_idx - 1 if seq_idx > 0 else None,
             last_hash=last_hash,
             first_invalid_seq=seq_idx,
-            first_invalid_line=seq_idx + 1,
+            first_invalid_line=line_no,
             reason=reason,
             ledger_format=detected_format if fmt is None else fmt,
         )
 
-    for expected_seq, line_bytes in enumerate(lines):
-        line_no = expected_seq + 1
+    for line_idx, line_bytes in enumerate(lines):
+        expected_seq = expected_start_seq + line_idx
+        line_no = line_idx + 1
 
         if not line_bytes or line_bytes == b"\r":
-            return _fail_line(expected_seq, f"Blank line encountered at seq {expected_seq}.")
+            return _fail_line(expected_seq, line_no, f"Blank line encountered at seq {expected_seq}.")
 
         parse_bytes = line_bytes[:-1] if line_bytes.endswith(b"\r") else line_bytes
         try:
@@ -349,21 +376,30 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
             parsed_obj = strict_json_loads(decoded_text)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             return _fail_line(
-                expected_seq, f"Malformed JSON or duplicate key at line {line_no} (seq {expected_seq}): {exc}"
+                expected_seq, line_no, f"Malformed JSON or duplicate key at line {line_no} (seq {expected_seq}): {exc}"
             )
 
         if not isinstance(parsed_obj, dict):
-            return _fail_line(expected_seq, f"Audit entry on line {line_no} (seq {expected_seq}) is not a JSON object.")
+            return _fail_line(
+                expected_seq, line_no, f"Audit entry on line {line_no} (seq {expected_seq}) is not a JSON object."
+            )
 
         line_format, fmt_err = _classify_line_format(parsed_obj)
         if fmt_err is not None or line_format is None:
-            return _fail_line(expected_seq, fmt_err or f"Unrecognized ledger format at seq {expected_seq}.")
+            return _fail_line(expected_seq, line_no, fmt_err or f"Unrecognized ledger format at seq {expected_seq}.")
 
         if line_format == "pre_chain":
             return _fail_line(
                 expected_seq,
+                line_no,
                 f"Unchained pre-1.1 audit record encountered at line {line_no} (seq {expected_seq}).",
                 fmt="pre_chain" if detected_format is None else detected_format,
+            )
+        if require_v2 and line_format != "v2":
+            return _fail_line(
+                expected_seq,
+                line_no,
+                f"Expected v2 segmented ledger format at line {line_no} (seq {expected_seq}), found {line_format!r}.",
             )
 
         if detected_format is None:
@@ -371,14 +407,32 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
         elif line_format != detected_format:
             return _fail_line(
                 expected_seq,
+                line_no,
                 f"Mixed ledger formats at line {line_no} (seq {expected_seq}): "
                 f"expected {detected_format!r}, found {line_format!r}.",
             )
 
         seq = parsed_obj.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq != expected_seq:
+            if (
+                expected_start_seq == 0
+                and line_idx == 0
+                and isinstance(seq, int)
+                and not isinstance(seq, bool)
+                and seq > 0
+            ):
+                event_obj = parsed_obj.get("event")
+                meta = event_obj.get("metadata") if isinstance(event_obj, dict) else None
+                if isinstance(meta, dict) and meta.get("event_type") == "ledger_segment_rotated":
+                    prev_seg = meta.get("prev_segment")
+                    return _fail_line(
+                        expected_seq,
+                        line_no,
+                        f"Missing predecessor segment {prev_seg!r}: standalone continuation segment starts at "
+                        f"seq {seq} instead of 0.",
+                    )
             return _fail_line(
-                expected_seq, f"Sequence mismatch at line {line_no} (index {expected_seq}): found seq {seq!r}."
+                expected_seq, line_no, f"Sequence mismatch at line {line_no} (index {expected_seq}): found seq {seq!r}."
             )
 
         prev_hash = parsed_obj.get("prev_hash")
@@ -388,12 +442,12 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
             or not hmac.compare_digest(prev_hash, expected_prev)
         ):
             return _fail_line(
-                expected_seq, f"Hash chain break at line {line_no} (seq {expected_seq}): prev_hash mismatch."
+                expected_seq, line_no, f"Hash chain break at line {line_no} (seq {expected_seq}): prev_hash mismatch."
             )
 
         entry_hash = parsed_obj.get("entry_hash")
         if not isinstance(entry_hash, str) or _SHA256_HEX_RE.fullmatch(entry_hash) is None:
-            return _fail_line(expected_seq, f"Malformed entry_hash at line {line_no} (seq {expected_seq}).")
+            return _fail_line(expected_seq, line_no, f"Malformed entry_hash at line {line_no} (seq {expected_seq}).")
 
         try:
             if line_format == "v2":
@@ -405,7 +459,7 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
                     entry_hash=entry_hash,
                 )
                 if verify_err is not None or entry_source is None:
-                    return _fail_line(expected_seq, verify_err or f"Invalid v2 entry at seq {expected_seq}.")
+                    return _fail_line(expected_seq, line_no, verify_err or f"Invalid v2 entry at seq {expected_seq}.")
                 seen_sources.add(entry_source)
             elif line_format == "v1_airlock":
                 verify_err = _verify_v1_airlock_entry(
@@ -416,21 +470,24 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
                     entry_hash=entry_hash,
                 )
                 if verify_err is not None:
-                    return _fail_line(expected_seq, verify_err)
+                    return _fail_line(expected_seq, line_no, verify_err)
                 seen_sources.add("airlock")
             else:
                 verify_err = _verify_v1_gateway_entry(parsed_obj, line_no=line_no, entry_hash=entry_hash)
                 if verify_err is not None:
-                    return _fail_line(expected_seq, verify_err)
+                    return _fail_line(expected_seq, line_no, verify_err)
                 seen_sources.add("gateway")
         except (RecursionError, ValueError, TypeError) as exc:
             return _fail_line(
-                expected_seq, f"Audit entry at line {line_no} (seq {expected_seq}) failed canonical check: {exc}"
+                expected_seq,
+                line_no,
+                f"Audit entry at line {line_no} (seq {expected_seq}) failed canonical check: {exc}",
             )
 
         if anchor is not None and seq == anchor[0] and not hmac.compare_digest(entry_hash, anchor[1]):
             return _fail_line(
                 expected_seq,
+                line_no,
                 f"Entry at anchored seq {expected_seq} does not match the anchor hash (ledger rewritten).",
             )
 
@@ -438,32 +495,33 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
         last_hash = entry_hash
         count += 1
 
+    end_seq_plus_one = expected_start_seq + count
     if not has_trailing_nl:
         return _fail_verification(
             entry_count=count,
-            last_seq=count - 1 if count else None,
+            last_seq=end_seq_plus_one - 1 if count else (expected_start_seq - 1 if expected_start_seq > 0 else None),
             last_hash=last_hash,
-            first_invalid_seq=max(0, count - 1),
+            first_invalid_seq=max(expected_start_seq, end_seq_plus_one - 1),
             first_invalid_line=max(1, count),
             reason="Audit ledger is truncated (missing trailing newline).",
             ledger_format=detected_format,
         )
 
-    if anchor is not None and count <= anchor[0]:
+    if anchor is not None and not allow_anchor_outside_segment and end_seq_plus_one <= anchor[0]:
         return _fail_verification(
             entry_count=count,
-            last_seq=count - 1 if count else None,
+            last_seq=end_seq_plus_one - 1 if count else (expected_start_seq - 1 if expected_start_seq > 0 else None),
             last_hash=last_hash,
-            first_invalid_seq=count,
+            first_invalid_seq=end_seq_plus_one,
             first_invalid_line=count + 1,
-            reason=f"Audit ledger ends at {count} entries but anchor expects seq {anchor[0]} (truncated).",
+            reason=f"Audit ledger ends at {end_seq_plus_one} entries but anchor expects seq {anchor[0]} (truncated).",
             ledger_format=detected_format,
         )
 
     return CoreLedgerVerification(
         valid=True,
         entry_count=count,
-        last_seq=count - 1,
+        last_seq=end_seq_plus_one - 1,
         last_hash=last_hash,
         first_invalid_seq=None,
         first_invalid_line=None,
@@ -473,7 +531,359 @@ def verify_ledger_bytes_core(raw_bytes: bytes, *, anchor: LedgerAnchor | None = 
     )
 
 
-def verify_ledger_file_core(path: Path, *, anchor: LedgerAnchor | None = None) -> CoreLedgerVerification:
+def _verify_segment_continuation_header(
+    raw_bytes: bytes,
+    *,
+    seg_path: Path,
+    seg_index: int,
+    prev_seg_name: str,
+    prev_seg_index: int,
+    prev_seg_last_seq: int,
+    prev_seg_last_hash: str,
+    prev_seg_sha256: str,
+) -> str | None:
+    """Verify the first entry of a continuation segment pins the prior segment's seq, hash, and file digest."""
+    first_nl = raw_bytes.find(b"\n")
+    first_line = raw_bytes[:first_nl] if first_nl >= 0 else raw_bytes
+    if first_line.endswith(b"\r"):
+        first_line = first_line[:-1]
+    try:
+        parsed = strict_json_loads(first_line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return f"Continuation header in segment '{seg_path.name}' could not be parsed: {exc}"
+    if not isinstance(parsed, dict):
+        return f"Continuation header in segment '{seg_path.name}' is not a JSON object."
+    event = parsed.get("event")
+    if not isinstance(event, dict):
+        return f"Continuation header in segment '{seg_path.name}' is missing event payload."
+    meta = event.get("metadata")
+    if not isinstance(meta, dict):
+        return f"Continuation header in segment '{seg_path.name}' is missing rotation metadata."
+
+    if meta.get("event_type") != "ledger_segment_rotated":
+        return (
+            f"Segment '{seg_path.name}' must begin with a 'ledger_segment_rotated' continuation record "
+            f"(found {meta.get('event_type')!r})."
+        )
+    rec_seg_index = meta.get("segment_index")
+    if isinstance(rec_seg_index, bool) or rec_seg_index != seg_index:
+        return f"Segment '{seg_path.name}' continuation header declares wrong segment_index {rec_seg_index!r}."
+    if meta.get("prev_segment") != prev_seg_name:
+        return (
+            f"Segment '{seg_path.name}' references predecessor {meta.get('prev_segment')!r} "
+            f"instead of '{prev_seg_name}'."
+        )
+    rec_prev_idx = meta.get("prev_segment_index")
+    if isinstance(rec_prev_idx, bool) or rec_prev_idx != prev_seg_index:
+        return f"Segment '{seg_path.name}' declares wrong prev_segment_index {rec_prev_idx!r}."
+    rec_prev_seq = meta.get("prev_segment_last_seq")
+    if isinstance(rec_prev_seq, bool) or rec_prev_seq != prev_seg_last_seq:
+        return f"Segment '{seg_path.name}' declares wrong prev_segment_last_seq {rec_prev_seq!r}."
+    rec_prev_hash = meta.get("prev_segment_last_hash")
+    if not isinstance(rec_prev_hash, str) or not hmac.compare_digest(rec_prev_hash, prev_seg_last_hash):
+        return f"Segment '{seg_path.name}' prev_segment_last_hash mismatch (predecessor rewritten)."
+    rec_prev_sha = meta.get("prev_segment_sha256")
+    if not isinstance(rec_prev_sha, str) or not hmac.compare_digest(rec_prev_sha, prev_seg_sha256):
+        return f"Segment '{seg_path.name}' prev_segment_sha256 mismatch (predecessor bytes altered)."
+    return None
+
+
+def _verify_segment_sequence_core(
+    paths: Sequence[Path],
+    *,
+    anchor: LedgerAnchor | None = None,
+    allow_anchor_outside_segment: bool = False,
+    read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
+) -> tuple[CoreLedgerVerification, bytes | None, str | None]:
+    """Verify a non-empty contiguous list of v2 segment files (`seg_1`, ..., `seg_k`) end-to-end."""
+    if anchor is not None and not _is_valid_anchor(anchor):
+        return (
+            _fail_verification(
+                entry_count=0,
+                last_seq=None,
+                last_hash=None,
+                first_invalid_seq=0,
+                first_invalid_line=1,
+                reason="Ledger anchor is malformed.",
+            ),
+            None,
+            None,
+        )
+
+    chunks: list[bytes] = []
+    seen_sources: set[str] = set()
+    total_count = 0
+    expected_prev = GENESIS_PREV_HASH
+    last_seq: int | None = None
+    last_hash: str | None = None
+    prev_seg_name: str | None = None
+    prev_seg_sha256: str | None = None
+
+    for seg_index, seg_path in enumerate(paths, start=1):
+        if is_link_or_junction(seg_path) or is_link_or_junction(seg_path.parent):
+            return (
+                _fail_verification(
+                    entry_count=total_count,
+                    last_seq=last_seq,
+                    last_hash=last_hash,
+                    first_invalid_seq=total_count,
+                    first_invalid_line=1,
+                    reason=f"Refusing symlink audit ledger segment '{seg_path}'.",
+                    segment_count=seg_index,
+                ),
+                None,
+                None,
+            )
+        try:
+            raw = read_fn(seg_path)
+        except OSError as exc:
+            return (
+                _fail_verification(
+                    entry_count=total_count,
+                    last_seq=last_seq,
+                    last_hash=last_hash,
+                    first_invalid_seq=total_count,
+                    first_invalid_line=1,
+                    reason=f"Could not read audit ledger segment '{seg_path}': {exc}",
+                    segment_count=seg_index,
+                ),
+                None,
+                None,
+            )
+        if not raw:
+            return (
+                _fail_verification(
+                    entry_count=total_count,
+                    last_seq=last_seq,
+                    last_hash=last_hash,
+                    first_invalid_seq=total_count,
+                    first_invalid_line=1,
+                    reason=f"Audit ledger segment '{seg_path.name}' is empty (truncated).",
+                    ledger_format="v2" if total_count > 0 else "empty",
+                    segment_count=seg_index,
+                ),
+                None,
+                None,
+            )
+
+        seg_res = verify_ledger_bytes_core(
+            raw,
+            anchor=anchor,
+            expected_start_seq=total_count,
+            expected_prev_hash=expected_prev,
+            allow_anchor_outside_segment=True,
+            require_v2=True,
+        )
+        if not seg_res.valid:
+            return (
+                _fail_verification(
+                    entry_count=total_count + seg_res.entry_count,
+                    last_seq=seg_res.last_seq if seg_res.last_seq is not None else last_seq,
+                    last_hash=seg_res.last_hash if seg_res.last_hash is not None else last_hash,
+                    first_invalid_seq=seg_res.first_invalid_seq,
+                    first_invalid_line=seg_res.first_invalid_line,
+                    reason=f"In segment '{seg_path.name}': {seg_res.reason}",
+                    ledger_format=seg_res.ledger_format or ("v2" if total_count > 0 else None),
+                    segment_count=seg_index,
+                ),
+                None,
+                None,
+            )
+
+        if seg_index >= 2:
+            if prev_seg_name is None or last_seq is None or last_hash is None or prev_seg_sha256 is None:
+                return (
+                    _fail_verification(
+                        entry_count=total_count,
+                        last_seq=last_seq,
+                        last_hash=last_hash,
+                        first_invalid_seq=total_count,
+                        first_invalid_line=1,
+                        reason=f"Missing predecessor state before segment '{seg_path.name}'.",
+                        ledger_format="v2",
+                        segment_count=seg_index,
+                    ),
+                    None,
+                    None,
+                )
+            header_err = _verify_segment_continuation_header(
+                raw,
+                seg_path=seg_path,
+                seg_index=seg_index,
+                prev_seg_name=prev_seg_name,
+                prev_seg_index=seg_index - 1,
+                prev_seg_last_seq=last_seq,
+                prev_seg_last_hash=last_hash,
+                prev_seg_sha256=prev_seg_sha256,
+            )
+            if header_err is not None:
+                return (
+                    _fail_verification(
+                        entry_count=total_count,
+                        last_seq=last_seq,
+                        last_hash=last_hash,
+                        first_invalid_seq=total_count,
+                        first_invalid_line=1,
+                        reason=header_err,
+                        ledger_format="v2",
+                        segment_count=seg_index,
+                    ),
+                    None,
+                    None,
+                )
+
+        if seg_res.last_hash is None or seg_res.last_seq is None:
+            return (
+                _fail_verification(
+                    entry_count=total_count,
+                    last_seq=last_seq,
+                    last_hash=last_hash,
+                    first_invalid_seq=total_count,
+                    first_invalid_line=1,
+                    reason=f"Segment '{seg_path.name}' produced empty verification tail.",
+                    ledger_format="v2",
+                    segment_count=seg_index,
+                ),
+                None,
+                None,
+            )
+        chunks.append(raw)
+        seen_sources.update(seg_res.sources)
+        total_count += seg_res.entry_count
+        last_seq = seg_res.last_seq
+        last_hash = seg_res.last_hash
+        expected_prev = seg_res.last_hash
+        prev_seg_name = seg_path.name
+        prev_seg_sha256 = hashlib.sha256(raw).hexdigest()
+
+    if anchor is not None and not allow_anchor_outside_segment and total_count <= anchor[0]:
+        return (
+            _fail_verification(
+                entry_count=total_count,
+                last_seq=last_seq,
+                last_hash=last_hash,
+                first_invalid_seq=total_count,
+                first_invalid_line=1,
+                reason=f"Audit ledger ends at {total_count} entries but anchor expects seq {anchor[0]} (truncated).",
+                ledger_format="v2",
+                segment_count=len(paths),
+            ),
+            None,
+            None,
+        )
+
+    return (
+        CoreLedgerVerification(
+            valid=True,
+            entry_count=total_count,
+            last_seq=last_seq,
+            last_hash=last_hash,
+            first_invalid_seq=None,
+            first_invalid_line=None,
+            reason=None,
+            ledger_format="v2",
+            sources=tuple(sorted(seen_sources)),
+            segment_count=len(paths),
+        ),
+        b"".join(chunks),
+        prev_seg_sha256,
+    )
+
+
+def verify_archived_segments_core(
+    archived: Sequence[Path],
+    *,
+    anchor: LedgerAnchor | None = None,
+    allow_anchor_outside_segment: bool = False,
+    read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
+) -> tuple[CoreLedgerVerification, bytes | None, str | None]:
+    """Verify contiguous archived ledger segments (`seg-000001`, ..., `seg-NNNNNN`) prior to the active file."""
+    if not archived:
+        return (
+            _fail_verification(
+                entry_count=0,
+                last_seq=None,
+                last_hash=None,
+                first_invalid_seq=0,
+                first_invalid_line=1,
+                reason="No archived audit ledger segments supplied.",
+            ),
+            None,
+            None,
+        )
+    return _verify_segment_sequence_core(
+        archived,
+        anchor=anchor,
+        allow_anchor_outside_segment=allow_anchor_outside_segment,
+        read_fn=read_fn,
+    )
+
+
+def read_and_verify_ledger_chain_core(
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None = None,
+    read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
+) -> tuple[CoreLedgerVerification, bytes | None]:
+    """
+    Read and verify an audit ledger once via `O_NOFOLLOW`, automatically following contiguous rotated `.seg-NNNNNN`
+    predecessors when present. Refuses symlinks, gaps, tampered segments, or truncated active ledgers fail-closed.
+    """
+
+    def _fail_init(reason: str) -> tuple[CoreLedgerVerification, bytes | None]:
+        return (
+            _fail_verification(
+                entry_count=0,
+                last_seq=None,
+                last_hash=None,
+                first_invalid_seq=0,
+                first_invalid_line=1,
+                reason=reason,
+            ),
+            None,
+        )
+
+    if anchor is not None and not _is_valid_anchor(anchor):
+        return _fail_init("Ledger anchor is malformed.")
+    if is_link_or_junction(path) or is_link_or_junction(path.parent):
+        return _fail_init(f"Refusing symlink audit ledger path '{path}'.")
+    if not path.is_file():
+        return _fail_init("Audit ledger does not exist.")
+    try:
+        archived = discover_ledger_segments(path)
+    except LedgerIntegrityError as exc:
+        return _fail_init(str(exc))
+
+    if not archived:
+        try:
+            raw_bytes = read_fn(path)
+        except OSError as exc:
+            return _fail_init(f"Could not read audit ledger: {exc}")
+        res = verify_ledger_bytes_core(raw_bytes, anchor=anchor)
+        return res, (raw_bytes if res.valid else None)
+
+    chain_paths = [*archived, path]
+    chain_res, combined_bytes, _ = _verify_segment_sequence_core(
+        chain_paths,
+        anchor=anchor,
+        allow_anchor_outside_segment=False,
+        read_fn=read_fn,
+    )
+    return chain_res, (combined_bytes if chain_res.valid else None)
+
+
+def verify_ledger_chain_core(path: Path, *, anchor: LedgerAnchor | None = None) -> CoreLedgerVerification:
+    """Verify an audit ledger (including any rotated `.seg-NNNNNN` predecessors) from genesis."""
+    res, _ = read_and_verify_ledger_chain_core(path, anchor=anchor)
+    return res
+
+
+def verify_ledger_file_core(
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None = None,
+    follow_segments: bool = True,
+) -> CoreLedgerVerification:
     """Verify an audit ledger on disk, refusing symlinks and missing files fail-closed."""
 
     def _fail_init(reason: str) -> CoreLedgerVerification:
@@ -485,6 +895,9 @@ def verify_ledger_file_core(path: Path, *, anchor: LedgerAnchor | None = None) -
             first_invalid_line=1,
             reason=reason,
         )
+
+    if follow_segments:
+        return verify_ledger_chain_core(path, anchor=anchor)
 
     if anchor is not None and not _is_valid_anchor(anchor):
         return _fail_init("Ledger anchor is malformed.")
@@ -572,6 +985,7 @@ def _to_ledger_verification(res: CoreLedgerVerification) -> LedgerVerification:
         first_invalid_seq=res.first_invalid_seq,
         reason=res.reason,
         ledger_format=_coerce_ledger_format(res.ledger_format),
+        segment_count=res.segment_count,
     )
 
 
