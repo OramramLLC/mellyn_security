@@ -743,7 +743,13 @@ def create_app_from_env() -> FastAPI:
 
 
 def bind_tcp_nodelay_socket(host: str, port: int, *, backlog: int = 2048) -> socket.socket:
-    """Bind a listening TCP stream socket with `TCP_NODELAY` enabled to prevent 40 ms delayed-ACK stalls."""
+    """
+    Bind a listening TCP stream socket with `TCP_NODELAY` set.
+
+    Defensive rather than a speed-up: the socket is created from `getaddrinfo` (`proto=IPPROTO_TCP`), so asyncio
+    already enables `TCP_NODELAY` on every accepted connection. The `40 ms` delayed-ACK stall it is sometimes credited
+    with fixing comes from clients that do not set `TCP_NODELAY` (see docs/PERFORMANCE_AND_SIZING.md, section 4).
+    """
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
     if not infos:
         raise OSError(f"Could not resolve listen address {host!r}:{port}.")

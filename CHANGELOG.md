@@ -298,6 +298,20 @@ migrations* were accepted.
 
 ### Performance
 
+- **Corrected the `TCP_NODELAY` attribution in the HTTP benchmark (`docs/PERFORMANCE_AND_SIZING.md`, `api.py`
+  docstring, audit of PR #79).**
+  - *Why:* The sizing guide credited `bind_tcp_nodelay_socket` (`python -m mellyn.api`) with removing the `40 ms`
+    Linux delayed-ACK stall behind the pre-Tier-1 `~44 ms` c=1 floor. Re-measuring showed the stall came from the
+    benchmark harness: its embedded server listened on a bare `proto=0` socket, which asyncio does not give
+    `TCP_NODELAY`, and its `httpx` driver did not set it. A listener bound through `getaddrinfo`, which the deployed
+    server always used, already gets `TCP_NODELAY` on every accepted connection, so the server-side change is a no-op
+    on Linux.
+  - *Decision & trade-off:* The guide now attributes the gain to the harness fix, shows the measured matrix
+    (`2.60 ms` p50 with no server-side setting; `~47 ms` when either harness side lacks it), and warns that clients
+    must set `TCP_NODELAY` themselves. `bind_tcp_nodelay_socket` is kept as a harmless explicit setting; only its
+    docstring changed. The Tier-1 table's figures are unchanged, but how much of the c=1 gain came from parsing and
+    queue changes rather than the harness fix is not separated out.
+
 - **Held ledger and lock file handles with swap/symlink re-verification (`mellyn.audit`, Pass 2C, PR #35).**
   - *Why:* Opening the `.lock` sidecar once and the ledger file twice on every append cost `~13 ms` per audit event
     on Windows, dominating per-call latency.

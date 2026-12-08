@@ -95,7 +95,7 @@ Mixed enterprise workload (`65%` clean `ALLOW`, `15%` tainting, `10%` `HIGH`-tie
   1. `_StrictJsonBodyLimitMiddleware` + `_PreParsedJsonRoute`: single-pass `strict_json_loads` with zero duplicate Starlette/FastAPI JSON decoding.
   2. `_canonicalize_arguments` + `arguments_json`/`args_sha256` pass-through ([`src/mellyn/authorizer.py`](../src/mellyn/authorizer.py), [`src/mellyn/models.py`](../src/mellyn/models.py), [`src/mellyn/audit.py`](../src/mellyn/audit.py)): single-pass `canonical_json(arguments)` across size validation, grant matching, and audit hashing.
   3. `_SerializedAuthorizerExecutor` + `async def` routes: bounded single-worker priority queue (`max_agent_in_flight = 64`, `max_approver_in_flight = 16`, approvers prioritized over agents for `RSK-07` availability, ghost-mutation cancellation guard, non-blocking `/healthz`).
-  4. `bind_tcp_nodelay_socket` + `python -m mellyn.api` ([`Dockerfile`](../Dockerfile)): `TCP_NODELAY` enabled to eliminate the `40 ms` Linux loopback delayed-ACK stall.
+  4. `TCP_NODELAY` on **both ends of the benchmark harness** ([`evals/loadtest/http_load.py`](../evals/loadtest/http_load.py)): the embedded server's listening socket and the `httpx` load driver. This is a fix to the harness, not a server speed-up: see the note under the embedded comparison below. `python -m mellyn.api` ([`Dockerfile`](../Dockerfile)) also sets `TCP_NODELAY` on its listener via `bind_tcp_nodelay_socket`, but on Linux that changes nothing, because asyncio already enables it on every connection accepted from a listener bound through `getaddrinfo` (as uvicorn's own `--host/--port` bind was before).
 
 ### Separate-Process Durable HTTP Run (`python -m mellyn.api` + External `httpx` Load Driver)
 
@@ -118,6 +118,18 @@ Mixed enterprise workload (`65%` clean `ALLOW`, `15%` tainting, `10%` `HIGH`-tie
 | 64 | 137.6 | `275.03 / 2,132.52 ms` | **280.3** | **`184.62 / 1,146.06 ms`** |
 
 *(In embedded mode, `64` async load-driver workers share the server's Python GIL; separating client and server processes raised `c=8..64` throughput to **`734–857 RPS`**.)*
+
+> **Where the `~44 ms` pre-Tier-1 floor came from (re-measured 2026-12-08).** It was the Linux `40 ms` delayed-ACK stall, and it came from the benchmark harness, not the deployed server. asyncio turns on `TCP_NODELAY` only for sockets whose `proto` is `IPPROTO_TCP`. The pre-Tier-1 embedded server listened on a bare `socket.socket(AF_INET, SOCK_STREAM)` (`proto=0`), so its connections kept Nagle on, and the `httpx` driver did not set `TCP_NODELAY` either; each side alone costs about `45 ms` per request. The deployed server (uvicorn binding `--host/--port`, and `python -m mellyn.api` today) never had the server-side stall. Measured by running the embedded harness (`c=1`, the section 4 request mix, `python:3.12-slim`, loopback) with each socket option toggled:
+>
+> | Server listener | Client `TCP_NODELAY` | p50 (ms) |
+> | --- | --- | ---: |
+> | `getaddrinfo` bind (`proto=6`), `TCP_NODELAY` never set: deployed server, before and after | on | **2.60** |
+> | `getaddrinfo` bind (`proto=6`), `TCP_NODELAY` never set | **off** | 47.60 |
+> | bare socket (`proto=0`) without `TCP_NODELAY`: pre-Tier-1 harness | on | 47.24 |
+> | bare socket (`proto=0`) without `TCP_NODELAY`: pre-Tier-1 harness | off | 90.12 |
+> | bare socket (`proto=0`) with `TCP_NODELAY`: post-Tier-1 harness | on | 2.81 |
+>
+> So most of the c=1 gain in the table above (`43.98 -> 1.87 ms`) is the harness no longer stalling itself; the rest of Tier-1 (single-pass parsing and canonicalization, the serialized worker queue) accounts for the remainder, which this note does not separate out. **Clients matter:** an agent or approver client that writes the request headers and body separately without `TCP_NODELAY` (as `httpx` does by default) pays about `45 ms` per request against any Linux server; set `socket_options=[(IPPROTO_TCP, TCP_NODELAY, 1)]` on its transport. Windows loopback showed no stall in any configuration (`p50 ≈ 4 ms` in all six cells).
 
 ---
 
