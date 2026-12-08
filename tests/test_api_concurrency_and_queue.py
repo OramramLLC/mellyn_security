@@ -11,6 +11,7 @@ import socket
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import unittest.mock
 from collections.abc import Sequence
@@ -455,3 +456,39 @@ class TestApiCanonicalizationAndTcpNoDelay(unittest.TestCase):
             self.assertGreater(port, 0)
         finally:
             sock.close()
+
+    def test_main_loads_uvicorn_via_importlib_and_serves_tcp_nodelay_socket(self) -> None:
+        from mellyn import api as api_mod
+
+        fake_app = unittest.mock.MagicMock()
+        fake_sock = unittest.mock.MagicMock(spec=socket.socket)
+        fake_server = unittest.mock.MagicMock()
+        fake_config = unittest.mock.MagicMock()
+        fake_uvicorn = types.SimpleNamespace(
+            Config=unittest.mock.MagicMock(return_value=fake_config),
+            Server=unittest.mock.MagicMock(return_value=fake_server),
+        )
+        orig_import_module = importlib.import_module
+        loaded_modules: list[str] = []
+
+        def _fake_import_module(name: str, package: str | None = None) -> Any:
+            loaded_modules.append(name)
+            if name == "uvicorn":
+                return fake_uvicorn
+            return orig_import_module(name, package)
+
+        with (
+            unittest.mock.patch.object(api_mod, "create_app_from_env", return_value=fake_app) as mock_create_app,
+            unittest.mock.patch.object(api_mod, "bind_tcp_nodelay_socket", return_value=fake_sock) as mock_bind,
+            unittest.mock.patch.object(api_mod.importlib, "import_module", side_effect=_fake_import_module),
+        ):
+            rc = api_mod.main(["--host", "127.0.0.1", "--port", "0"])
+
+        self.assertEqual(rc, 0)
+        self.assertIn("uvicorn", loaded_modules)
+        mock_create_app.assert_called_once_with()
+        mock_bind.assert_called_once_with("127.0.0.1", 0, backlog=2048)
+        fake_uvicorn.Config.assert_called_once_with(fake_app, host="127.0.0.1", port=0)
+        fake_uvicorn.Server.assert_called_once_with(fake_config)
+        fake_server.run.assert_called_once_with(sockets=[fake_sock])
+        fake_sock.close.assert_called_once_with()

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import itertools
 import json
 import math
@@ -147,8 +148,9 @@ class _PreParsedJsonRoute(APIRoute):
         original_route_handler = super().get_route_handler()
 
         async def custom_route_handler(request: Request) -> Response:
-            if _RAW_BODY_SCOPE_KEY in request.scope:
-                request._body = request.scope[_RAW_BODY_SCOPE_KEY]
+            raw_body = request.scope.get(_RAW_BODY_SCOPE_KEY)
+            if isinstance(raw_body, bytes):
+                request._body = raw_body
             if _PARSED_JSON_SCOPE_KEY in request.scope:
                 request._json = request.scope[_PARSED_JSON_SCOPE_KEY]
             return await original_route_handler(request)
@@ -656,7 +658,7 @@ def bind_tcp_nodelay_socket(host: str, port: int, *, backlog: int = 2048) -> soc
 
 def main(argv: list[str] | None = None) -> int:
     """Serve `mellyn.api:create_app_from_env` with Uvicorn over a `TCP_NODELAY`-configured socket."""
-    import uvicorn
+    uvicorn = importlib.import_module("uvicorn")
 
     parser = argparse.ArgumentParser(description="Run the Mellyn Security HTTP Authorizer API server.")
     parser.add_argument("--host", default="127.0.0.1", help="Listen host (default: 127.0.0.1).")
