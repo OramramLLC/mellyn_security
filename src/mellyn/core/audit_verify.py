@@ -11,9 +11,12 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
+import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +29,10 @@ from mellyn.core.audit_storage import (
     discover_ledger_segments,
     encode_ledger_line,
     is_link_or_junction,
+    ledger_snapshot_lock,
+    ledger_state_fingerprint,
     read_regular_file_nofollow,
+    rotation_marker_path_for,
     split_audit_lines,
 )
 from mellyn.core.normalize import (
@@ -819,16 +825,67 @@ def verify_archived_segments_core(
     )
 
 
+_SETTLE_MAX_ATTEMPTS = 8
+_SETTLE_ROTATION_WAIT_SECONDS = 1.0
+_SETTLE_POLL_SECONDS = 0.01
+
+
 def read_and_verify_ledger_chain_core(
     path: Path,
     *,
     anchor: LedgerAnchor | None = None,
     read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
+    settle: bool = True,
 ) -> tuple[CoreLedgerVerification, bytes | None]:
     """
-    Read and verify an audit ledger once via `O_NOFOLLOW`, automatically following contiguous rotated `.seg-NNNNNN`
+    Read and verify an audit ledger via `O_NOFOLLOW`, automatically following contiguous rotated `.seg-NNNNNN`
     predecessors when present. Refuses symlinks, gaps, tampered segments, or truncated active ledgers fail-closed.
+
+    A live writer can append or rotate segments while this reads, and a read that straddles a rotation sees an
+    inconsistent set of files. With `settle=True` (the default) the segment listing and the active file are read
+    under the writer's append lock when it can be taken read-only (see `ledger_snapshot_lock`), which closes that
+    window; when it cannot, a failed verification is repeated if the files changed during the read, or while a
+    rotation marker shows a rotation in progress (bounded by `_SETTLE_MAX_ATTEMPTS` and
+    `_SETTLE_ROTATION_WAIT_SECONDS`). A valid result is never retried, and every retry is a complete verification, so
+    a tampered ledger still fails. Writers already hold the append lock and must pass `settle=False`.
     """
+    if not settle:
+        return _read_and_verify_ledger_chain_once(path, anchor=anchor, read_fn=read_fn, snapshot_lock=False)
+    marker_path = rotation_marker_path_for(path)
+    rotation_deadline = time.monotonic() + _SETTLE_ROTATION_WAIT_SECONDS
+    attempt = 0
+    while True:
+        attempt += 1
+        before = ledger_state_fingerprint(path)
+        res, data = _read_and_verify_ledger_chain_once(path, anchor=anchor, read_fn=read_fn, snapshot_lock=True)
+        if res.valid:
+            return res, data
+        changed = ledger_state_fingerprint(path) != before
+        rotating = os.path.lexists(marker_path)
+        if attempt == _SETTLE_MAX_ATTEMPTS or not (changed or rotating):
+            break
+        if not changed:
+            if time.monotonic() >= rotation_deadline:
+                break
+            time.sleep(_SETTLE_POLL_SECONDS)
+    if os.path.lexists(marker_path):
+        res = replace(
+            res,
+            reason=(
+                f"{res.reason} (a segment rotation is in progress or was interrupted: retry, or reopen the ledger "
+                "writer to complete it)"
+            ),
+        )
+    return res, data
+
+
+def _read_and_verify_ledger_chain_once(
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None,
+    read_fn: Callable[[Path], bytes],
+    snapshot_lock: bool,
+) -> tuple[CoreLedgerVerification, bytes | None]:
 
     def _fail_init(reason: str) -> tuple[CoreLedgerVerification, bytes | None]:
         return (
@@ -847,34 +904,44 @@ def read_and_verify_ledger_chain_core(
         return _fail_init("Ledger anchor is malformed.")
     if is_link_or_junction(path) or is_link_or_junction(path.parent):
         return _fail_init(f"Refusing symlink audit ledger path '{path}'.")
-    if not path.is_file():
-        return _fail_init("Audit ledger does not exist.")
-    try:
-        archived = discover_ledger_segments(path)
-    except LedgerIntegrityError as exc:
-        return _fail_init(str(exc))
 
-    if not archived:
+    # List the segments and read the active file together, under the writer's append lock when we can take it:
+    # archived segments never change, so this pair is the only part a concurrent append or rotation can tear, and
+    # the (possibly large) segments are then read and verified without holding the writer up.
+    with ledger_snapshot_lock(path) if snapshot_lock else nullcontext(False):
+        if not path.is_file():
+            return _fail_init("Audit ledger does not exist.")
         try:
-            raw_bytes = read_fn(path)
+            archived = discover_ledger_segments(path)
+        except LedgerIntegrityError as exc:
+            return _fail_init(str(exc))
+        try:
+            active_raw = read_fn(path)
         except OSError as exc:
             return _fail_init(f"Could not read audit ledger: {exc}")
-        res = verify_ledger_bytes_core(raw_bytes, anchor=anchor)
-        return res, (raw_bytes if res.valid else None)
+
+    if not archived:
+        res = verify_ledger_bytes_core(active_raw, anchor=anchor)
+        return res, (active_raw if res.valid else None)
+
+    def _read_snapshot(p: Path) -> bytes:  # the active file as read under the snapshot lock
+        return active_raw if p == path else read_fn(p)
 
     chain_paths = [*archived, path]
     chain_res, combined_bytes, _ = _verify_segment_sequence_core(
         chain_paths,
         anchor=anchor,
         allow_anchor_outside_segment=False,
-        read_fn=read_fn,
+        read_fn=_read_snapshot,
     )
     return chain_res, (combined_bytes if chain_res.valid else None)
 
 
-def verify_ledger_chain_core(path: Path, *, anchor: LedgerAnchor | None = None) -> CoreLedgerVerification:
-    """Verify an audit ledger (including any rotated `.seg-NNNNNN` predecessors) from genesis."""
-    res, _ = read_and_verify_ledger_chain_core(path, anchor=anchor)
+def verify_ledger_chain_core(
+    path: Path, *, anchor: LedgerAnchor | None = None, settle: bool = True
+) -> CoreLedgerVerification:
+    """Verify an audit ledger (including any rotated `.seg-NNNNNN` predecessors) from genesis (`settle`: see above)."""
+    res, _ = read_and_verify_ledger_chain_core(path, anchor=anchor, settle=settle)
     return res
 
 

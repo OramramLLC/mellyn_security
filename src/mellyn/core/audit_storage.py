@@ -2,7 +2,8 @@
 Stdlib filesystem, nofollow/symlink-safety, OS file-locking, line-codec, and rotation primitives
 for the unified `mellyn.core.audit` v2 ledger.
 
-Leaf module: imports ONLY the Python standard library and `mellyn.core.normalize`. Zero Pydantic imports.
+Leaf module: imports ONLY the Python standard library, `mellyn.core.normalize`, and `mellyn.core.strict_input`.
+Zero Pydantic imports.
 """
 
 from __future__ import annotations
@@ -15,20 +16,24 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from mellyn.core.normalize import JsonObject, canonical_json_bytes
+from mellyn.core.strict_input import strict_json_loads
 
 GENESIS_PREV_HASH = "0" * 64
 LEDGER_SCHEMA_VERSION: Literal[2] = 2
 LEDGER_SOURCES: frozenset[str] = frozenset({"airlock", "gateway", "authorizer"})
 EMPTY_JSON_OBJECT_SHA256 = hashlib.sha256(b"{}").hexdigest()
 SEGMENT_SUFFIX_PREFIX = ".seg-"
+ROTATION_MARKER_SUFFIX = ".rotating"
 _SEGMENT_INDEX_RE = re.compile(r"^\d{6,}$")
+# A copy derived from a segment (`.seg-000001.bak`, `.seg-000001.gz`, `.seg-000001~`): never read, never a segment.
+_DERIVED_SEGMENT_NAME_RE = re.compile(r"^\d+\D")
 _WRITER_LEASE_GUARD = threading.Lock()
 _HELD_WRITER_LEASE_IDS: set[tuple[int, int]] = set()
 
@@ -159,6 +164,34 @@ def _exclusive_lock(lock_path: Path) -> Iterator[None]:
             yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def ledger_snapshot_lock(path: Path) -> Iterator[bool]:
+    """
+    Briefly hold ledger `path`'s append lock (`<name>.lock`) so a reader can list segments and read the active file
+    while no writer is mid-append or mid-rotation. Yields True when the lock is held.
+
+    Read-only: the lock file is opened `O_RDONLY` and never created (no lock file means no writer to race). Yields
+    False, without raising, when it is missing, a symlink, unreadable (another user's ledger), or not acquired within
+    the lock timeout; the caller then falls back to verifying optimistically.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    with ExitStack() as stack:
+        locked = False
+        if not (is_link_or_junction(lock_path) or is_link_or_junction(lock_path.parent)):
+            try:
+                fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            except OSError:
+                fd = -1
+            if fd >= 0:
+                stack.callback(os.close, fd)
+                try:
+                    stack.enter_context(_locked_fd(fd))
+                    locked = True
+                except OSError:
+                    locked = False
+        yield locked
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
@@ -307,6 +340,24 @@ class _WriterLease:
             os.close(fd)
             raise
 
+    def ensure_held(self) -> None:
+        """
+        Fail closed when `.writer.lock` no longer names the file this lease locked.
+
+        On POSIX the lock lives on the inode: once the file is deleted or replaced (an operator clearing a "stale"
+        lock, a temp-file cleaner), a second process creates a fresh file and acquires its own lease while this one
+        still holds the orphaned inode. Checking before every append makes the displaced writer stop instead of
+        writing alongside its successor.
+        """
+        with self._guard:
+            if self._fd is None:
+                raise LedgerWriterLockError(f"Audit ledger writer lease '{self.lock_path}' was released.")
+            if _file_identity(self.lock_path) != self._identity:
+                raise LedgerWriterLockError(
+                    f"Audit ledger writer lease '{self.lock_path}' was deleted or replaced while held; another "
+                    "writer may now own the ledger. Refusing to append (reopen the ledger to re-acquire the lease)."
+                )
+
     def release(self) -> None:
         with self._guard:
             fd = self._fd
@@ -331,11 +382,135 @@ def segment_path_for(path: Path, segment_index: int) -> Path:
     return path.with_name(f"{path.name}{SEGMENT_SUFFIX_PREFIX}{segment_index:06d}")
 
 
+@dataclass(frozen=True)
+class RotationMarker:
+    """
+    Durable record that a segment rotation has begun, written (and fsynced) BEFORE the active file is moved.
+
+    It is the only evidence that an active ledger that is missing or empty while archived segments exist is the
+    remains of a crash mid-rotation, rather than a truncated or deleted ledger; the writer will not resume such a
+    ledger without it. It pins the segment about to be archived so a marker cannot vouch for different bytes.
+    """
+
+    segment_name: str
+    segment_index: int
+    segment_sha256: str
+    last_seq: int
+    last_hash: str
+
+
+_MAX_ROTATION_MARKER_BYTES = 4096
+
+
+def rotation_marker_path_for(path: Path) -> Path:
+    """Return `<name>.rotating`, the marker present only while a segment rotation is in progress (or crashed)."""
+    return path.with_name(path.name + ROTATION_MARKER_SUFFIX)
+
+
+def write_rotation_marker(path: Path, marker: RotationMarker) -> None:
+    """Durably write the rotation marker for ledger `path` (symlinks refused, `0o600`, fsync file and folder)."""
+    marker_path = rotation_marker_path_for(path)
+    _reject_symlink_path(marker_path)
+    payload = canonical_json_bytes(
+        {
+            "segment_name": marker.segment_name,
+            "segment_index": marker.segment_index,
+            "segment_sha256": marker.segment_sha256,
+            "last_seq": marker.last_seq,
+            "last_hash": marker.last_hash,
+        }
+    )
+    fd = _open_private_fd(marker_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    try:
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_parent_dir(marker_path)
+
+
+def read_rotation_marker(path: Path) -> RotationMarker | None:
+    """Return the rotation marker for ledger `path`, or None when it is absent, unreadable, or malformed."""
+    marker_path = rotation_marker_path_for(path)
+    try:
+        raw = read_regular_file_nofollow(marker_path)
+    except OSError:
+        return None
+    if len(raw) > _MAX_ROTATION_MARKER_BYTES:
+        return None
+    try:
+        obj = strict_json_loads(raw)
+    except ValueError:  # malformed JSON, strict-parser rejections, and non-UTF-8 bytes
+        return None
+    if not isinstance(obj, dict):
+        return None
+    name, index, sha, last_seq, last_hash = (
+        obj.get("segment_name"),
+        obj.get("segment_index"),
+        obj.get("segment_sha256"),
+        obj.get("last_seq"),
+        obj.get("last_hash"),
+    )
+    if not (
+        isinstance(name, str)
+        and isinstance(index, int)
+        and not isinstance(index, bool)
+        and isinstance(sha, str)
+        and isinstance(last_seq, int)
+        and not isinstance(last_seq, bool)
+        and isinstance(last_hash, str)
+    ):
+        return None
+    return RotationMarker(
+        segment_name=name, segment_index=index, segment_sha256=sha, last_seq=last_seq, last_hash=last_hash
+    )
+
+
+def remove_rotation_marker(path: Path) -> None:
+    """Delete the rotation marker for ledger `path` (if any) and make the deletion durable."""
+    marker_path = rotation_marker_path_for(path)
+    try:
+        marker_path.unlink()
+    except FileNotFoundError:
+        return
+    _fsync_parent_dir(marker_path)
+
+
+def ledger_state_fingerprint(path: Path) -> tuple[tuple[str, int, int], ...]:
+    """
+    Cheap snapshot (name, size, mtime) of the active ledger, its segments, and its rotation marker.
+
+    A verifier compares the snapshot taken before and after reading: if they differ, a writer appended or rotated
+    while it read, and a failed verification may be an artefact of reading a moving target rather than tampering.
+    """
+    names = {path.name, rotation_marker_path_for(path).name}
+    prefix = f"{path.name}{SEGMENT_SUFFIX_PREFIX}"
+    found: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(path.parent) as entries:
+            for entry in entries:
+                if entry.name not in names and not entry.name.startswith(prefix):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                found.append((entry.name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return ()
+    return tuple(sorted(found))
+
+
 def discover_ledger_segments(path: Path) -> list[Path]:
     """
     Discover contiguous archived segments (`<name>.seg-000001`, ...) in sequence order.
 
-    Fails closed on symlinks/junctions, non-regular files, malformed suffixes, or numbering gaps.
+    Fails closed on symlinks/junctions, non-regular files, malformed suffixes, or numbering gaps. Files derived from a
+    segment by another tool (`<name>.seg-000001.bak`, `.gz`, an editor's `~` backup) are ignored rather than refused:
+    they are never read, and hiding a segment under such a name is no different from deleting it, which the chain
+    already detects (gap, or a continuation header naming a missing predecessor).
     """
     _reject_symlink_path(path)
     parent = path.parent
@@ -348,6 +523,8 @@ def discover_ledger_segments(path: Path) -> list[Path]:
     by_index: dict[int, Path] = {}
     for entry in parent.iterdir():
         if not entry.name.startswith(prefix):
+            continue
+        if _DERIVED_SEGMENT_NAME_RE.match(entry.name[len(prefix) :]) is not None:
             continue
         if is_link_or_junction(entry):
             raise LedgerIntegrityError(f"Refusing symlink or junction audit ledger segment '{entry}'.")
