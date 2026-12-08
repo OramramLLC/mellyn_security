@@ -139,16 +139,17 @@ Mixed enterprise workload (`65%` clean `ALLOW`, `15%` tainting, `10%` `HIGH`-tie
 ## 6. Single-Node Operating Envelope & Scaling Guidance
 
 ### Hard Operational Rules (Current Release)
-1. **One writer per ledger file:** Do not point multiple `uvicorn` workers or gateway processes at the same `audit.jsonl`; give each instance its own ledger file.
-2. **Bound canary count and payload caps:** Keep active canary tokens to **`1–5`** per session/tenant and retain the default **`64 KiB` argument cap** (`MAX_ARGUMENTS_BYTES`) and **`128 KiB` HTTP body cap** (`MAX_REQUEST_BODY_BYTES`).
-3. **Built-in fail-closed saturation limits:**
+1. **One writer per ledger file (fail-closed enforced in `mellyn.api`):** `mellyn.api:create_app_from_env()` opens `MELLYN_AUDIT_LOG_PATH` with `exclusive_writer=True` (`<ledger>.writer.lock`), failing closed if a second `uvicorn` worker or gateway process tries to share the same `audit.jsonl`. Give each worker or replica its own ledger file.
+2. **Chained segment rotation (`MELLYN_AUDIT_MAX_BYTES` / `MELLYN_AUDIT_MAX_ENTRIES`):** `CoreAuditLedger`, `AuditLogger.open_chained`, `AuditLedger`, and `mellyn.api` support automatic rotation from `audit.jsonl` into cryptographically chained segments (`audit.jsonl.seg-000001`, `audit.jsonl.seg-000002`, ...), where each new segment pins the prior segment's `last_seq`, `last_hash`, and `prev_segment_sha256` and `mellyn verify` / `mellyn-ir` verify the full multi-segment chain end-to-end.
+3. **Bound canary count and payload caps:** Keep active canary tokens to **`1–5`** per session/tenant and retain the default **`64 KiB` argument cap** (`MAX_ARGUMENTS_BYTES`) and **`128 KiB` HTTP body cap** (`MAX_REQUEST_BODY_BYTES`).
+4. **Built-in fail-closed saturation limits:**
    - `DEFAULT_MAX_SESSIONS = 10_000` active sessions ([`src/mellyn/authorizer.py`](../src/mellyn/authorizer.py)) — returns HTTP `429` rather than silently evicting tainted sessions.
    - `DEFAULT_MAX_AGENT_IN_FLIGHT = 64` and `DEFAULT_MAX_APPROVER_IN_FLIGHT = 16` ([`src/mellyn/api.py`](../src/mellyn/api.py)) — prevents agent bursts from starving human approvals (`RSK-07`).
    - `MAX_PENDING = 100` pending approvals and `MAX_CONCURRENT_APPROVAL_CONNECTIONS = 32` ([`src/mellyn/approvals.py`](../src/mellyn/approvals.py)).
 
 ### Multi-Replica Extension Seams (Future Horizontal Scaling)
 - **External state store:** `Authorizer` persists sessions, taint, and single-use grants behind the `AuthorizerStateStore` protocol ([`src/mellyn/state_store.py`](../src/mellyn/state_store.py)), allowing a future Postgres/Redis backend without changing policy or HTTP routes.
-- **Sharded audit logs:** Per-replica `audit-<replica>.jsonl` ledgers with size-based segment rotation keep each shard on the `9,195 entries/s` single-writer fast path.
+- **Sharded audit logs:** Per-replica `audit-<replica>.jsonl` ledgers with `MELLYN_AUDIT_MAX_BYTES` / `MELLYN_AUDIT_MAX_ENTRIES` segment rotation keep each shard on the `9,195 entries/s` single-writer fast path.
 
 ---
 

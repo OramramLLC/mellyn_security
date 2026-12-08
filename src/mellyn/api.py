@@ -569,18 +569,32 @@ def create_app(
     return app
 
 
+def _parse_optional_positive_int_env(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}.")
+    value = int(raw)
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {value}.")
+    return value
+
+
 def create_app_from_env() -> FastAPI:
     """
     Uvicorn ASGI factory for self-hosted container deployments.
 
     Reads:
-      MELLYN_POLICY_PATH     optional path to a .toml/.json policy file (fails closed on error)
-      MELLYN_WORKSPACE_ROOT  optional workspace root directory (defaults to cwd); must be an existing directory
+      MELLYN_POLICY_PATH         optional path to a .toml/.json policy file (fails closed on error)
+      MELLYN_WORKSPACE_ROOT      optional workspace root directory (defaults to cwd); must be an existing directory
       MELLYN_REQUIRE_WORKSPACE_MOUNT  "1" = refuse to start unless the workspace root is a mount point. Set in
-                            the container image: without the agent's real workspace mounted, the path guard
-                            resolves links against an empty directory and cannot see where they lead.
-      MELLYN_AUDIT_LOG_PATH  optional append-only JSONL file path for redacted audit events
-      MELLYN_STATE_DB_PATH   optional SQLite file path for persistent sessions, taint, and single-use grants
+                                the container image: without the agent's real workspace mounted, the path guard
+                                resolves links against an empty directory and cannot see where they lead.
+      MELLYN_AUDIT_LOG_PATH      optional append-only JSONL file path for redacted audit events (single-writer locked)
+      MELLYN_AUDIT_MAX_BYTES     optional positive byte threshold to rotate MELLYN_AUDIT_LOG_PATH into chained segments
+      MELLYN_AUDIT_MAX_ENTRIES   optional positive entry cap to rotate MELLYN_AUDIT_LOG_PATH into chained segments
+      MELLYN_STATE_DB_PATH       optional SQLite file path for persistent sessions, taint, and single-use grants
     """
     check_no_legacy_env()  # a half-migrated deployment must not start with its old settings silently ignored
     policy_path_raw = os.environ.get("MELLYN_POLICY_PATH", "").strip()
@@ -594,6 +608,8 @@ def create_app_from_env() -> FastAPI:
     workspace_root = Path(workspace_raw) if workspace_raw else Path.cwd()
     check_workspace_root(workspace_root, require_mount=os.environ.get("MELLYN_REQUIRE_WORKSPACE_MOUNT") == "1")
 
+    max_audit_bytes = _parse_optional_positive_int_env("MELLYN_AUDIT_MAX_BYTES")
+    max_audit_entries = _parse_optional_positive_int_env("MELLYN_AUDIT_MAX_ENTRIES")
     audit_path_raw = os.environ.get("MELLYN_AUDIT_LOG_PATH", "").strip()
     audit_logger: AuditLogger | None = None
     sink: IO[str] | LedgerHandle | None = None
@@ -603,6 +619,9 @@ def create_app_from_env() -> FastAPI:
             Path(audit_path_raw),
             canary_tokens=canary_tokens,
             source="authorizer",
+            exclusive_writer=True,
+            max_segment_bytes=max_audit_bytes,
+            max_segment_entries=max_audit_entries,
         )
         if audit_logger.rotated_legacy_path is not None:
             kind_label = "unchained pre-1.1" if audit_logger.rotated_legacy_format == "pre_chain" else "v1"
