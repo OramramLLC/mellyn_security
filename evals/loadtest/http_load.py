@@ -167,6 +167,7 @@ class _EmbeddedAuthorizerServer:
         )
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(256)
         port = int(self._sock.getsockname()[1])
@@ -389,10 +390,14 @@ async def _drive_http_load(
         max_connections=max(32, concurrency * 2),
         max_keepalive_connections=max(16, concurrency),
     )
+    transport = httpx.AsyncHTTPTransport(
+        limits=limits,
+        socket_options=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)],
+    )
     agent_headers = {"X-Mellyn-API-Key": agent_key}
     approver_headers = {"X-Mellyn-API-Key": approver_key}
 
-    async with httpx.AsyncClient(base_url=base_url, limits=limits, timeout=15.0) as client:
+    async with httpx.AsyncClient(base_url=base_url, transport=transport, timeout=15.0) as client:
         # Warm connection pool with one /healthz request
         await client.get("/healthz")
         t0 = time.perf_counter_ns()

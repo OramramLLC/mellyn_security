@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import threading
 from collections.abc import Sequence
@@ -64,6 +65,7 @@ class GrantRequest:
     mcp_method: str | None = None
     ttl_seconds: int = 900
     max_uses: int = 1
+    arguments_json: str | None = None
 
 
 def _declared_owned_files(component: object) -> tuple[OwnedFile, ...]:
@@ -293,6 +295,7 @@ class Authorizer:
         ttl_seconds: int = 900,
         max_uses: int = 1,
         now: datetime | None = None,
+        arguments_json: str | None = None,
     ) -> ApprovalGrant:
         """
         Approve one exact tool call (session, operation, tool, MCP server, and full argument set) for a short time.
@@ -310,6 +313,7 @@ class Authorizer:
                     mcp_method=mcp_method,
                     ttl_seconds=ttl_seconds,
                     max_uses=max_uses,
+                    arguments_json=arguments_json,
                 ),
             ),
             approved_by=approved_by,
@@ -341,7 +345,7 @@ class Authorizer:
                 session_id=req.session_id,
                 tool_name=req.tool_name,
                 mcp_server=req.mcp_server,
-                arguments_json=canonical_json(req.arguments),
+                arguments_json=req.arguments_json if req.arguments_json is not None else canonical_json(req.arguments),
                 approved_by=approved_by,
                 expires_at=issued_at + timedelta(seconds=req.ttl_seconds),
                 max_uses=req.max_uses,
@@ -396,6 +400,8 @@ class Authorizer:
         now: datetime | None = None,
         record_taint_on_allow: bool = True,
         denial_reason: str | None = None,
+        arguments_json: str | None = None,
+        args_sha256: str | None = None,
     ) -> AuthorizationResult:
         """Evaluate a tool call and record a redacted audit event."""
         with self._lock:
@@ -404,6 +410,8 @@ class Authorizer:
                 now or utc_now(),
                 record_taint_on_allow=record_taint_on_allow,
                 denial_reason=denial_reason,
+                arguments_json=arguments_json,
+                args_sha256=args_sha256,
             )
 
     def _check_url_arg(
@@ -535,7 +543,14 @@ class Authorizer:
         *,
         record_taint_on_allow: bool,
         denial_reason: str | None = None,
+        arguments_json: str | None = None,
+        args_sha256: str | None = None,
     ) -> AuthorizationResult:
+        eff_args_sha256 = (
+            args_sha256
+            if args_sha256 is not None
+            else (hashlib.sha256(arguments_json.encode("utf-8")).hexdigest() if arguments_json is not None else None)
+        )
         risk_tier = self.policy.classify_risk(request.tool_name, request.mcp_server)
         state = self._state.touch_session(
             request.session_id,
@@ -555,6 +570,7 @@ class Authorizer:
                 [reason],
                 taint_count=0,
                 session_known=False,
+                args_sha256=eff_args_sha256,
             )
 
         tainted = state.tainted
@@ -581,6 +597,7 @@ class Authorizer:
                 taint_entries,
                 [*reasons, boundary_deny],
                 taint_count=taint_count,
+                args_sha256=eff_args_sha256,
             )
 
         # 4. Evaluate scoped policy rules (explicit DENY always wins)
@@ -596,6 +613,7 @@ class Authorizer:
                 reasons,
                 policy_id=matched_rule.rule_id,
                 taint_count=taint_count,
+                args_sha256=eff_args_sha256,
             )
 
         # 5. Base decision from risk tier + taint state + scoped allow
@@ -611,13 +629,24 @@ class Authorizer:
         # 6. A human grant for this exact call can turn REQUIRE_APPROVAL into ALLOW
         matching_grants: list[ApprovalGrant] = []
         if decision == Decision.REQUIRE_APPROVAL:
-            matching_grants = [
-                grant
-                for grant in self._state.list_usable_grants(request.session_id, now=check_time)
-                if grant.matches(request, now=check_time)
-            ]
-            if matching_grants:
-                decision = Decision.ALLOW
+            usable_grants = self._state.list_usable_grants(request.session_id, now=check_time)
+            if usable_grants:
+                req_args_json = arguments_json
+                if req_args_json is None:
+                    try:
+                        req_args_json = canonical_json(request.arguments)
+                    except (TypeError, ValueError):
+                        req_args_json = None
+                    if req_args_json is not None and eff_args_sha256 is None:
+                        eff_args_sha256 = hashlib.sha256(req_args_json.encode("utf-8")).hexdigest()
+                if req_args_json is not None:
+                    matching_grants = [
+                        grant
+                        for grant in usable_grants
+                        if grant.matches(request, now=check_time, request_arguments_json=req_args_json)
+                    ]
+                    if matching_grants:
+                        decision = Decision.ALLOW
 
         # 7. Apply supporting risk signals (escalate ONLY; never downgrade)
         decision = self._apply_risk_signals(request, decision, reasons)
@@ -659,6 +688,7 @@ class Authorizer:
             policy_id=policy_id,
             grant_id=grant_id,
             taint_count=taint_count,
+            args_sha256=eff_args_sha256,
         )
 
     def _enforce_capability(
@@ -866,6 +896,7 @@ class Authorizer:
         grant_id: str | None = None,
         taint_count: int = 0,
         session_known: bool = True,
+        args_sha256: str | None = None,
     ) -> AuthorizationResult:
         server_known = self.policy.is_known_mcp_server(request.mcp_server)
         tool_known = server_known and self.policy.is_known_tool(request.tool_name, request.mcp_server)
@@ -885,6 +916,7 @@ class Authorizer:
             session_known=session_known,
             tool_known=tool_known,
             server_known=server_known,
+            args_sha256=args_sha256,
         )
         return AuthorizationResult(
             decision=decision,
