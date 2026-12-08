@@ -407,6 +407,10 @@ class InMemoryStateStore:
     def close(self) -> None:
         return None
 
+    @property
+    def cached_session_count(self) -> int:
+        return len(self._sessions)
+
 
 class SqliteStateStore:
     """
@@ -425,6 +429,7 @@ class SqliteStateStore:
         self._db_path = Path(raw)
         self._lock = threading.Lock()
         self._closed = False
+        self._cached_session_count = 0
         self._conn: sqlite3.Connection | None = None
 
         self._reject_symlink_targets()
@@ -434,6 +439,10 @@ class SqliteStateStore:
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    @property
+    def cached_session_count(self) -> int:
+        return self._cached_session_count
 
     def _sidecar_paths(self) -> tuple[Path, ...]:
         return tuple(Path(f"{self._db_path}{suffix}") for suffix in SQLITE_FILE_SUFFIXES)
@@ -517,6 +526,8 @@ class SqliteStateStore:
             conn.execute("PRAGMA secure_delete = ON")
 
             self._init_or_verify_schema(conn)
+            count_row = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+            self._cached_session_count = int(count_row[0]) if count_row is not None else 0
             self._enforce_posix_permissions()
             return conn
         except Exception as exc:
@@ -613,11 +624,12 @@ class SqliteStateStore:
         self._enforce_posix_permissions()
 
     @staticmethod
-    def _prune_sessions_conn(conn: sqlite3.Connection, now: datetime, session_ttl_seconds: int | None) -> None:
+    def _prune_sessions_conn(conn: sqlite3.Connection, now: datetime, session_ttl_seconds: int | None) -> int:
         if session_ttl_seconds is None:
-            return
+            return 0
         cutoff_us = _dt_to_us(now - timedelta(seconds=session_ttl_seconds))
-        conn.execute("DELETE FROM sessions WHERE last_seen_at_us < ?", (cutoff_us,))
+        cur = conn.execute("DELETE FROM sessions WHERE last_seen_at_us < ?", (cutoff_us,))
+        return max(0, cur.rowcount)
 
     @staticmethod
     def _load_snapshot_conn(conn: sqlite3.Connection, session_id: str) -> SessionSnapshot | None:
@@ -653,17 +665,19 @@ class SqliteStateStore:
         max_sessions: int,
     ) -> None:
         now_us = _dt_to_us(now)
-        with self._lock, self._write_tx() as conn:
-            self._prune_sessions_conn(conn, now, session_ttl_seconds)
-            count_row = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
-            active = int(count_row[0]) if count_row is not None else 0
-            if active >= max_sessions:
-                raise SessionLimitError(f"Session limit ({max_sessions}) reached; try again later.")
-            conn.execute(
-                "INSERT INTO sessions (session_id, created_at_us, last_seen_at_us, tainted, taint_count) "
-                "VALUES (?, ?, ?, 0, 0)",
-                (session_id, now_us, now_us),
-            )
+        with self._lock:
+            with self._write_tx() as conn:
+                self._prune_sessions_conn(conn, now, session_ttl_seconds)
+                count_row = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+                active = int(count_row[0]) if count_row is not None else 0
+                if active >= max_sessions:
+                    raise SessionLimitError(f"Session limit ({max_sessions}) reached; try again later.")
+                conn.execute(
+                    "INSERT INTO sessions (session_id, created_at_us, last_seen_at_us, tainted, taint_count) "
+                    "VALUES (?, ?, ?, 0, 0)",
+                    (session_id, now_us, now_us),
+                )
+            self._cached_session_count = active + 1
 
     def has_session(
         self,
@@ -675,9 +689,11 @@ class SqliteStateStore:
         with self._lock:
             if session_ttl_seconds is not None:
                 with self._write_tx() as conn:
-                    self._prune_sessions_conn(conn, now, session_ttl_seconds)
+                    pruned = self._prune_sessions_conn(conn, now, session_ttl_seconds)
                     row = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-                    return row is not None
+                if pruned > 0:
+                    self._cached_session_count = max(0, self._cached_session_count - pruned)
+                return row is not None
             with self._read_tx() as conn:
                 row = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 return row is not None
@@ -690,12 +706,14 @@ class SqliteStateStore:
         session_ttl_seconds: int | None,
     ) -> SessionSnapshot | None:
         now_us = _dt_to_us(now)
-        with self._lock, self._write_tx() as conn:
-            self._prune_sessions_conn(conn, now, session_ttl_seconds)
-            snapshot = self._load_snapshot_conn(conn, session_id)
-            if snapshot is None:
-                return None
-            conn.execute("UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?", (now_us, session_id))
+        with self._lock:
+            with self._write_tx() as conn:
+                pruned = self._prune_sessions_conn(conn, now, session_ttl_seconds)
+                snapshot = self._load_snapshot_conn(conn, session_id)
+                if snapshot is not None:
+                    conn.execute("UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?", (now_us, session_id))
+            if pruned > 0:
+                self._cached_session_count = max(0, self._cached_session_count - pruned)
             return snapshot
 
     def record_taint(
@@ -711,39 +729,46 @@ class SqliteStateStore:
     ) -> tuple[int, tuple[str, ...]] | None:
         now_us = _dt_to_us(now)
         recorded_us = _dt_to_us(source.recorded_at)
-        with self._lock, self._write_tx() as conn:
-            self._prune_sessions_conn(conn, now, session_ttl_seconds)
-            exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-            if exists is None:
-                if missing_ok:
-                    return None
-                raise KeyError(f"Unknown session '{session_id}'.")
-
-            conn.execute(
-                "INSERT INTO session_taints (session_id, source_type, origin, recorded_at_us, formatted_entry) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (session_id, source.source_type, source.origin, recorded_us, formatted_entry),
-            )
-            conn.execute(
-                "UPDATE sessions SET last_seen_at_us = ?, tainted = 1, taint_count = taint_count + 1 "
-                "WHERE session_id = ?",
-                (now_us, session_id),
-            )
-            conn.execute(
-                "DELETE FROM session_taints WHERE session_id = ? "
-                "AND id NOT IN (SELECT id FROM session_taints WHERE session_id = ? ORDER BY id DESC LIMIT ?)",
-                (session_id, session_id, max_taint_sample),
-            )
-            count_row = conn.execute("SELECT taint_count FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-            taint_count = int(count_row[0]) if count_row is not None else 0
-            entries = tuple(
-                row[0]
-                for row in conn.execute(
-                    "SELECT formatted_entry FROM session_taints WHERE session_id = ? ORDER BY id ASC",
-                    (session_id,),
-                ).fetchall()
-            )
-            return taint_count, entries
+        with self._lock:
+            with self._write_tx() as conn:
+                pruned = self._prune_sessions_conn(conn, now, session_ttl_seconds)
+                exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                if exists is None:
+                    if not missing_ok:
+                        raise KeyError(f"Unknown session '{session_id}'.")
+                    result: tuple[int, tuple[str, ...]] | None = None
+                else:
+                    conn.execute(
+                        "INSERT INTO session_taints "
+                        "(session_id, source_type, origin, recorded_at_us, formatted_entry) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (session_id, source.source_type, source.origin, recorded_us, formatted_entry),
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET last_seen_at_us = ?, tainted = 1, taint_count = taint_count + 1 "
+                        "WHERE session_id = ?",
+                        (now_us, session_id),
+                    )
+                    conn.execute(
+                        "DELETE FROM session_taints WHERE session_id = ? "
+                        "AND id NOT IN (SELECT id FROM session_taints WHERE session_id = ? ORDER BY id DESC LIMIT ?)",
+                        (session_id, session_id, max_taint_sample),
+                    )
+                    count_row = conn.execute(
+                        "SELECT taint_count FROM sessions WHERE session_id = ?", (session_id,)
+                    ).fetchone()
+                    taint_count = int(count_row[0]) if count_row is not None else 0
+                    entries = tuple(
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT formatted_entry FROM session_taints WHERE session_id = ? ORDER BY id ASC",
+                            (session_id,),
+                        ).fetchall()
+                    )
+                    result = (taint_count, entries)
+            if pruned > 0:
+                self._cached_session_count = max(0, self._cached_session_count - pruned)
+            return result
 
     def get_session_snapshot(self, session_id: str) -> SessionSnapshot | None:
         with self._lock, self._read_tx() as conn:
@@ -767,34 +792,37 @@ class SqliteStateStore:
     ) -> None:
         now_us = _dt_to_us(now)
         # One write transaction: a KeyError or database error rolls back every grant in the batch.
-        with self._lock, self._write_tx() as conn:
-            self._prune_sessions_conn(conn, now, session_ttl_seconds)
-            for grant in grants:
-                exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grant.session_id,)).fetchone()
-                if exists is None:
-                    raise KeyError(f"Unknown session '{grant.session_id}'.")
-            conn.execute("DELETE FROM grants WHERE expires_at_us <= ?", (now_us,))
-            for grant in grants:
-                conn.execute(
-                    "UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?",
-                    (now_us, grant.session_id),
-                )
-                conn.execute(
-                    "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                    "arguments_json, approved_by, expires_at_us, max_uses, uses) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                    (
-                        grant.grant_id,
-                        grant.session_id,
-                        grant.tool_name,
-                        grant.mcp_server,
-                        grant.mcp_method,
-                        grant.arguments_json,
-                        grant.approved_by,
-                        _dt_to_us(grant.expires_at),
-                        grant.max_uses,
-                    ),
-                )
+        with self._lock:
+            with self._write_tx() as conn:
+                pruned = self._prune_sessions_conn(conn, now, session_ttl_seconds)
+                for grant in grants:
+                    exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grant.session_id,)).fetchone()
+                    if exists is None:
+                        raise KeyError(f"Unknown session '{grant.session_id}'.")
+                conn.execute("DELETE FROM grants WHERE expires_at_us <= ?", (now_us,))
+                for grant in grants:
+                    conn.execute(
+                        "UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?",
+                        (now_us, grant.session_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
+                        "arguments_json, approved_by, expires_at_us, max_uses, uses) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        (
+                            grant.grant_id,
+                            grant.session_id,
+                            grant.tool_name,
+                            grant.mcp_server,
+                            grant.mcp_method,
+                            grant.arguments_json,
+                            grant.approved_by,
+                            _dt_to_us(grant.expires_at),
+                            grant.max_uses,
+                        ),
+                    )
+            if pruned > 0:
+                self._cached_session_count = max(0, self._cached_session_count - pruned)
 
     @staticmethod
     def _row_to_grant(row: tuple[Any, ...]) -> ApprovalGrant:

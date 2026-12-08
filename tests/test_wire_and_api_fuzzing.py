@@ -1003,9 +1003,11 @@ if HAS_API_DEPS:
 
         def test_openapi_declares_every_mutating_route_and_auth_rejections(self) -> None:
             self.assertEqual(self.schema["openapi"][:2], "3.")
-            self.assertIn(("/healthz", "GET"), self.documented)
+            read_only_routes = {("/healthz", "GET"), ("/v1/metrics", "GET")}
+            for route in read_only_routes:
+                self.assertIn(route, self.documented)
             for path, method in self.documented:
-                if path != "/healthz":
+                if (path, method) not in read_only_routes:
                     self.assertEqual(method, "POST", path)
 
         def test_regressions_found_by_the_fuzzer(self) -> None:
