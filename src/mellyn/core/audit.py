@@ -20,6 +20,7 @@ Invariants enforced (per AGENTS.md):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -68,10 +69,16 @@ from mellyn.core.audit_storage import (
     LedgerWriterLockError as LedgerWriterLockError,
 )
 from mellyn.core.audit_storage import (
+    RotationMarker as RotationMarker,
+)
+from mellyn.core.audit_storage import (
     _exclusive_lock as _exclusive_lock,
 )
 from mellyn.core.audit_storage import (
     _file_identity as _file_identity,
+)
+from mellyn.core.audit_storage import (
+    _fsync_parent_dir as _fsync_parent_dir,
 )
 from mellyn.core.audit_storage import (
     _HeldFile as _HeldFile,
@@ -107,10 +114,22 @@ from mellyn.core.audit_storage import (
     read_regular_file_nofollow as read_regular_file_nofollow,
 )
 from mellyn.core.audit_storage import (
+    read_rotation_marker as read_rotation_marker,
+)
+from mellyn.core.audit_storage import (
+    remove_rotation_marker as remove_rotation_marker,
+)
+from mellyn.core.audit_storage import (
+    rotation_marker_path_for as rotation_marker_path_for,
+)
+from mellyn.core.audit_storage import (
     segment_path_for as segment_path_for,
 )
 from mellyn.core.audit_storage import (
     split_audit_lines as split_audit_lines,
+)
+from mellyn.core.audit_storage import (
+    write_rotation_marker as write_rotation_marker,
 )
 from mellyn.core.audit_verify import (
     _SHA256_HEX_RE as _SHA256_HEX_RE,
@@ -555,6 +574,7 @@ class CoreAuditLedger:
         self._rotation_count = 0
         self._rotation_deferrals = 0
         self._rotation_retry_at = 0.0
+        self._rotation_incomplete = False
         self._on_append_ms: Callable[[float], None] | None = None
         self._rotated_segments: list[Path] = []
 
@@ -577,9 +597,11 @@ class CoreAuditLedger:
 
             with _exclusive_lock(self._lock_path):
                 archived = discover_ledger_segments(self.path)
+                hardlink_leftover = self._drop_hardlinked_active_locked(archived)
+                marker = read_rotation_marker(self.path)
                 raw = read_regular_file_nofollow(self.path) if self.path.exists() else b""
                 if archived and raw:
-                    check = verify_ledger_chain_core(self.path, anchor=anchor)
+                    check = verify_ledger_chain_core(self.path, anchor=anchor, settle=False)
                     if not check.valid or check.last_hash is None:
                         raise LedgerIntegrityError(
                             f"Refusing to append to tampered segmented audit ledger '{self.path}': {check.reason}"
@@ -596,6 +618,25 @@ class CoreAuditLedger:
                     if not check.valid or check.last_seq is None or check.last_hash is None or last_seg_sha is None:
                         raise LedgerIntegrityError(
                             f"Refusing to recover tampered segmented audit ledger '{self.path}': {check.reason}"
+                        )
+                    # A missing or empty active file is what a crash mid-rotation leaves, but it is also what
+                    # deleting or truncating the active ledger (or the newest segment plus the active file)
+                    # leaves. Resume only with evidence of the former: the marker written before the move, pinning
+                    # exactly this segment, or the active file having been a second link to it.
+                    vouched = marker is not None and (
+                        marker.segment_name == archived[-1].name
+                        and marker.segment_index == len(archived)
+                        and marker.segment_sha256 == last_seg_sha
+                        and marker.last_seq == check.last_seq
+                        and marker.last_hash == check.last_hash
+                    )
+                    if not (vouched or hardlink_leftover):
+                        raise LedgerIntegrityError(
+                            f"Refusing to resume audit ledger '{self.path}': the active file is missing or empty "
+                            f"while {len(archived)} archived segment(s) exist, and no rotation marker matching "
+                            f"'{archived[-1].name}' shows this is an interrupted rotation. Entries may have been "
+                            "truncated or deleted; restore the active ledger, or move the ledger and its segments "
+                            "aside to start a new one."
                         )
                     self._next_seq = check.entry_count
                     self._prev_hash = check.last_hash
@@ -650,6 +691,9 @@ class CoreAuditLedger:
                     if create_empty:
                         fd = _open_private_fd(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
                         os.close(fd)
+                # Any marker is now spent: the rotation either never moved the file, already wrote its
+                # continuation record, or was completed above. A stale one must not vouch for a later truncation.
+                remove_rotation_marker(self.path)
 
             if keep_open:
                 self._held_ledger = _HeldFile(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
@@ -747,6 +791,25 @@ class CoreAuditLedger:
             allow_rotate=False,
         )
 
+    def _drop_hardlinked_active_locked(self, archived: Sequence[Path]) -> bool:
+        """
+        Finish a POSIX rotation that crashed between `link(active, segment)` and `unlink(active)`.
+
+        The active name and the newest segment are then two names for one file, so dropping the active name loses
+        nothing. Returns True when it did, which is itself proof of an interrupted rotation.
+        """
+        if self.path is None or not archived or not self.path.exists():
+            return False
+        try:
+            same = os.path.samefile(self.path, archived[-1])
+        except OSError:
+            return False
+        if not same:
+            return False
+        self.path.unlink()
+        _fsync_parent_dir(self.path)
+        return True
+
     def _should_rotate_segment(self, size_before: int) -> bool:
         if self.path is None or size_before <= 0 or self._segment_entry_count <= 0:
             return False
@@ -765,7 +828,26 @@ class CoreAuditLedger:
         prev_last_seq = self._next_seq - 1
         prev_last_hash = self._prev_hash
         prev_sha256 = hashlib.sha256(current_raw).hexdigest()
-        archived_path = _move_to_segment(self.path, segment_index=prev_index)
+        write_rotation_marker(
+            self.path,
+            RotationMarker(
+                segment_name=segment_path_for(self.path, prev_index).name,
+                segment_index=prev_index,
+                segment_sha256=prev_sha256,
+                last_seq=prev_last_seq,
+                last_hash=prev_last_hash,
+            ),
+        )
+        try:
+            archived_path = _move_to_segment(self.path, segment_index=prev_index)
+        except BaseException:
+            # `_move_to_segment` raises only with nothing moved, so the marker vouches for nothing: drop it.
+            with contextlib.suppress(OSError):
+                remove_rotation_marker(self.path)
+            raise
+        # Until the continuation record is durable and the marker gone, refuse further appends: a fresh empty active
+        # file would otherwise take ordinary entries without the header that pins the archived segment.
+        self._rotation_incomplete = True
         self._rotated_segments.append(archived_path)
         self._segment_index = prev_index + 1
         self._rotation_count += 1
@@ -787,6 +869,8 @@ class CoreAuditLedger:
             pre_sanitized=False,
             allow_rotate=False,
         )
+        remove_rotation_marker(self.path)
+        self._rotation_incomplete = False
         self.segment_rotation_entry = cont_entry
         self._last_rotation_entry = cont_entry
         return cont_entry
@@ -805,7 +889,7 @@ class CoreAuditLedger:
         if self.path is None:
             return
         _reject_symlink_path(self.path)
-        check = verify_ledger_chain_core(self.path, anchor=anchor)
+        check = verify_ledger_chain_core(self.path, anchor=anchor, settle=False)
         if not check.valid or (check.entry_count > 0 and check.ledger_format != "v2"):
             raise LedgerIntegrityError(
                 f"Refusing to append to tampered audit ledger '{self.path}': "
@@ -840,7 +924,14 @@ class CoreAuditLedger:
         if self.path is None:
             return self._write_entry(canonical_event, source=source, fd=None, size_before=0)
 
+        if self._writer_lease is not None:
+            self._writer_lease.ensure_held()
         if allow_rotate:
+            if self._rotation_incomplete:
+                raise LedgerIntegrityError(
+                    f"A segment rotation of audit ledger '{self.path}' did not complete; refusing to append. "
+                    "Reopen the ledger to finish it."
+                )
             self._last_rotation_entry = None
 
         # One open per append: the tail check, the write and the fsync all use this handle. Reopening the file to
@@ -972,7 +1063,10 @@ class CoreAuditLedger:
             else:
                 entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
         if observer is not None:
-            observer((time.perf_counter() - t0) * 1000.0)
+            # The entry is already durable. A failing metrics hook must not turn a committed audit write into an
+            # error: callers would treat the audited action as failed (refunding grants, retrying, returning 500).
+            with contextlib.suppress(Exception):
+                observer((time.perf_counter() - t0) * 1000.0)
         return entry
 
 

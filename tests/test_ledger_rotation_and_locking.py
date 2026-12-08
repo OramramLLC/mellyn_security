@@ -181,6 +181,7 @@ class TestSingleWriterLedgerLease(_TmpCase):
         guard = WorkspacePathGuard(self.root, entries)
         self.assertFalse(guard.validate_path("audit.jsonl.writer.lock", is_write=True)[0])
         self.assertFalse(guard.validate_path("audit.jsonl.seg-000001", is_write=True)[0])
+        self.assertFalse(guard.validate_path("audit.jsonl.rotating", is_write=True)[0])
 
         if os.name == "nt":
             return  # creating symlinks requires elevation on standard Windows
@@ -367,15 +368,32 @@ class TestChainedSegmentRotation(_TmpCase):
         logger, handle = AuditLogger.open_chained(ledger_path, source="authorizer", max_segment_entries=2)
         logger.record_taint(session_id="s1", taint_count=1, taint_sources=("src:1",))
         logger.record_taint(session_id="s1", taint_count=2, taint_sources=("src:2",))
-        handle.close()
 
-        # Simulate process crash immediately after moving active file -> .seg-000001 and before writing cont record.
+        # Crash right after the active file moved to .seg-000001, before the continuation record is written: the
+        # rotation marker is on disk, the new active file is empty, and this process refuses further appends.
+        real_write_entry = CoreAuditLedger._write_entry
+
+        def _fail_continuation(self: CoreAuditLedger, canonical_event: Any, **kwargs: Any) -> Any:
+            meta = canonical_event.get("metadata") if isinstance(canonical_event, dict) else None
+            if isinstance(meta, dict) and meta.get("event_type") == "ledger_segment_rotated":
+                raise OSError("simulated crash before continuation record")
+            return real_write_entry(self, canonical_event, **kwargs)
+
+        with mock.patch.object(CoreAuditLedger, "_write_entry", _fail_continuation):
+            with self.assertRaises(AuditChainError):
+                logger.record_taint(session_id="s1", taint_count=3, taint_sources=("src:3",))
+        with self.assertRaisesRegex(AuditChainError, "did not complete"):
+            logger.record_taint(session_id="s1", taint_count=3, taint_sources=("src:3",))
+        handle.close()
         seg1 = segment_path_for(ledger_path, 1)
-        os.replace(ledger_path, seg1)
-        ledger_path.write_bytes(b"")
+        self.assertTrue(seg1.is_file())
+        self.assertEqual(ledger_path.read_bytes(), b"")
+        self.assertTrue(ledger_path.with_name(ledger_path.name + ".rotating").is_file())
 
         # Verifier fails closed before recovery because active file is empty with .seg-000001 present.
-        self.assertFalse(verify_gateway_audit_file(ledger_path).valid)
+        pending = verify_gateway_audit_file(ledger_path)
+        self.assertFalse(pending.valid)
+        self.assertIn("segment rotation is in progress or was interrupted", pending.reason or "")
 
         # Reopening repairs cleanly by writing the continuation record pinning seg-000001.
         recovered, rec_handle = AuditLogger.open_chained(ledger_path, source="authorizer", exclusive_writer=True)
@@ -387,6 +405,7 @@ class TestChainedSegmentRotation(_TmpCase):
         self.assertTrue(verified.valid, verified.reason)
         self.assertEqual(verified.segment_count, 2)
         self.assertEqual(verified.entry_count, 4)
+        self.assertFalse(ledger_path.with_name(ledger_path.name + ".rotating").exists())
 
     def test_fail_closed_on_missing_or_tampered_segments_and_standalone_continuation(self) -> None:
         ledger_path = self.root / "tamper.jsonl"
