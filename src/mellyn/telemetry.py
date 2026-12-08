@@ -79,6 +79,7 @@ class TelemetrySnapshot:
     queue_wait_ms: HistogramSnapshot
     authorize_duration_ms: HistogramSnapshot
     ledger_append_ms: HistogramSnapshot
+    ledger_rotation_deferrals: int = 0
 
 
 class _FixedHistogram:
@@ -176,6 +177,7 @@ class AuthorizerTelemetry:
         max_sessions: int,
         ledger_segment_index: int,
         ledger_rotations: int,
+        ledger_rotation_deferrals: int = 0,
     ) -> TelemetrySnapshot:
         with self._lock:
             uptime = max(0.0, time.monotonic() - self._started_monotonic)
@@ -203,6 +205,7 @@ class AuthorizerTelemetry:
                 queue_wait_ms=self._queue_wait_ms.snapshot(),
                 authorize_duration_ms=self._authorize_duration_ms.snapshot(),
                 ledger_append_ms=self._ledger_append_ms.snapshot(),
+                ledger_rotation_deferrals=ledger_rotation_deferrals,
             )
 
 
@@ -238,6 +241,7 @@ def snapshot_to_json(snapshot: TelemetrySnapshot) -> dict[str, object]:
             "taints_recorded": snapshot.taints_recorded,
             "grants_issued": snapshot.grants_issued,
             "ledger_rotations": snapshot.ledger_rotations,
+            "ledger_rotation_deferrals": snapshot.ledger_rotation_deferrals,
             "rejections": {reason: count for reason, count in snapshot.rejections},
         },
         "histograms_ms": {
@@ -291,6 +295,10 @@ def render_prometheus(snapshot: TelemetrySnapshot) -> str:
             "# HELP mellyn_ledger_rotations_total Audit ledger segment rotations completed in this process.",
             "# TYPE mellyn_ledger_rotations_total counter",
             f"mellyn_ledger_rotations_total {snapshot.ledger_rotations}",
+            "# HELP mellyn_ledger_rotation_deferrals_total Segment rotations postponed because the active ledger was "
+            "in use (Windows).",
+            "# TYPE mellyn_ledger_rotation_deferrals_total counter",
+            f"mellyn_ledger_rotation_deferrals_total {snapshot.ledger_rotation_deferrals}",
             "# HELP mellyn_authorize_decisions_total Tool call authorization decisions by verdict and risk tier.",
             "# TYPE mellyn_authorize_decisions_total counter",
         ]

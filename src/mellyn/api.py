@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Literal, TypeVar
 
@@ -159,15 +159,36 @@ class _PreParsedJsonRoute(APIRoute):
         return custom_route_handler
 
 
+_JOB_PENDING = 0
+_JOB_RUNNING = 1
+_JOB_CANCELLED = 2
+
+
 @dataclass(slots=True)
 class _WorkItem:
     fn: Callable[[], Any]
     role: Role
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future[Any]
-    cancelled: threading.Event
     deadline_monotonic: float
     enqueued_perf: float
+    _state: int = _JOB_PENDING
+    _state_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def try_start(self) -> bool:
+        """Worker side: claim a pending job for execution. False if the caller already gave up on it."""
+        with self._state_lock:
+            if self._state != _JOB_PENDING:
+                return False
+            self._state = _JOB_RUNNING
+            return True
+
+    def try_cancel(self) -> bool:
+        """Caller side: withdraw a job that has not started. False once `fn()` is running (its effects will land)."""
+        with self._state_lock:
+            if self._state == _JOB_PENDING:
+                self._state = _JOB_CANCELLED
+            return self._state == _JOB_CANCELLED
 
 
 def _settle_result(fut: asyncio.Future[Any], value: Any) -> None:
@@ -193,7 +214,11 @@ class _SerializedAuthorizerExecutor:
     - Never fire-and-forget: callers `await` completion before replying.
     - Bounded per-role admissions: `Role.AGENT` cannot starve reserved `Role.APPROVER` capacity (`RSK-07`),
       and `Role.APPROVER` executes at higher priority (`_APPROVER_PRIORITY < _AGENT_PRIORITY`).
-    - Ghost-mutation guard: cancelled or expired jobs abort before executing `fn()`.
+    - Ghost-mutation guard: the worker and the waiting caller race for one job state under a lock. A job the caller
+      withdrew (timeout or cancellation) never runs `fn()`; a job the worker already started is never reported as
+      a fail-closed 503, because its mutation (a grant, a consumed grant, a session) commits regardless. On timeout
+      the caller then waits for and returns the job's real outcome, so a client is never told to retry a request
+      that took effect (which, for `POST /grants`, would issue a duplicate grant).
     """
 
     def __init__(
@@ -241,17 +266,17 @@ class _SerializedAuthorizerExecutor:
             if item is None:
                 break
             try:
-                if item.cancelled.is_set():
-                    with contextlib.suppress(RuntimeError):
-                        item.loop.call_soon_threadsafe(_settle_cancelled, item.future)
-                    continue
-                if time.monotonic() > item.deadline_monotonic:
+                if time.monotonic() > item.deadline_monotonic and item.try_cancel():
                     with contextlib.suppress(RuntimeError):
                         item.loop.call_soon_threadsafe(
                             _settle_exception,
                             item.future,
                             TimeoutError("Authorizer queue deadline exceeded."),
                         )
+                    continue
+                if not item.try_start():
+                    with contextlib.suppress(RuntimeError):
+                        item.loop.call_soon_threadsafe(_settle_cancelled, item.future)
                     continue
                 if self._telemetry is not None:
                     self._telemetry.observe_queue_wait_ms((time.perf_counter() - item.enqueued_perf) * 1000.0)
@@ -282,7 +307,6 @@ class _SerializedAuthorizerExecutor:
             raise ValueError("timeout_seconds must be a finite positive number.")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[_T] = loop.create_future()
-        cancelled = threading.Event()
         now_mono = time.monotonic()
         deadline = now_mono + eff_timeout
         enqueued_perf = time.perf_counter()
@@ -317,24 +341,28 @@ class _SerializedAuthorizerExecutor:
                 role=role,
                 loop=loop,
                 future=fut,
-                cancelled=cancelled,
                 deadline_monotonic=deadline,
                 enqueued_perf=enqueued_perf,
             )
             self._queue.put((priority, next(self._seq), item))
 
         try:
-            return await asyncio.wait_for(fut, timeout=eff_timeout)
+            # shield: a timeout must not cancel `fut`, or a job that already started could no longer report back.
+            return await asyncio.wait_for(asyncio.shield(fut), timeout=eff_timeout)
         except TimeoutError as exc:
-            cancelled.set()
-            if self._telemetry is not None:
-                self._telemetry.record_rejection("queue_timeout")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Authorizer worker queue timed out (fail-closed).",
-            ) from exc
+            if item.try_cancel():
+                fut.cancel()  # withdrawn: the worker's later settle becomes a no-op instead of an unread exception
+                if self._telemetry is not None:
+                    self._telemetry.record_rejection("queue_timeout")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Authorizer worker queue timed out (fail-closed).",
+                ) from exc
+            # The worker started `fn()` before the deadline: its effects commit, so return its real outcome.
+            return await fut
         except asyncio.CancelledError:
-            cancelled.set()
+            item.try_cancel()
+            fut.cancel()  # nobody will read the outcome now; a job already running still completes
             raise
 
     def close(self, timeout: float = 5.0) -> None:
@@ -523,6 +551,7 @@ def create_app(
             max_sessions=authorizer.max_sessions,
             ledger_segment_index=authorizer.audit.segment_index,
             ledger_rotations=authorizer.audit.rotation_count,
+            ledger_rotation_deferrals=authorizer.audit.rotation_deferrals,
         )
         use_prometheus = format == "prometheus"
         if format is None:

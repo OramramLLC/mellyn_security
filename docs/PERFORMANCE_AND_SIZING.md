@@ -159,6 +159,7 @@ Mixed enterprise workload (`65%` clean `ALLOW`, `15%` tainting, `10%` `HIGH`-tie
   - `increase(mellyn_rejections_total{reason=~"agent_queue_full|approver_queue_full|queue_timeout|state_store_unavailable"}[5m]) > 0` — saturation or store degradation.
   - `histogram_quantile(0.99, rate(mellyn_ledger_append_ms_bucket[5m]))` or `mellyn_queue_wait_ms_bucket` — monitor disk `fsync` stalls on cloud block volumes.
   - Sudden spikes in `mellyn_authorize_decisions_total{decision="deny"}` or `rate(mellyn_ledger_rotations_total[5m])` — possible probing or log-volume abuse.
+  - `increase(mellyn_ledger_rotation_deferrals_total[15m]) > 0` (sustained) — another process holds the active `audit.jsonl` open (Windows refuses the segment move), so the active segment keeps growing past `MELLYN_AUDIT_MAX_BYTES` / `MELLYN_AUDIT_MAX_ENTRIES` until it is released.
 
 ---
 
