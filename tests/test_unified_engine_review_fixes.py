@@ -233,6 +233,8 @@ class TestUnifiedConfigLoadsInTheAuthorizer(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("fastapi") is not None, "fastapi is not installed")
     def test_authorizer_starts_on_the_config_init_unified_writes(self) -> None:
+        import asyncio
+
         from mellyn.api import create_app_from_env
         from mellyn.init_cmd import init_workspace, parse_dotenv
 
@@ -242,10 +244,23 @@ class TestUnifiedConfigLoadsInTheAuthorizer(unittest.TestCase):
             env = parse_dotenv(res.env_path)
             if res.mellyn_config_path is None:
                 self.fail("init_workspace(unified=True) should write mellyn.toml")
-            env.update({"MELLYN_POLICY_PATH": str(res.mellyn_config_path), "MELLYN_WORKSPACE_ROOT": str(root)})
+            env.update(
+                {
+                    "MELLYN_POLICY_PATH": str(res.mellyn_config_path),
+                    "MELLYN_WORKSPACE_ROOT": str(root),
+                    "MELLYN_AUDIT_LOG_PATH": str(root / "audit.jsonl"),
+                }
+            )
             # Before the fix this raised PolicyLoadError on the [runtime]/[scanner]/[servers] sections.
             with mock.patch.dict(os.environ, env, clear=True):
-                self.assertIsNotNone(create_app_from_env())
+                app = create_app_from_env()
+                self.assertIsNotNone(app)
+
+                async def _close_lifespan() -> None:
+                    async with app.router.lifespan_context(app):
+                        pass
+
+                asyncio.run(_close_lifespan())
 
 
 class TestUnifiedScannerSingleImplementation(unittest.TestCase):

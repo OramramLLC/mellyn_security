@@ -21,6 +21,7 @@ type Severity = Literal["ALLOW", "INFO", "WARN", "BLOCK", "AAD_FIRE"]
 type Zone = Literal["core", "egress", "airlock", "ir_lab", "gateway", "authorizer"]
 type LedgerSource = Literal["airlock", "gateway", "authorizer"]
 type LedgerFormat = Literal["empty", "v2", "v1_airlock", "v1_gateway", "pre_chain"]
+type EndProofKind = Literal["anchor", "checkpoint", "signed_seal", "prefix_only", "empty", "none"]
 type RedactionKind = Literal["canary", "secret", "high_entropy", "blocked_pattern", "structure"]
 
 LEDGER_SCHEMA_VERSION: Literal[2] = 2
@@ -143,6 +144,19 @@ class ZoneEvent(_StrictModel):
         return self
 
 
+class LedgerSignature(_StrictModel):
+    """Detached cryptographic signature over an audit ledger entry or checkpoint."""
+
+    alg: Literal["hmac-sha256"]
+    kid: str = Field(min_length=1, max_length=64)
+    val: str
+
+    @field_validator("val")
+    @classmethod
+    def _validate_sig_val(cls, v: str) -> str:
+        return _require_sha256_hex(v, "Signature value")
+
+
 class AuditLedgerEntry(_StrictModel):
     """Hash-chained JSONL entry persisted by `core.audit.AuditLedger` (`schema_version = 2`)."""
 
@@ -152,6 +166,7 @@ class AuditLedgerEntry(_StrictModel):
     entry_hash: str
     source: LedgerSource = "airlock"
     event: ZoneEvent
+    sig: LedgerSignature | None = None
 
     @field_validator("prev_hash", "entry_hash")
     @classmethod
@@ -176,6 +191,12 @@ class LedgerVerification(_StrictModel):
     reason: str | None = None
     ledger_format: LedgerFormat | None = None
     segment_count: int = Field(default=1, ge=1)
+    end_proven: bool = False
+    end_proof: EndProofKind = "none"
+    signed: bool = False
+    signature_verified: bool = False
+    sealed: bool = False
+    key_id: str | None = None
 
 
 def dump_json_object(

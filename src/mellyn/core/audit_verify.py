@@ -18,8 +18,15 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from mellyn.core.audit_signing import (
+    CoreLedgerSignature,
+    LedgerCheckpoint,
+    LedgerVerifier,
+    verify_checkpoint_signature,
+    verify_entry_signature,
+)
 from mellyn.core.audit_storage import (
     GENESIS_PREV_HASH,
     LEDGER_SCHEMA_VERSION,
@@ -48,6 +55,7 @@ if TYPE_CHECKING:
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _V1_CHAIN_FIELDS = ("seq", "prev_hash", "entry_hash")
 _V2_KEYS = frozenset({"schema_version", "seq", "prev_hash", "entry_hash", "source", "event"})
+_V2_KEYS_WITH_SIG = _V2_KEYS | {"sig"}
 _V1_AIRLOCK_KEYS = frozenset({"seq", "prev_hash", "entry_hash", "event"})
 
 _ZONE_EVENT_REQUIRED = frozenset(
@@ -84,6 +92,12 @@ class CoreLedgerVerification:
     ledger_format: str | None = None
     sources: tuple[str, ...] = ()
     segment_count: int = 1
+    end_proven: bool = False
+    end_proof: str = "none"
+    signed: bool = False
+    signature_verified: bool = False
+    sealed: bool = False
+    key_id: str | None = None
 
 
 def _check_json_finite(value: object) -> bool:
@@ -219,6 +233,40 @@ def _classify_line_format(obj: dict[str, Any]) -> tuple[str | None, str | None]:
     return "pre_chain", None
 
 
+def _validate_seal_event_metadata(
+    event: dict[str, Any],
+    *,
+    seq: int,
+    prev_hash: str,
+) -> tuple[bool, str | None]:
+    """Validate `ledger_sealed` metadata when present; return `(is_seal, error_reason)`."""
+    meta = event.get("metadata")
+    if not isinstance(meta, dict) or meta.get("event_type") != "ledger_sealed":
+        return False, None
+    if seq < 1:
+        return False, f"Invalid ledger_sealed entry at seq {seq}: seal requires at least one preceding entry."
+    sealed_count = meta.get("sealed_entry_count")
+    if isinstance(sealed_count, bool) or not isinstance(sealed_count, int) or sealed_count != seq:
+        return False, f"Invalid ledger_sealed sealed_entry_count at seq {seq}: expected {seq}, got {sealed_count!r}."
+    sealed_last_seq = meta.get("sealed_last_seq")
+    if isinstance(sealed_last_seq, bool) or not isinstance(sealed_last_seq, int) or sealed_last_seq != seq - 1:
+        return (
+            False,
+            f"Invalid ledger_sealed sealed_last_seq at seq {seq}: expected {seq - 1}, got {sealed_last_seq!r}.",
+        )
+    sealed_last_hash = meta.get("sealed_last_hash")
+    if (
+        not isinstance(sealed_last_hash, str)
+        or _SHA256_HEX_RE.fullmatch(sealed_last_hash) is None
+        or not hmac.compare_digest(sealed_last_hash, prev_hash)
+    ):
+        return False, f"Invalid ledger_sealed sealed_last_hash at seq {seq}: mismatch with prev_hash."
+    seg_idx = meta.get("segment_index")
+    if isinstance(seg_idx, bool) or not isinstance(seg_idx, int) or seg_idx < 1:
+        return False, f"Invalid ledger_sealed segment_index at seq {seq}: {seg_idx!r}."
+    return True, None
+
+
 def _verify_v2_entry(
     obj: dict[str, Any],
     line_bytes: bytes,
@@ -226,21 +274,33 @@ def _verify_v2_entry(
     seq: int,
     prev_hash: str,
     entry_hash: str,
-) -> tuple[str | None, str | None]:
-    if obj.keys() != _V2_KEYS:
-        return None, f"Schema validation failed at seq {seq}: invalid v2 envelope fields."
+) -> tuple[str | None, CoreLedgerSignature | None, bool, str | None]:
+    keys = obj.keys()
+    if keys != _V2_KEYS and keys != _V2_KEYS_WITH_SIG:
+        return None, None, False, f"Schema validation failed at seq {seq}: invalid v2 envelope fields."
     if has_invisible_unicode(obj):
-        return None, f"Invalid entry structure or invisible Unicode detected at seq {seq}."
+        return None, None, False, f"Invalid entry structure or invisible Unicode detected at seq {seq}."
     source = obj["source"]
     if not isinstance(source, str) or source not in LEDGER_SOURCES:
-        return None, f"Invalid v2 ledger source at seq {seq}: {source!r}."
+        return None, None, False, f"Invalid v2 ledger source at seq {seq}: {source!r}."
     event = obj["event"]
     if not isinstance(event, dict) or not _check_json_finite(event):
-        return None, f"Invalid v2 event payload at seq {seq}."
+        return None, None, False, f"Invalid v2 event payload at seq {seq}."
     if source == "airlock":
         err = _validate_zone_event_dict(event)
         if err is not None:
-            return None, f"Schema validation failed at seq {seq}: {err}"
+            return None, None, False, f"Schema validation failed at seq {seq}: {err}"
+
+    is_seal, seal_err = _validate_seal_event_metadata(event, seq=seq, prev_hash=prev_hash)
+    if seal_err is not None:
+        return None, None, False, seal_err
+
+    parsed_sig: CoreLedgerSignature | None = None
+    if "sig" in obj:
+        try:
+            parsed_sig = CoreLedgerSignature.from_json_object(obj["sig"])
+        except ValueError as exc:
+            return None, None, False, f"Schema validation failed at seq {seq}: {exc}"
 
     expected_hash = sha256_canonical(
         {
@@ -252,10 +312,10 @@ def _verify_v2_entry(
         }
     )
     if not hmac.compare_digest(entry_hash, expected_hash):
-        return None, f"Tampered entry content at seq {seq}: entry_hash mismatch."
+        return None, None, False, f"Tampered entry content at seq {seq}: entry_hash mismatch."
     if line_bytes != encode_ledger_line(obj):
-        return None, f"Non-canonical encoding / mid-log byte tampering at seq {seq}."
-    return source, None
+        return None, None, False, f"Non-canonical encoding / mid-log byte tampering at seq {seq}."
+    return source, parsed_sig, is_seal, None
 
 
 def _verify_v1_airlock_entry(
@@ -298,6 +358,25 @@ def _verify_v1_gateway_entry(obj: dict[str, Any], *, line_no: int, entry_hash: s
     return None
 
 
+def _compute_end_proof(
+    *,
+    last_seq: int | None,
+    anchor: LedgerAnchor | None,
+    checkpoint: LedgerCheckpoint | None,
+    sealed: bool,
+    signature_verified: bool,
+) -> tuple[bool, str]:
+    if last_seq is None:
+        return False, "empty"
+    if checkpoint is not None and last_seq == checkpoint.seq:
+        return True, "checkpoint"
+    if anchor is not None and last_seq == anchor[0]:
+        return True, "anchor"
+    if sealed and signature_verified:
+        return True, "signed_seal"
+    return False, "prefix_only"
+
+
 def verify_ledger_bytes_core(
     raw_bytes: bytes,
     *,
@@ -306,12 +385,17 @@ def verify_ledger_bytes_core(
     expected_prev_hash: str = GENESIS_PREV_HASH,
     allow_anchor_outside_segment: bool = False,
     require_v2: bool = False,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> CoreLedgerVerification:
     """
     Universal single verifier over raw ledger bytes for `v2`, `v1_airlock`, `v1_gateway`, and empty logs.
 
     Rejects mixed formats, unchained pre-1.1 logs, blank lines, missing trailing newlines, duplicate JSON keys,
-    non-finite constants, invisible Unicode (for v1 Airlock and v2), and anchor mismatches.
+    non-finite constants, invisible Unicode (for v1 Airlock and v2), signature mismatches, and anchor/checkpoint
+    mismatches. Separates chain integrity (`valid`) from tail completeness (`end_proven`, `end_proof`).
     """
     if anchor is not None and not _is_valid_anchor(anchor):
         return _fail_verification(
@@ -322,6 +406,17 @@ def verify_ledger_bytes_core(
             first_invalid_line=1,
             reason="Ledger anchor is malformed.",
         )
+    if checkpoint is not None:
+        cp_err = verify_checkpoint_signature(checkpoint, verifier)
+        if cp_err is not None:
+            return _fail_verification(
+                entry_count=0,
+                last_seq=None,
+                last_hash=None,
+                first_invalid_seq=0,
+                first_invalid_line=1,
+                reason=cp_err,
+            )
     if (
         isinstance(expected_start_seq, bool)
         or expected_start_seq < 0
@@ -347,7 +442,25 @@ def verify_ledger_bytes_core(
                 reason=f"Audit ledger is empty but anchor expects seq {anchor[0]} (truncated).",
                 ledger_format="empty",
             )
-        return CoreLedgerVerification(valid=True, entry_count=0, last_seq=None, last_hash=None, ledger_format="empty")
+        if checkpoint is not None and not allow_anchor_outside_segment:
+            return _fail_verification(
+                entry_count=0,
+                last_seq=None,
+                last_hash=None,
+                first_invalid_seq=0,
+                first_invalid_line=1,
+                reason=f"Audit ledger is empty but checkpoint expects seq {checkpoint.seq} (truncated).",
+                ledger_format="empty",
+            )
+        return CoreLedgerVerification(
+            valid=True,
+            entry_count=0,
+            last_seq=None,
+            last_hash=None,
+            ledger_format="empty",
+            end_proven=False,
+            end_proof="empty",
+        )
 
     has_trailing_nl = raw_bytes.endswith(b"\n")
     lines = raw_bytes[:-1].split(b"\n") if has_trailing_nl else raw_bytes.split(b"\n")
@@ -357,6 +470,10 @@ def verify_ledger_bytes_core(
     detected_format: str | None = None
     seen_sources: set[str] = set()
     count = 0
+    ledger_signed: bool | None = None
+    seen_kid: str | None = None
+    all_sigs_verified = True
+    last_entry_is_seal = False
 
     def _fail_line(seq_idx: int, line_no: int, reason: str, *, fmt: str | None = None) -> CoreLedgerVerification:
         return _fail_verification(
@@ -455,9 +572,11 @@ def verify_ledger_bytes_core(
         if not isinstance(entry_hash, str) or _SHA256_HEX_RE.fullmatch(entry_hash) is None:
             return _fail_line(expected_seq, line_no, f"Malformed entry_hash at line {line_no} (seq {expected_seq}).")
 
+        entry_sig: CoreLedgerSignature | None = None
+        entry_is_seal = False
         try:
             if line_format == "v2":
-                entry_source, verify_err = _verify_v2_entry(
+                entry_source, entry_sig, entry_is_seal, verify_err = _verify_v2_entry(
                     parsed_obj,
                     parse_bytes,
                     seq=seq,
@@ -467,7 +586,65 @@ def verify_ledger_bytes_core(
                 if verify_err is not None or entry_source is None:
                     return _fail_line(expected_seq, line_no, verify_err or f"Invalid v2 entry at seq {expected_seq}.")
                 seen_sources.add(entry_source)
+                has_sig = entry_sig is not None
+                if ledger_signed is None:
+                    ledger_signed = has_sig
+                elif has_sig != ledger_signed:
+                    return _fail_line(
+                        expected_seq,
+                        line_no,
+                        f"Mixed signed and unsigned ledger entries at line {line_no} (seq {expected_seq}).",
+                    )
+                if entry_sig is not None:
+                    if seen_kid is None:
+                        seen_kid = entry_sig.kid
+                    elif entry_sig.kid != seen_kid:
+                        return _fail_line(
+                            expected_seq,
+                            line_no,
+                            f"Mixed signing key IDs at line {line_no} (seq {expected_seq}): "
+                            f"expected {seen_kid!r}, found {entry_sig.kid!r}.",
+                        )
+                    if verifier is None:
+                        if not allow_unverified_signatures:
+                            return _fail_line(
+                                expected_seq,
+                                line_no,
+                                f"Ledger entry at seq {expected_seq} is signed (alg={entry_sig.alg!r}, "
+                                f"kid={entry_sig.kid!r}) but no verification key was supplied.",
+                            )
+                        all_sigs_verified = False
+                    else:
+                        sig_err = verify_entry_signature(
+                            verifier,
+                            entry_sig,
+                            schema_version=LEDGER_SCHEMA_VERSION,
+                            seq=seq,
+                            prev_hash=prev_hash,
+                            entry_hash=entry_hash,
+                            source=entry_source,
+                        )
+                        if sig_err is not None:
+                            return _fail_line(expected_seq, line_no, sig_err)
+                else:
+                    all_sigs_verified = False
+                    if verifier is not None or require_signed:
+                        return _fail_line(
+                            expected_seq,
+                            line_no,
+                            f"Unsigned ledger entry at line {line_no} (seq {expected_seq}) rejected: "
+                            "signed entries are required.",
+                        )
             elif line_format == "v1_airlock":
+                if verifier is not None or require_signed:
+                    return _fail_line(
+                        expected_seq,
+                        line_no,
+                        f"Unsigned v1_airlock entry at line {line_no} (seq {expected_seq}) rejected: "
+                        "signed entries are required.",
+                    )
+                ledger_signed = False
+                all_sigs_verified = False
                 verify_err = _verify_v1_airlock_entry(
                     parsed_obj,
                     parse_bytes,
@@ -479,6 +656,15 @@ def verify_ledger_bytes_core(
                     return _fail_line(expected_seq, line_no, verify_err)
                 seen_sources.add("airlock")
             else:
+                if verifier is not None or require_signed:
+                    return _fail_line(
+                        expected_seq,
+                        line_no,
+                        f"Unsigned v1_gateway entry at line {line_no} (seq {expected_seq}) rejected: "
+                        "signed entries are required.",
+                    )
+                ledger_signed = False
+                all_sigs_verified = False
                 verify_err = _verify_v1_gateway_entry(parsed_obj, line_no=line_no, entry_hash=entry_hash)
                 if verify_err is not None:
                     return _fail_line(expected_seq, line_no, verify_err)
@@ -496,7 +682,21 @@ def verify_ledger_bytes_core(
                 line_no,
                 f"Entry at anchored seq {expected_seq} does not match the anchor hash (ledger rewritten).",
             )
+        if checkpoint is not None and seq == checkpoint.seq:
+            if not hmac.compare_digest(entry_hash, checkpoint.entry_hash):
+                return _fail_line(
+                    expected_seq,
+                    line_no,
+                    f"Entry at checkpoint seq {expected_seq} does not match the checkpoint hash (ledger rewritten).",
+                )
+            if checkpoint.sealed and not entry_is_seal:
+                return _fail_line(
+                    expected_seq,
+                    line_no,
+                    f"Checkpoint at seq {expected_seq} expects a sealed ledger entry, but entry is not a seal.",
+                )
 
+        last_entry_is_seal = entry_is_seal
         expected_prev = entry_hash
         last_hash = entry_hash
         count += 1
@@ -524,16 +724,47 @@ def verify_ledger_bytes_core(
             ledger_format=detected_format,
         )
 
+    if checkpoint is not None and not allow_anchor_outside_segment and end_seq_plus_one <= checkpoint.seq:
+        return _fail_verification(
+            entry_count=count,
+            last_seq=end_seq_plus_one - 1 if count else (expected_start_seq - 1 if expected_start_seq > 0 else None),
+            last_hash=last_hash,
+            first_invalid_seq=end_seq_plus_one,
+            first_invalid_line=count + 1,
+            reason=(
+                f"Audit ledger ends at {end_seq_plus_one} entries but checkpoint expects seq "
+                f"{checkpoint.seq} (truncated)."
+            ),
+            ledger_format=detected_format,
+        )
+
+    final_last_seq = end_seq_plus_one - 1 if count else None
+    is_signed = bool(ledger_signed)
+    sig_verified = is_signed and all_sigs_verified and verifier is not None
+    end_proven, end_proof = _compute_end_proof(
+        last_seq=final_last_seq,
+        anchor=anchor,
+        checkpoint=checkpoint,
+        sealed=last_entry_is_seal,
+        signature_verified=sig_verified,
+    )
+
     return CoreLedgerVerification(
         valid=True,
         entry_count=count,
-        last_seq=end_seq_plus_one - 1,
+        last_seq=final_last_seq,
         last_hash=last_hash,
         first_invalid_seq=None,
         first_invalid_line=None,
         reason=None,
         ledger_format=detected_format,
         sources=tuple(sorted(seen_sources)),
+        end_proven=end_proven,
+        end_proof=end_proof,
+        signed=is_signed,
+        signature_verified=sig_verified,
+        sealed=last_entry_is_seal,
+        key_id=seen_kid,
     )
 
 
@@ -600,6 +831,10 @@ def _verify_segment_sequence_core(
     anchor: LedgerAnchor | None = None,
     allow_anchor_outside_segment: bool = False,
     read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> tuple[CoreLedgerVerification, bytes | None, str | None]:
     """Verify a non-empty contiguous list of v2 segment files (`seg_1`, ..., `seg_k`) end-to-end."""
     if anchor is not None and not _is_valid_anchor(anchor):
@@ -615,6 +850,21 @@ def _verify_segment_sequence_core(
             None,
             None,
         )
+    if checkpoint is not None:
+        cp_err = verify_checkpoint_signature(checkpoint, verifier)
+        if cp_err is not None:
+            return (
+                _fail_verification(
+                    entry_count=0,
+                    last_seq=None,
+                    last_hash=None,
+                    first_invalid_seq=0,
+                    first_invalid_line=1,
+                    reason=cp_err,
+                ),
+                None,
+                None,
+            )
 
     chunks: list[bytes] = []
     seen_sources: set[str] = set()
@@ -624,6 +874,10 @@ def _verify_segment_sequence_core(
     last_hash: str | None = None
     prev_seg_name: str | None = None
     prev_seg_sha256: str | None = None
+    first_seg_signed: bool | None = None
+    first_seg_kid: str | None = None
+    all_sigs_verified = True
+    last_seg_sealed = False
 
     for seg_index, seg_path in enumerate(paths, start=1):
         if is_link_or_junction(seg_path) or is_link_or_junction(seg_path.parent):
@@ -679,6 +933,10 @@ def _verify_segment_sequence_core(
             expected_prev_hash=expected_prev,
             allow_anchor_outside_segment=True,
             require_v2=True,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+            allow_unverified_signatures=allow_unverified_signatures,
         )
         if not seg_res.valid:
             return (
@@ -695,6 +953,43 @@ def _verify_segment_sequence_core(
                 None,
                 None,
             )
+
+        if first_seg_signed is None:
+            first_seg_signed = seg_res.signed
+        elif seg_res.signed != first_seg_signed:
+            return (
+                _fail_verification(
+                    entry_count=total_count,
+                    last_seq=last_seq,
+                    last_hash=last_hash,
+                    first_invalid_seq=total_count,
+                    first_invalid_line=1,
+                    reason=f"Mixed signed and unsigned ledger segments at '{seg_path.name}'.",
+                    ledger_format="v2",
+                    segment_count=seg_index,
+                ),
+                None,
+                None,
+            )
+        if seg_res.key_id is not None:
+            if first_seg_kid is None:
+                first_seg_kid = seg_res.key_id
+            elif seg_res.key_id != first_seg_kid:
+                return (
+                    _fail_verification(
+                        entry_count=total_count,
+                        last_seq=last_seq,
+                        last_hash=last_hash,
+                        first_invalid_seq=total_count,
+                        first_invalid_line=1,
+                        reason=f"Mixed signing key IDs across ledger segments at '{seg_path.name}'.",
+                        ledger_format="v2",
+                        segment_count=seg_index,
+                    ),
+                    None,
+                    None,
+                )
+        all_sigs_verified = all_sigs_verified and seg_res.signature_verified
 
         if seg_index >= 2:
             if prev_seg_name is None or last_seq is None or last_hash is None or prev_seg_sha256 is None:
@@ -758,6 +1053,7 @@ def _verify_segment_sequence_core(
         total_count += seg_res.entry_count
         last_seq = seg_res.last_seq
         last_hash = seg_res.last_hash
+        last_seg_sealed = seg_res.sealed
         expected_prev = seg_res.last_hash
         prev_seg_name = seg_path.name
         prev_seg_sha256 = hashlib.sha256(raw).hexdigest()
@@ -778,6 +1074,35 @@ def _verify_segment_sequence_core(
             None,
         )
 
+    if checkpoint is not None and not allow_anchor_outside_segment and total_count <= checkpoint.seq:
+        return (
+            _fail_verification(
+                entry_count=total_count,
+                last_seq=last_seq,
+                last_hash=last_hash,
+                first_invalid_seq=total_count,
+                first_invalid_line=1,
+                reason=(
+                    f"Audit ledger ends at {total_count} entries but checkpoint expects seq "
+                    f"{checkpoint.seq} (truncated)."
+                ),
+                ledger_format="v2",
+                segment_count=len(paths),
+            ),
+            None,
+            None,
+        )
+
+    is_signed = bool(first_seg_signed)
+    sig_verified = is_signed and all_sigs_verified and verifier is not None
+    end_proven, end_proof = _compute_end_proof(
+        last_seq=last_seq,
+        anchor=anchor,
+        checkpoint=checkpoint,
+        sealed=last_seg_sealed,
+        signature_verified=sig_verified,
+    )
+
     return (
         CoreLedgerVerification(
             valid=True,
@@ -790,6 +1115,12 @@ def _verify_segment_sequence_core(
             ledger_format="v2",
             sources=tuple(sorted(seen_sources)),
             segment_count=len(paths),
+            end_proven=end_proven,
+            end_proof=end_proof,
+            signed=is_signed,
+            signature_verified=sig_verified,
+            sealed=last_seg_sealed,
+            key_id=first_seg_kid,
         ),
         b"".join(chunks),
         prev_seg_sha256,
@@ -802,6 +1133,10 @@ def verify_archived_segments_core(
     anchor: LedgerAnchor | None = None,
     allow_anchor_outside_segment: bool = False,
     read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> tuple[CoreLedgerVerification, bytes | None, str | None]:
     """Verify contiguous archived ledger segments (`seg-000001`, ..., `seg-NNNNNN`) prior to the active file."""
     if not archived:
@@ -822,6 +1157,10 @@ def verify_archived_segments_core(
         anchor=anchor,
         allow_anchor_outside_segment=allow_anchor_outside_segment,
         read_fn=read_fn,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+        allow_unverified_signatures=allow_unverified_signatures,
     )
 
 
@@ -836,6 +1175,10 @@ def read_and_verify_ledger_chain_core(
     anchor: LedgerAnchor | None = None,
     read_fn: Callable[[Path], bytes] = read_regular_file_nofollow,
     settle: bool = True,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> tuple[CoreLedgerVerification, bytes | None]:
     """
     Read and verify an audit ledger via `O_NOFOLLOW`, automatically following contiguous rotated `.seg-NNNNNN`
@@ -850,14 +1193,32 @@ def read_and_verify_ledger_chain_core(
     a tampered ledger still fails. Writers already hold the append lock and must pass `settle=False`.
     """
     if not settle:
-        return _read_and_verify_ledger_chain_once(path, anchor=anchor, read_fn=read_fn, snapshot_lock=False)
+        return _read_and_verify_ledger_chain_once(
+            path,
+            anchor=anchor,
+            read_fn=read_fn,
+            snapshot_lock=False,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+            allow_unverified_signatures=allow_unverified_signatures,
+        )
     marker_path = rotation_marker_path_for(path)
     rotation_deadline = time.monotonic() + _SETTLE_ROTATION_WAIT_SECONDS
     attempt = 0
     while True:
         attempt += 1
         before = ledger_state_fingerprint(path)
-        res, data = _read_and_verify_ledger_chain_once(path, anchor=anchor, read_fn=read_fn, snapshot_lock=True)
+        res, data = _read_and_verify_ledger_chain_once(
+            path,
+            anchor=anchor,
+            read_fn=read_fn,
+            snapshot_lock=True,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+            allow_unverified_signatures=allow_unverified_signatures,
+        )
         if res.valid:
             return res, data
         changed = ledger_state_fingerprint(path) != before
@@ -885,6 +1246,10 @@ def _read_and_verify_ledger_chain_once(
     anchor: LedgerAnchor | None,
     read_fn: Callable[[Path], bytes],
     snapshot_lock: bool,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> tuple[CoreLedgerVerification, bytes | None]:
 
     def _fail_init(reason: str) -> tuple[CoreLedgerVerification, bytes | None]:
@@ -902,6 +1267,10 @@ def _read_and_verify_ledger_chain_once(
 
     if anchor is not None and not _is_valid_anchor(anchor):
         return _fail_init("Ledger anchor is malformed.")
+    if checkpoint is not None:
+        cp_err = verify_checkpoint_signature(checkpoint, verifier)
+        if cp_err is not None:
+            return _fail_init(cp_err)
     if is_link_or_junction(path) or is_link_or_junction(path.parent):
         return _fail_init(f"Refusing symlink audit ledger path '{path}'.")
 
@@ -921,7 +1290,14 @@ def _read_and_verify_ledger_chain_once(
             return _fail_init(f"Could not read audit ledger: {exc}")
 
     if not archived:
-        res = verify_ledger_bytes_core(active_raw, anchor=anchor)
+        res = verify_ledger_bytes_core(
+            active_raw,
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+            allow_unverified_signatures=allow_unverified_signatures,
+        )
         return res, (active_raw if res.valid else None)
 
     def _read_snapshot(p: Path) -> bytes:  # the active file as read under the snapshot lock
@@ -933,15 +1309,34 @@ def _read_and_verify_ledger_chain_once(
         anchor=anchor,
         allow_anchor_outside_segment=False,
         read_fn=_read_snapshot,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+        allow_unverified_signatures=allow_unverified_signatures,
     )
     return chain_res, (combined_bytes if chain_res.valid else None)
 
 
 def verify_ledger_chain_core(
-    path: Path, *, anchor: LedgerAnchor | None = None, settle: bool = True
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None = None,
+    settle: bool = True,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> CoreLedgerVerification:
     """Verify an audit ledger (including any rotated `.seg-NNNNNN` predecessors) from genesis (`settle`: see above)."""
-    res, _ = read_and_verify_ledger_chain_core(path, anchor=anchor, settle=settle)
+    res, _ = read_and_verify_ledger_chain_core(
+        path,
+        anchor=anchor,
+        settle=settle,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+        allow_unverified_signatures=allow_unverified_signatures,
+    )
     return res
 
 
@@ -950,6 +1345,10 @@ def verify_ledger_file_core(
     *,
     anchor: LedgerAnchor | None = None,
     follow_segments: bool = True,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
 ) -> CoreLedgerVerification:
     """Verify an audit ledger on disk, refusing symlinks and missing files fail-closed."""
 
@@ -964,7 +1363,14 @@ def verify_ledger_file_core(
         )
 
     if follow_segments:
-        return verify_ledger_chain_core(path, anchor=anchor)
+        return verify_ledger_chain_core(
+            path,
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+            allow_unverified_signatures=allow_unverified_signatures,
+        )
 
     if anchor is not None and not _is_valid_anchor(anchor):
         return _fail_init("Ledger anchor is malformed.")
@@ -976,16 +1382,38 @@ def verify_ledger_file_core(
         raw_bytes = read_regular_file_nofollow(path)
     except OSError as exc:
         return _fail_init(f"Could not read audit ledger: {exc}")
-    return verify_ledger_bytes_core(raw_bytes, anchor=anchor)
+    return verify_ledger_bytes_core(
+        raw_bytes,
+        anchor=anchor,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+        allow_unverified_signatures=allow_unverified_signatures,
+    )
 
 
-def verify_ledger_lines_core(lines: Sequence[str], *, anchor: LedgerAnchor | None = None) -> CoreLedgerVerification:
+def verify_ledger_lines_core(
+    lines: Sequence[str],
+    *,
+    anchor: LedgerAnchor | None = None,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+    allow_unverified_signatures: bool = False,
+) -> CoreLedgerVerification:
     """Verify pre-split JSONL ledger lines using the single universal verifier."""
     trimmed = list(lines)
     while trimmed and not trimmed[-1].strip():
         trimmed.pop()
     if not trimmed:
-        return verify_ledger_bytes_core(b"", anchor=anchor)
+        return verify_ledger_bytes_core(
+            b"",
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+            allow_unverified_signatures=allow_unverified_signatures,
+        )
     try:
         raw_bytes = ("\n".join(trimmed) + "\n").encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -997,7 +1425,14 @@ def verify_ledger_lines_core(lines: Sequence[str], *, anchor: LedgerAnchor | Non
             first_invalid_line=1,
             reason=f"Invalid UTF-8 surrogate in audit line: {exc}",
         )
-    return verify_ledger_bytes_core(raw_bytes, anchor=anchor)
+    return verify_ledger_bytes_core(
+        raw_bytes,
+        anchor=anchor,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+        allow_unverified_signatures=allow_unverified_signatures,
+    )
 
 
 def is_legacy_unchained_bytes(raw_bytes: bytes) -> bool:
@@ -1041,6 +1476,20 @@ def _coerce_ledger_format(raw: str | None) -> LedgerFormat | None:
     return None
 
 
+def _coerce_end_proof(raw: str) -> Literal["anchor", "checkpoint", "signed_seal", "prefix_only", "empty", "none"]:
+    if raw == "anchor":
+        return "anchor"
+    if raw == "checkpoint":
+        return "checkpoint"
+    if raw == "signed_seal":
+        return "signed_seal"
+    if raw == "prefix_only":
+        return "prefix_only"
+    if raw == "empty":
+        return "empty"
+    return "none"
+
+
 def _to_ledger_verification(res: CoreLedgerVerification) -> LedgerVerification:
     from mellyn.core.schemas import LedgerVerification
 
@@ -1053,14 +1502,50 @@ def _to_ledger_verification(res: CoreLedgerVerification) -> LedgerVerification:
         reason=res.reason,
         ledger_format=_coerce_ledger_format(res.ledger_format),
         segment_count=res.segment_count,
+        end_proven=res.end_proven,
+        end_proof=_coerce_end_proof(res.end_proof),
+        signed=res.signed,
+        signature_verified=res.signature_verified,
+        sealed=res.sealed,
+        key_id=res.key_id,
     )
 
 
-def verify_ledger_bytes(raw_bytes: bytes, *, anchor: LedgerAnchor | None = None) -> LedgerVerification:
+def verify_ledger_bytes(
+    raw_bytes: bytes,
+    *,
+    anchor: LedgerAnchor | None = None,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+) -> LedgerVerification:
     """Verify ledger content already read into memory (`v2`, `v1_airlock`, `v1_gateway`, or `empty`)."""
-    return _to_ledger_verification(verify_ledger_bytes_core(raw_bytes, anchor=anchor))
+    return _to_ledger_verification(
+        verify_ledger_bytes_core(
+            raw_bytes,
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+        )
+    )
 
 
-def verify_ledger(path: Path, *, anchor: LedgerAnchor | None = None) -> LedgerVerification:
+def verify_ledger(
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None = None,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+) -> LedgerVerification:
     """Verify an append-only hash-chained `audit.jsonl` ledger (`v2`, `v1_airlock`, `v1_gateway`) from genesis."""
-    return _to_ledger_verification(verify_ledger_file_core(path, anchor=anchor))
+    return _to_ledger_verification(
+        verify_ledger_file_core(
+            path,
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+        )
+    )

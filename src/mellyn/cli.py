@@ -10,7 +10,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from mellyn.audit import verify_gateway_audit_file
-from mellyn.core.audit_storage import is_link_or_junction
+from mellyn.core.audit_signing import (
+    load_hmac_verifier_from_options,
+    read_checkpoint_file,
+)
+from mellyn.core.audit_storage import LedgerIntegrityError, is_link_or_junction
 from mellyn.credentials import CredentialConfigError
 from mellyn.init_cmd import InitError, init_workspace, run_up
 from mellyn.legacy_env import LegacyConfigError
@@ -276,12 +280,12 @@ def _extract_verify_ledger_path(rest: Sequence[str]) -> Path | None:
         if skip_next:
             skip_next = False
             continue
-        if tok in ("-h", "--help", "--json"):
+        if tok in ("-h", "--help", "--json", "--allow-prefix", "--require-signed"):
             continue
-        if tok in ("--anchor-seq", "--anchor-hash"):
+        if tok in ("--anchor-seq", "--anchor-hash", "--checkpoint", "--hmac-key-file", "--hmac-key-env"):
             skip_next = True
             continue
-        if tok.startswith(("--anchor-seq=", "--anchor-hash=")):
+        if tok.startswith(("--anchor-seq=", "--anchor-hash=", "--checkpoint=", "--hmac-key-file=", "--hmac-key-env=")):
             continue
         if tok.startswith("-"):
             return None
@@ -321,6 +325,23 @@ def _verify_gateway_ledger_cli(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON verification report")
     parser.add_argument("--anchor-seq", type=int, default=None, help="Optional external anchor seq number.")
     parser.add_argument("--anchor-hash", default=None, help="Optional external anchor SHA-256 hex digest.")
+    parser.add_argument("--checkpoint", type=Path, default=None, help="Optional monotonic checkpoint JSON file.")
+    parser.add_argument("--hmac-key-file", type=Path, default=None, help="Path to HMAC-SHA256 verification key file.")
+    parser.add_argument(
+        "--hmac-key-env",
+        default=None,
+        help="Environment variable name holding the HMAC-SHA256 verification key.",
+    )
+    parser.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail closed unless every ledger entry is cryptographically signed and verified.",
+    )
+    parser.add_argument(
+        "--allow-prefix",
+        action="store_true",
+        help="Exit 0 instead of 3 when the prefix chain is valid but tail completeness is unproven.",
+    )
     args, exit_code = _parse_args_or_exit(parser, argv)
     if args is None:
         return exit_code
@@ -333,7 +354,23 @@ def _verify_gateway_ledger_cli(argv: list[str]) -> int:
         anchor = (args.anchor_seq, args.anchor_hash)
 
     try:
-        result = verify_gateway_audit_file(args.ledger, anchor=anchor)
+        verifier = load_hmac_verifier_from_options(
+            key_file=args.hmac_key_file,
+            key_env=args.hmac_key_env,
+        )
+        checkpoint = read_checkpoint_file(args.checkpoint) if args.checkpoint is not None else None
+    except (ValueError, LedgerIntegrityError, OSError) as exc:
+        print(f"mellyn verify: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = verify_gateway_audit_file(
+            args.ledger,
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=bool(args.require_signed),
+        )
     except AuditChainError as exc:
         result = ChainVerificationResult(
             valid=False,
@@ -354,22 +391,41 @@ def _verify_gateway_ledger_cli(argv: list[str]) -> int:
             "first_invalid_line": result.first_invalid_line,
             "reason": result.reason,
             "anchored": anchor is not None,
+            "checkpointed": checkpoint is not None,
+            "end_proven": result.end_proven,
+            "end_proof": result.end_proof,
+            "signed": result.signed,
+            "signature_verified": result.signature_verified,
+            "sealed": result.sealed,
+            "key_id": result.key_id,
             "ledger_format": result.ledger_format,
             "segment_count": result.segment_count,
         }
         print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
-    elif result.valid:
-        seg_suffix = f" across {result.segment_count} segments" if result.segment_count > 1 else ""
-        print(
-            f"Gateway audit chain VALID ({result.entry_count} entries{seg_suffix}, "
-            f"last_seq={result.last_seq}, last_hash={result.last_hash})"
-        )
-    else:
+    elif not result.valid:
         print(
             f"Gateway audit chain INVALID (line {result.first_invalid_line}): {result.reason}",
             file=sys.stderr,
         )
-    return 0 if result.valid else 2
+    elif result.end_proven:
+        seg_suffix = f" across {result.segment_count} segments" if result.segment_count > 1 else ""
+        print(
+            f"Gateway audit chain VALID (end proven via {result.end_proof}, "
+            f"{result.entry_count} entries{seg_suffix}, last_seq={result.last_seq}, last_hash={result.last_hash})"
+        )
+    else:
+        seg_suffix = f" across {result.segment_count} segments" if result.segment_count > 1 else ""
+        print(
+            f"Gateway audit chain VALID PREFIX, END UNPROVEN ({result.entry_count} entries{seg_suffix}, "
+            f"last_seq={result.last_seq}, last_hash={result.last_hash}) — supply --checkpoint, "
+            "--anchor-seq/--anchor-hash, or verify a signed sealed ledger "
+            "(pass --allow-prefix to accept an unanchored prefix)"
+        )
+    if not result.valid:
+        return 2
+    if not result.end_proven and not args.allow_prefix:
+        return 3
+    return 0
 
 
 def _cmd_verify(rest: list[str]) -> int:

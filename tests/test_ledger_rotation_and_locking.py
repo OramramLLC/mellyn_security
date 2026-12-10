@@ -294,16 +294,35 @@ class TestChainedSegmentRotation(_TmpCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = mellyn_cli.main(["verify", str(ledger_path), "--json"])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 3)
         cli_json = json.loads(out.getvalue())
         self.assertTrue(cli_json["valid"])
+        self.assertFalse(cli_json["end_proven"])
         self.assertEqual(cli_json["entry_count"], 9)
         self.assertEqual(cli_json["segment_count"], 3)
+
+        tail_anchor = (8, logger.events[8].entry_hash)
+        anchored_out = io.StringIO()
+        with contextlib.redirect_stdout(anchored_out):
+            rc_anchored = mellyn_cli.main(
+                [
+                    "verify",
+                    str(ledger_path),
+                    "--anchor-seq",
+                    str(tail_anchor[0]),
+                    "--anchor-hash",
+                    tail_anchor[1],
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_anchored, 0)
+        self.assertTrue(json.loads(anchored_out.getvalue())["end_proven"])
 
         text_out = io.StringIO()
         with contextlib.redirect_stdout(text_out):
             rc_text = mellyn_cli.main(["verify", str(ledger_path)])
-        self.assertEqual(rc_text, 0)
+        self.assertEqual(rc_text, 3)
+        self.assertIn("VALID PREFIX, END UNPROVEN", text_out.getvalue())
         self.assertIn("across 3 segments", text_out.getvalue())
 
         # Size-based rotation also triggers clean rotation and full-chain verification.

@@ -44,8 +44,10 @@ _SCHEMA_EXPORTS = frozenset(
     {
         "AAD_CONTAINMENT_CONFIRMED_RULE_ID",
         "AuditLedgerEntry",
+        "EndProofKind",
         "GENESIS_PREV_HASH",
         "LedgerFormat",
+        "LedgerSignature",
         "LedgerSource",
         "LedgerVerification",
         "RedactionKind",
@@ -57,11 +59,24 @@ _SCHEMA_EXPORTS = frozenset(
         "ZoneEvent",
     }
 )
+_SIGNING_EXPORTS = frozenset(
+    {
+        "CoreLedgerSignature",
+        "FileCheckpointStore",
+        "HmacSha256Signer",
+        "LedgerCheckpoint",
+        "LedgerSigner",
+        "LedgerSigningKey",
+        "LedgerVerifier",
+    }
+)
 
 
 def __getattr__(name: str) -> Any:
     if name in _AUDIT_EXPORTS:
         return getattr(importlib.import_module("mellyn.core.audit"), name)
+    if name in _SIGNING_EXPORTS:
+        return getattr(importlib.import_module("mellyn.core.audit_signing"), name)
     if name in _SCHEMA_EXPORTS:
         return getattr(importlib.import_module("mellyn.core.schemas"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -73,17 +88,26 @@ __all__ = [
     "AuditLedgerEntry",
     "CoreAuditLedger",
     "CoreLedgerEntry",
+    "CoreLedgerSignature",
     "CoreLedgerVerification",
+    "EndProofKind",
+    "FileCheckpointStore",
     "GENESIS_PREV_HASH",
+    "HmacSha256Signer",
     "JsonObject",
     "JsonScalar",
     "JsonValue",
     "LEDGER_SCHEMA_VERSION",
     "LedgerAnchor",
+    "LedgerCheckpoint",
     "LedgerFormat",
     "LedgerIntegrityError",
+    "LedgerSignature",
+    "LedgerSigner",
+    "LedgerSigningKey",
     "LedgerSource",
     "LedgerVerification",
+    "LedgerVerifier",
     "RedactionKind",
     "RedactionRecord",
     "SESSION_STARTED_RULE_ID",
