@@ -11,7 +11,6 @@ import json
 import os
 import queue
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -21,7 +20,6 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
-from mellyn.gateway_config import CODE_INJECTION_ENV_NAMES
 from mellyn.gateway_protocol import (
     DEFAULT_MAX_INBOX_BYTES,
     DEFAULT_MAX_INBOX_MESSAGES,
@@ -32,83 +30,27 @@ from mellyn.gateway_protocol import (
     _valid_request_id,
     iter_bounded_frames,
 )
-from mellyn.legacy_env import LEGACY_ENV_PREFIX
 from mellyn.models import DOWNSTREAM_TIMEOUT_SECONDS, MAX_LINE_BYTES
-
-_EOF = object()
-
-# Both the current prefix and the retired one: main() refuses to start when old-prefixed variables are set,
-# but library callers of downstream_environment() get the same protection.
-SECRET_ENV_PREFIXES = ("MELLYN_", LEGACY_ENV_PREFIX)
-
-# Explicit minimal allowlist for downstream MCP child processes (never copy ambient secrets or injectors).
-DEFAULT_DOWNSTREAM_ENV_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TZ",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "PATHEXT",
-        "USERPROFILE",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "ALL_PROXY",
-        # Windows: Python, Node.js and npm/npx look these up to find system, program and per-user data
-        # directories. They hold paths, not secrets, and Windows children run as the gateway's own user anyway.
-        "SYSTEMDRIVE",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "PROGRAMW6432",
-        "COMMONPROGRAMFILES",
-        "COMMONPROGRAMFILES(X86)",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "USERNAME",
-        "NUMBER_OF_PROCESSORS",
-        "PROCESSOR_ARCHITECTURE",
-        "OS",
-    }
+from mellyn.transport.containment import (
+    WindowsJob,
+    hard_kill_sync_subprocess,
+    spawn_contained_popen,
+    terminate_sync_subprocess,
+)
+from mellyn.transport.env import (
+    CODE_INJECTION_ENV_NAMES as CODE_INJECTION_ENV_NAMES,
+)
+from mellyn.transport.env import (
+    DEFAULT_DOWNSTREAM_ENV_ALLOWLIST as DEFAULT_DOWNSTREAM_ENV_ALLOWLIST,
+)
+from mellyn.transport.env import (
+    SECRET_ENV_PREFIXES as SECRET_ENV_PREFIXES,
+)
+from mellyn.transport.env import (
+    downstream_environment as downstream_environment,
 )
 
-
-def downstream_environment(
-    environ: Mapping[str, str] | None = None,
-    *,
-    secret_names: Iterable[str] = (),
-    pass_env: Iterable[str] = (),
-) -> dict[str, str]:
-    """
-    Build an isolated environment for downstream MCP servers from an explicit minimal allowlist.
-
-    Only variables in `DEFAULT_DOWNSTREAM_ENV_ALLOWLIST` or explicit `pass_env` opt-ins are forwarded. Every
-    `MELLYN_*` variable, legacy-prefixed variable, configured OAuth secret (`secret_names`), and code-injection
-    variable (`CODE_INJECTION_ENV_NAMES`, such as LD_PRELOAD or NODE_OPTIONS) is always withheld, even if listed in
-    `pass_env`. The config loader rejects those names too; this is the same rule for library callers.
-    """
-    source = os.environ if environ is None else environ
-    allowed = DEFAULT_DOWNSTREAM_ENV_ALLOWLIST | {name.upper() for name in pass_env if name}
-    withheld = {name.upper() for name in secret_names} | CODE_INJECTION_ENV_NAMES
-    return {
-        key: value
-        for key, value in source.items()
-        if key.upper() in allowed and not key.upper().startswith(SECRET_ENV_PREFIXES) and key.upper() not in withheld
-    }
+_EOF = object()
 
 
 def _resolve_executable(argv0: str, env: Mapping[str, str], launcher_cwd: Path) -> str:
@@ -251,15 +193,11 @@ class StdioDownstream:
 
         resolved_argv = [_resolve_executable(argv[0], child_env, launcher_cwd or Path.cwd()), *argv[1:]]
         drops_privileges = user is not None or group is not None
-        # Every keyword is explicit (no **kwargs splat), so tests/test_architecture_invariants.py can prove no
-        # spawn ever receives shell= or an inherited environment. None matches Popen's own defaults.
-        self.proc = subprocess.Popen(  # noqa: S603 - argv list validated by gateway_config; never a shell
+        self.proc, self._job = spawn_contained_popen(
             resolved_argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr if stderr is not None else sys.stderr,
             env=child_env,
             cwd=None if cwd is None else str(cwd),
+            stderr=stderr if stderr is not None else sys.stderr,
             user=user,
             group=group,
             extra_groups=[] if drops_privileges else None,
@@ -300,12 +238,9 @@ class StdioDownstream:
         """Mark this server dead and terminate it without hanging when a request deadline expires."""
         self._closed = True
         self._inbox.close()
-        for stop in (self.proc.terminate, self.proc.kill):
-            try:
-                stop()
-                break
-            except OSError:
-                continue
+        job: WindowsJob | None = getattr(self, "_job", None)
+        self._job = None
+        hard_kill_sync_subprocess(self.proc, job=job, wait_timeout=0.0, prefer_terminate=True)
         writer_stuck = self._writer_thread is not None and self._writer_thread.is_alive()
         if self.proc.stdin is not None and not writer_stuck:
             try:
@@ -439,29 +374,15 @@ class StdioDownstream:
         the kernel kills the server when the gateway exits. close() must therefore return, not hang.
         """
         self._close_inbox_and_stdin()
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            for stop in (self.proc.terminate, self.proc.kill):
-                try:
-                    stop()
-                except PermissionError:
-                    break  # separate user: the kernel kills it when the gateway (PID 1) exits
-                except OSError:
-                    break
-                try:
-                    self.proc.wait(timeout=5)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+        job: WindowsJob | None = getattr(self, "_job", None)
+        self._job = None
+        terminate_sync_subprocess(self.proc, job=job, grace_timeout=5.0, kill_timeout=5.0)
         self._join_and_close_reader(5)
 
     def kill_now(self) -> None:
-        """Immediately sever stdin/inbox and terminate the downstream process for AAD containment."""
+        """Immediately sever stdin/inbox and terminate the downstream process tree for AAD containment."""
         self._close_inbox_and_stdin()
-        try:
-            self.proc.kill()
-            self.proc.wait(timeout=2)
-        except (PermissionError, OSError, subprocess.TimeoutExpired):
-            pass
+        job: WindowsJob | None = getattr(self, "_job", None)
+        self._job = None
+        hard_kill_sync_subprocess(self.proc, job=job, wait_timeout=2.0)
         self._join_and_close_reader(2)

@@ -42,6 +42,7 @@ from mellyn.policy import SMB_SERVER_PRESETS, validate_argv
 from mellyn.policy_loader import MAX_POLICY_BYTES, PolicyLoadError
 from mellyn.safe_http import OAuthError, validate_outbound_url
 from mellyn.scanner import invisible_unicode_tools
+from mellyn.transport.env import is_forbidden_env_name
 from mellyn.unified_config import load_unified_config, parse_unified_dict
 
 DEFAULT_PIN_TIMEOUT_SECONDS = 15.0
@@ -107,6 +108,8 @@ def build_pin_env(allowed_env_keys: Sequence[str] = ()) -> dict[str, str]:
                 raise GatewayPinError(f"Invalid environment variable name '{key}' in --allow-env.")
             if key.upper().startswith(_SENSITIVE_ENV_PREFIXES):
                 raise GatewayPinError(f"Refusing sensitive Mellyn variable '{key}' in --allow-env.")
+            if is_forbidden_env_name(key):
+                raise GatewayPinError(f"Refusing restricted environment variable '{key}' in --allow-env.")
             val = os.environ.get(key)
             if val is not None:
                 env[key] = val

@@ -24,7 +24,8 @@ PACKAGE = SRC / "mellyn"
 LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
     "core": ("mellyn.core",),
     "egress": ("mellyn.egress", "mellyn.core"),
-    "airlock": ("mellyn.airlock", "mellyn.egress", "mellyn.core"),
+    "transport": ("mellyn.transport", "mellyn.core"),
+    "airlock": ("mellyn.airlock", "mellyn.egress", "mellyn.transport", "mellyn.core"),
     "ir_lab": ("mellyn.ir_lab", "mellyn.core"),
 }
 
@@ -78,6 +79,7 @@ JSON_PARSE_CALLS = frozenset({"json.loads", "json.load", "json.JSONDecoder", "js
 JSON_WIRE_MODULES = frozenset(
     {
         "mellyn/airlock/framing.py",
+        "mellyn/transport/framing.py",
         "mellyn/airlock/proxy.py",
         "mellyn/airlock/engine.py",
         "mellyn/api.py",
@@ -592,7 +594,17 @@ class TestArchitectureInvariants(unittest.TestCase):
             if path.name in ("__init__.py", "schemas.py"):
                 continue
             stdlib_modules.append(f"mellyn.core.{path.stem}")
-        stdlib_modules.extend(["mellyn.egress.guards", "mellyn.scanner", "mellyn.audit"])
+        stdlib_modules.extend(
+            [
+                "mellyn.egress.guards",
+                "mellyn.scanner",
+                "mellyn.audit",
+                "mellyn.transport",
+                "mellyn.transport.containment",
+                "mellyn.transport.env",
+                "mellyn.transport.framing",
+            ]
+        )
 
         probe_code = "\n".join(
             [

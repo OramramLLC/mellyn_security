@@ -7,7 +7,6 @@ Leaf module of the `mellyn.mcp_gateway` family.
 from __future__ import annotations
 
 import hashlib
-import io
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import IO, Any, Protocol, TextIO
@@ -23,6 +22,7 @@ from mellyn.models import (
     jsonrpc_error,
     local_downstream_error,
 )
+from mellyn.transport.framing import iter_bounded_frames as _transport_iter_bounded_frames
 
 MAX_ARGUMENTS_BYTES = 64 * 1024
 DEFAULT_MAX_INBOX_MESSAGES = 256
@@ -135,56 +135,8 @@ def _relay(req_id: Any, response: dict[str, Any]) -> dict[str, Any]:
 def iter_bounded_frames(
     stream: IO[bytes] | TextIO, *, max_line_bytes: int = MAX_LINE_BYTES
 ) -> Iterator[tuple[bytes | None, bool]]:
-    """
-    Yield `(frame_bytes, oversized)` from a newline-delimited stream without unbounded buffering.
-
-    Reads bounded chunks (`min(65536, max_line_bytes + 2)`), measures limits strictly in UTF-8 bytes
-    (never Unicode codepoints), and drains any oversized frame through its `\\n` delimiter while
-    discarding excess bytes immediately. Empty/whitespace-only frames within the limit are skipped.
-    """
-    if max_line_bytes <= 0:
-        raise ValueError("max_line_bytes must be positive.")
-    chunk_limit = min(65536, max_line_bytes + 2)
-    bstream = getattr(stream, "buffer", None)
-    if bstream is not None:
-        raw_source: Any = bstream
-        is_bytes = True
-    else:
-        raw_source = stream
-        is_bytes = isinstance(stream, io.RawIOBase | io.BufferedIOBase)
-
-    while True:
-        buf = bytearray()
-        oversized = False
-        got_any = False
-        while True:
-            piece = raw_source.readline(chunk_limit)
-            if not piece:
-                break
-            got_any = True
-            chunk_bytes = piece if is_bytes else str(piece).encode("utf-8", errors="surrogatepass")
-            ended = chunk_bytes.endswith(b"\n")
-            if not oversized:
-                if len(buf) + len(chunk_bytes) > max_line_bytes + 2:
-                    oversized = True
-                    buf.clear()
-                else:
-                    buf.extend(chunk_bytes)
-            if ended:
-                break
-        if not got_any:
-            return
-        if oversized:
-            yield None, True
-            continue
-        payload = bytes(buf).rstrip(b"\r\n")
-        if len(payload) > max_line_bytes:
-            yield None, True
-            continue
-        stripped = payload.strip()
-        if not stripped:
-            continue
-        yield stripped, False
+    """Delegate newline-delimited bounded JSON-RPC frame iteration to `mellyn.transport.framing`."""
+    return _transport_iter_bounded_frames(stream, max_line_bytes=max_line_bytes)
 
 
 def fetch_tools_strict(
