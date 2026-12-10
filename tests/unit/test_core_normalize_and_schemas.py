@@ -212,7 +212,8 @@ class TestDependencyDag(unittest.TestCase):
         rules = {
             "core": {"core"},
             "egress": {"core", "egress"},
-            "airlock": {"core", "egress", "airlock"},
+            "transport": {"core", "transport"},
+            "airlock": {"core", "egress", "transport", "airlock"},
             "ir_lab": {"core", "ir_lab"},
         }
         for zone, allowed in rules.items():

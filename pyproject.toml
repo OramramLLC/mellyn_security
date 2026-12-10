@@ -44,6 +44,7 @@ packages = [
     "mellyn",
     "mellyn.core",
     "mellyn.egress",
+    "mellyn.transport",
     "mellyn.airlock",
     "mellyn.ir_lab",
 ]
@@ -92,6 +93,10 @@ module = [
     "mellyn.airlock.framing",
     "mellyn.airlock.process",
     "mellyn.airlock.proxy",
+    "mellyn.transport",
+    "mellyn.transport.containment",
+    "mellyn.transport.env",
+    "mellyn.transport.framing",
     "mellyn.egress.guards",
     "mellyn.core.arg_rules",
     "mellyn.core.normalize",
