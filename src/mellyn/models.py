@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -85,13 +86,43 @@ class Decision(StrEnum):
     DENY = "deny"
 
 
+class TaintLevel(StrEnum):
+    """Ordered taint provenance tier for an agent session."""
+
+    CLEAN = "clean"
+    WORKSPACE = "workspace"
+    EXTERNAL = "external"
+
+
+_TAINT_RANK: dict[TaintLevel, int] = {
+    TaintLevel.CLEAN: 0,
+    TaintLevel.WORKSPACE: 1,
+    TaintLevel.EXTERNAL: 2,
+}
+
+
+def taint_level_rank(level: TaintLevel) -> int:
+    """Return numeric ordering rank for `level` (`CLEAN < WORKSPACE < EXTERNAL`)."""
+    return _TAINT_RANK[level]
+
+
+def max_taint_level(a: TaintLevel, b: TaintLevel) -> TaintLevel:
+    """Return the stricter of two taint provenance tiers."""
+    return a if _TAINT_RANK[a] >= _TAINT_RANK[b] else b
+
+
 @dataclass(frozen=True)
 class TaintSource:
-    """Record of untrusted external content entering an agent session."""
+    """Record of untrusted or workspace-derived content entering an agent session."""
 
     source_type: str
     origin: str
     recorded_at: datetime = field(default_factory=utc_now)
+    provenance: TaintLevel = TaintLevel.EXTERNAL
+
+    def __post_init__(self) -> None:
+        if self.provenance == TaintLevel.CLEAN:
+            raise ValueError("TaintSource provenance cannot be 'clean'.")
 
 
 @dataclass(frozen=True)
@@ -126,16 +157,88 @@ class ToolCallRequest:
     mcp_method: str | None = None
 
 
+_GLOB_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def validate_scoped_path_globs(globs: Sequence[str]) -> tuple[str, ...]:
+    """
+    Validate and normalize workspace-relative POSIX path globs for bounded capability leases.
+
+    Refuses empty sequences, control characters, backslashes, leading slashes, Windows drive
+    prefixes, empty path segments, `.`, and `..` parent traversal segments.
+    """
+    if isinstance(globs, str | bytes) or not globs:
+        raise ValueError("path_globs must be a non-empty list of POSIX glob strings.")
+    cleaned: list[str] = []
+    for raw in globs:
+        if not isinstance(raw, str):
+            raise ValueError("Each path_globs entry must be a string.")
+        pat = raw.strip()
+        if not pat:
+            raise ValueError("path_globs entries cannot be empty.")
+        if _GLOB_CTRL_RE.search(pat):
+            raise ValueError("path_globs entry contains control characters.")
+        if "\\" in pat:
+            raise ValueError("path_globs must use forward slashes ('/'), not backslashes.")
+        if pat.startswith("/"):
+            raise ValueError("path_globs must be workspace-relative (no leading '/').")
+        if _WINDOWS_DRIVE_RE.match(pat):
+            raise ValueError("path_globs must be workspace-relative (no Windows drive prefix).")
+        segments = pat.split("/")
+        if any(seg in ("", ".", "..") for seg in segments):
+            raise ValueError(f"path_globs entry '{pat}' contains invalid or traversal segments.")
+        cleaned.append(pat)
+    return tuple(cleaned)
+
+
+def _compile_scoped_glob_regex(glob_pattern: str) -> re.Pattern[str]:
+    """Compile a validated POSIX workspace glob into a segment-strict ReDoS-safe anchored regex."""
+    raw_segments = glob_pattern.split("/")
+    segments: list[str] = []
+    for seg in raw_segments:
+        if seg == "**" and segments and segments[-1] == "**":
+            continue
+        segments.append(seg)
+
+    parts: list[str] = ["^"]
+    for idx, seg in enumerate(segments):
+        if seg == "**":
+            if idx == len(segments) - 1:
+                parts.append("(?:/.*)?" if idx > 0 else ".*")
+            elif idx == 0:
+                parts.append("(?:[^/]+/)*")
+            else:
+                parts.append("/(?:[^/]+/)*")
+        else:
+            if idx > 0 and segments[idx - 1] != "**":
+                parts.append("/")
+            for ch in seg:
+                if ch == "*":
+                    parts.append("[^/]*")
+                elif ch == "?":
+                    parts.append("[^/]")
+                else:
+                    parts.append(re.escape(ch))
+    parts.append("$")
+    return re.compile("".join(parts), re.IGNORECASE)
+
+
+def match_scoped_path_globs(rel_posix: str, globs: Sequence[str]) -> bool:
+    """Return True when normalized workspace-relative `rel_posix` matches any validated glob in `globs`."""
+    if not isinstance(rel_posix, str) or not rel_posix or rel_posix in (".", ".."):
+        return False
+    return any(_compile_scoped_glob_regex(pat).fullmatch(rel_posix) is not None for pat in globs)
+
+
 @dataclass(frozen=True)
 class ApprovalGrant:
     """
-    Short-lived human approval for one exact tool call.
+    Short-lived human approval for one exact tool call or a bounded scoped workspace-path lease.
 
-    The grant is bound to the session, the MCP operation, the tool, the MCP server, and the complete
-    argument set (compared as canonical RFC 8259 JSON). A call with any different, extra, or missing
-    argument does not match, so approving `git_push(branch="feature/x")` can never authorize
-    `branch="feature/x:main"` or an added `force=True`. Grants are single-use unless `max_uses`
-    says otherwise.
+    Exact grants (`scope_path_globs is None`) bind to the complete canonical JSON argument set.
+    Scoped capability leases (`scope_path_globs is not None`) bind to the session, tool, server,
+    operation method, path globs, `max_taint_level`, `max_uses`, and TTL.
     """
 
     grant_id: str
@@ -147,6 +250,12 @@ class ApprovalGrant:
     expires_at: datetime
     max_uses: int = 1
     mcp_method: str | None = None
+    scope_path_globs: tuple[str, ...] | None = None
+    max_taint_level: TaintLevel | None = None
+
+    @property
+    def is_scoped_lease(self) -> bool:
+        return self.scope_path_globs is not None
 
     def is_valid(self, now: datetime | None = None) -> bool:
         check_time = now or utc_now()
@@ -159,6 +268,8 @@ class ApprovalGrant:
         *,
         request_arguments_json: str | None = None,
     ) -> bool:
+        if self.scope_path_globs is not None:
+            return False
         if not self.is_valid(now):
             return False
         if request_arguments_json is not None:
@@ -177,6 +288,32 @@ class ApprovalGrant:
             and self.arguments_json == req_json
         )
 
+    def matches_scoped_lease(
+        self,
+        request: ToolCallRequest,
+        *,
+        resolved_rel_paths: Sequence[str],
+        session_taint_level: TaintLevel,
+        now: datetime | None = None,
+    ) -> bool:
+        if self.scope_path_globs is None or not self.is_valid(now):
+            return False
+        if (
+            self.session_id != request.session_id
+            or self.tool_name != request.tool_name
+            or self.mcp_server != request.mcp_server
+            or effective_mcp_method(self.tool_name, self.mcp_method)
+            != effective_mcp_method(request.tool_name, request.mcp_method)
+        ):
+            return False
+        if self.max_taint_level is not None and taint_level_rank(session_taint_level) > taint_level_rank(
+            self.max_taint_level
+        ):
+            return False
+        if not resolved_rel_paths:
+            return False
+        return all(match_scoped_path_globs(rel, self.scope_path_globs) for rel in resolved_rel_paths)
+
 
 @dataclass(frozen=True)
 class AuthorizationResult:
@@ -189,6 +326,7 @@ class AuthorizationResult:
     audit_id: str
     policy_id: str | None = None
     grant_id: str | None = None
+    taint_level: TaintLevel = TaintLevel.CLEAN
 
 
 MAX_LINE_BYTES = 4 * 1024 * 1024

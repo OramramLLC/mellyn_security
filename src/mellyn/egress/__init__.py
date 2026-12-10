@@ -8,6 +8,7 @@ from typing import Any
 from mellyn.egress.guards import (
     _CONTROL_CHARACTERS,
     GUARDRAIL_PATHS,
+    NON_EXECUTABLE_WRITE_EXTENSIONS,
     SENSITIVE_FILENAME_PATTERNS,
     SENSITIVE_PATH_PARTS,
     SENSITIVE_RELATIVE_PATHS,
@@ -40,6 +41,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "EgressValidator",
     "GUARDRAIL_PATHS",
+    "NON_EXECUTABLE_WRITE_EXTENSIONS",
     "SENSITIVE_FILENAME_PATTERNS",
     "SENSITIVE_PATH_PARTS",
     "SENSITIVE_RELATIVE_PATHS",

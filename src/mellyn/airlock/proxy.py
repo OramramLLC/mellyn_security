@@ -55,7 +55,7 @@ from mellyn.airlock.engine import (
     rpc_id_problem,
     scan_opaque_token,
     scan_rpc_id,
-    verify_tools_list,
+    verify_and_filter_tools_list,
 )
 from mellyn.airlock.framing import (
     DEFAULT_CLI_STDIN_READ_CHUNK_BYTES as DEFAULT_CLI_STDIN_READ_CHUNK_BYTES,
@@ -1456,7 +1456,7 @@ class AirlockProxy:
             )
             return stopped, msg, resp_verdict, None, None, True
 
-        pin_verdict = verify_tools_list(parsed_tools, self._policy)
+        pin_verdict, kept_tools, stripped_names = verify_and_filter_tools_list(parsed_tools, self._policy)
         if pin_verdict.severity == "AAD_FIRE" or not pin_verdict.verdict_allow:
             sev: Literal["BLOCK", "AAD_FIRE"] = "AAD_FIRE" if pin_verdict.severity == "AAD_FIRE" else "BLOCK"
             stopped = await self._handle_server_violation(
@@ -1472,10 +1472,28 @@ class AirlockProxy:
             if stopped:
                 return True, msg, resp_verdict, None, None, True
             observed_violation = True
+            forwarded_tools = list(parsed_tools)
+        else:
+            forwarded_tools = kept_tools
+            if stripped_names:
+                stripped_list: list[JsonValue] = list(stripped_names)
+                self._record_event(
+                    action="tools/list",
+                    verdict_allow=True,
+                    severity="WARN",
+                    rule_id=pin_verdict.rule_id,
+                    reason=pin_verdict.reason,
+                    artifact_sha256=pin_verdict.artifact_sha256,
+                    request_id=msg.id,
+                    metadata={
+                        "stripped_tool_count": len(stripped_names),
+                        "stripped_tools": stripped_list,
+                    },
+                )
 
         # Forward verified (or observed) tools plus nextCursor; extra unpinned keys are dropped in enforce.
         raw_result = as_json_object(msg.result)  # `_parse_tools_list_result` accepted it as an object
-        tools_wire: list[JsonValue] = [tool.wire_dict() for tool in parsed_tools]
+        tools_wire: list[JsonValue] = [tool.wire_dict() for tool in forwarded_tools]
         rebuilt: JsonObject = {"tools": tools_wire}
         next_cursor = raw_result.get("nextCursor")
         issued_cursor: str | None = None
@@ -1520,7 +1538,14 @@ class AirlockProxy:
         new_verdict = evaluate_tool_response(
             JsonRpcSuccessResponse(jsonrpc="2.0", id=msg.id, result={"tools": tools_wire}), self._policy
         )
-        return False, forward_msg, new_verdict, {tool.name for tool in parsed_tools}, issued_cursor, observed_violation
+        return (
+            False,
+            forward_msg,
+            new_verdict,
+            {tool.name for tool in forwarded_tools},
+            issued_cursor,
+            observed_violation,
+        )
 
     async def _handle_server_frame(self, frame: bytes) -> None:
         if not frame.strip():

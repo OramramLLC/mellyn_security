@@ -31,12 +31,15 @@ from mellyn.models import (
     AuthorizationResult,
     Decision,
     RiskTier,
+    TaintLevel,
     TaintSource,
     ToolCallRequest,
     canonical_json,
     effective_mcp_method,
+    taint_level_rank,
     utc_now,
     validate_json_value,
+    validate_scoped_path_globs,
 )
 from mellyn.policy import (
     UNBOUND_PATH_ARG_NAMES,
@@ -44,6 +47,7 @@ from mellyn.policy import (
     PolicyEngine,
     ScopedRule,
     ToolCapability,
+    is_workspace_write_only_capability,
     validate_argv,
 )
 from mellyn.state_store import AuthorizerStateStore, InMemoryStateStore
@@ -223,6 +227,7 @@ class Authorizer:
             source_type=self.audit.scrub_text(source.source_type)[:64],
             origin=self.audit.scrub_text(source.origin)[:MAX_TAINT_ENTRY_CHARS],
             recorded_at=source.recorded_at,
+            provenance=source.provenance,
         )
         formatted = self.audit.scrub_text(format_taint_entry(sanitized, canary_tokens=canary_tokens))
         return sanitized, formatted
@@ -255,8 +260,11 @@ class Authorizer:
         self, request: ToolCallRequest, check_time: datetime
     ) -> tuple[str, tuple[int, tuple[str, ...]] | None]:
         origin = self._safe_origin_for_request(request)
+        provenance = self.policy.taint_provenance_for(request)
+        if provenance == TaintLevel.CLEAN:
+            provenance = TaintLevel.EXTERNAL
         sanitized, formatted = self._sanitize_taint_source(
-            TaintSource(source_type="tool_result", origin=origin, recorded_at=check_time)
+            TaintSource(source_type="tool_result", origin=origin, recorded_at=check_time, provenance=provenance)
         )
         updated = self._state.record_taint(
             request.session_id,
@@ -302,6 +310,11 @@ class Authorizer:
         with self._lock:
             state = self._state.get_session_snapshot(session_id)
             return state.taint_count if state else 0
+
+    def get_taint_level(self, session_id: str) -> TaintLevel:
+        with self._lock:
+            state = self._state.get_session_snapshot(session_id)
+            return state.taint_level if state else TaintLevel.CLEAN
 
     def get_taint_sources(self, session_id: str) -> tuple[TaintSource, ...]:
         with self._lock:
@@ -387,6 +400,67 @@ class Authorizer:
                 session_ttl_seconds=self.session_ttl_seconds,
             )
         return grants
+
+    def issue_scoped_lease(
+        self,
+        *,
+        session_id: str,
+        tool_name: str,
+        path_globs: Sequence[str],
+        approved_by: str,
+        mcp_server: str | None = None,
+        mcp_method: str | None = None,
+        ttl_seconds: int = 600,
+        max_uses: int = 10,
+        max_taint_level: TaintLevel = TaintLevel.WORKSPACE,
+        now: datetime | None = None,
+    ) -> ApprovalGrant:
+        """
+        Issue a bounded human-approved capability lease for workspace-path-guarded tools.
+
+        Refuses shell tools, external URL/egress tools, and unbound tools (fail closed).
+        """
+        if not 0 < ttl_seconds <= MAX_GRANT_TTL_SECONDS:
+            raise ValueError(f"ttl_seconds must be between 1 and {MAX_GRANT_TTL_SECONDS} seconds.")
+        if not 0 < max_uses <= MAX_GRANT_USES:
+            raise ValueError(f"max_uses must be between 1 and {MAX_GRANT_USES}.")
+        clean_globs = validate_scoped_path_globs(path_globs)
+        cap = self.policy.capability_for(tool_name, mcp_server)
+        has_paths = cap is not None and bool(
+            cap.path_write_args or cap.path_read_args or cap.optional_path_read_args or cap.path_read_list_args
+        )
+        if (
+            cap is None
+            or cap.pure
+            or not has_paths
+            or bool(cap.url_args)
+            or bool(cap.url_read_args)
+            or cap.shell_argv_arg is not None
+        ):
+            raise ValueError(
+                f"Scoped capability leases are only permitted on workspace-path-bounded tools, not '{tool_name}'."
+            )
+        issued_at = now or utc_now()
+        grant = ApprovalGrant(
+            grant_id=f"grt_{secrets.token_hex(10)}",
+            session_id=session_id,
+            tool_name=tool_name,
+            mcp_server=mcp_server,
+            arguments_json="{}",
+            approved_by=approved_by,
+            expires_at=issued_at + timedelta(seconds=ttl_seconds),
+            max_uses=max_uses,
+            mcp_method=mcp_method,
+            scope_path_globs=clean_globs,
+            max_taint_level=max_taint_level,
+        )
+        with self._lock:
+            self._state.issue_grants(
+                (grant,),
+                now=issued_at,
+                session_ttl_seconds=self.session_ttl_seconds,
+            )
+        return grant
 
     def record_approval_decision(
         self,
@@ -601,12 +675,14 @@ class Authorizer:
             )
 
         tainted = state.tainted
+        taint_level = state.taint_level
         taint_entries = state.taint_entries
         taint_count = state.taint_count
         reasons: list[str] = []
         boundary_approval_reasons: list[str] = []
         policy_id: str | None = None
         grant_id: str | None = None
+        capability = self.policy.capability_for(request.tool_name, request.mcp_server)
 
         boundary_deny, argv_key = self._check_hard_boundaries(
             request,
@@ -624,6 +700,7 @@ class Authorizer:
                 taint_entries,
                 [*reasons, boundary_deny],
                 taint_count=taint_count,
+                taint_level=taint_level,
                 args_sha256=eff_args_sha256,
             )
 
@@ -640,11 +717,25 @@ class Authorizer:
                 reasons,
                 policy_id=matched_rule.rule_id,
                 taint_count=taint_count,
+                taint_level=taint_level,
                 args_sha256=eff_args_sha256,
             )
 
         # 5. Base decision from risk tier + taint state + scoped allow
-        decision = self._evaluate_base_decision(risk_tier, tainted, matched_rule, reasons)
+        allow_non_exec_doc = self._allows_workspace_doc_write(
+            risk_tier=risk_tier,
+            taint_level=taint_level,
+            capability=capability,
+            arguments=request.arguments,
+        )
+        decision = self._evaluate_base_decision(
+            risk_tier,
+            tainted,
+            matched_rule,
+            reasons,
+            taint_level=taint_level,
+            allow_workspace_doc_write=allow_non_exec_doc,
+        )
         if matched_rule and decision == Decision.ALLOW:
             policy_id = matched_rule.rule_id
         if boundary_approval_reasons:
@@ -653,7 +744,7 @@ class Authorizer:
                 decision = Decision.REQUIRE_APPROVAL
                 policy_id = None
 
-        # 6. A human grant for this exact call can turn REQUIRE_APPROVAL into ALLOW
+        # 6. A human exact grant or bounded scoped lease can turn REQUIRE_APPROVAL into ALLOW
         matching_grants: list[ApprovalGrant] = []
         if decision == Decision.REQUIRE_APPROVAL:
             usable_grants = self._state.list_usable_grants(request.session_id, now=check_time)
@@ -666,14 +757,24 @@ class Authorizer:
                         req_args_json = None
                     if req_args_json is not None and eff_args_sha256 is None:
                         eff_args_sha256 = hashlib.sha256(req_args_json.encode("utf-8")).hexdigest()
-                if req_args_json is not None:
-                    matching_grants = [
-                        grant
-                        for grant in usable_grants
-                        if grant.matches(request, now=check_time, request_arguments_json=req_args_json)
-                    ]
-                    if matching_grants:
-                        decision = Decision.ALLOW
+                resolved_rel_paths: tuple[str, ...] | None = None
+                if any(grant.is_scoped_lease for grant in usable_grants):
+                    resolved_rel_paths = self._resolved_paths_for_capability(capability, request.arguments)
+                for grant in usable_grants:
+                    if grant.is_scoped_lease:
+                        if resolved_rel_paths is not None and grant.matches_scoped_lease(
+                            request,
+                            resolved_rel_paths=resolved_rel_paths,
+                            session_taint_level=taint_level,
+                            now=check_time,
+                        ):
+                            matching_grants.append(grant)
+                    elif req_args_json is not None and grant.matches(
+                        request, now=check_time, request_arguments_json=req_args_json
+                    ):
+                        matching_grants.append(grant)
+                if matching_grants:
+                    decision = Decision.ALLOW
 
         # 7. Apply supporting risk signals (escalate ONLY; never downgrade)
         decision = self._apply_risk_signals(request, decision, reasons)
@@ -716,6 +817,7 @@ class Authorizer:
                 policy_id=policy_id,
                 grant_id=grant_id,
                 taint_count=taint_count,
+                taint_level=taint_level,
                 args_sha256=eff_args_sha256,
             )
         except BaseException:
@@ -850,15 +952,88 @@ class Authorizer:
             return False, "Malformed file:// resource URI path."
         return self.path_guard.validate_path(local_path, is_write=False)
 
+    def _allows_workspace_doc_write(
+        self,
+        *,
+        risk_tier: RiskTier,
+        taint_level: TaintLevel,
+        capability: ToolCapability | None,
+        arguments: dict[str, Any],
+    ) -> bool:
+        if (
+            risk_tier != RiskTier.MEDIUM
+            or taint_level != TaintLevel.WORKSPACE
+            or not self.policy.config.allow_workspace_tainted_doc_writes
+            or not is_workspace_write_only_capability(capability)
+            or capability is None
+        ):
+            return False
+        return all(
+            self.path_guard.is_non_executable_write_target(arguments.get(arg_name, ""))
+            for arg_name in capability.path_write_args
+        )
+
+    def _resolved_paths_for_capability(
+        self, capability: ToolCapability | None, arguments: dict[str, Any]
+    ) -> tuple[str, ...] | None:
+        if (
+            capability is None
+            or capability.pure
+            or capability.url_args
+            or capability.url_read_args
+            or capability.shell_argv_arg is not None
+        ):
+            return None
+        resolved: list[str] = []
+        for arg_name in capability.path_read_args:
+            rel = self.path_guard.resolve_relative_posix(arguments.get(arg_name, ""), is_write=False)
+            if rel is None:
+                return None
+            resolved.append(rel)
+        for arg_name in capability.optional_path_read_args:
+            raw_val = arguments.get(arg_name)
+            target = "." if raw_val is None else raw_val
+            rel = self.path_guard.resolve_relative_posix(target, is_write=False)
+            if rel is None:
+                return None
+            resolved.append(rel)
+        for arg_name in capability.path_read_list_args:
+            paths = arguments.get(arg_name)
+            if not isinstance(paths, list | tuple) or not paths:
+                return None
+            for item in paths:
+                rel = self.path_guard.resolve_relative_posix(item, is_write=False)
+                if rel is None:
+                    return None
+                resolved.append(rel)
+        for arg_name in capability.path_write_args:
+            rel = self.path_guard.resolve_relative_posix(arguments.get(arg_name, ""), is_write=True)
+            if rel is None:
+                return None
+            resolved.append(rel)
+        return tuple(resolved) if resolved else None
+
     @staticmethod
     def _evaluate_base_decision(
         risk_tier: RiskTier,
         tainted: bool,
         matched_rule: ScopedRule | None,
         reasons: list[str],
+        *,
+        taint_level: TaintLevel | None = None,
+        allow_workspace_doc_write: bool = False,
     ) -> Decision:
+        eff_level = taint_level if taint_level is not None else (TaintLevel.EXTERNAL if tainted else TaintLevel.CLEAN)
         if matched_rule and matched_rule.effect == Decision.ALLOW:
-            if not tainted or matched_rule.allow_when_tainted:
+            rule_permits_level = (
+                not tainted
+                or matched_rule.allow_when_tainted
+                or (
+                    matched_rule.max_taint_level is not None
+                    and taint_level_rank(eff_level) <= taint_level_rank(matched_rule.max_taint_level)
+                )
+            )
+            if rule_permits_level:
                 reasons.append(f"Allowed by scoped policy '{matched_rule.rule_id}'.")
                 return Decision.ALLOW
             reasons.append(
@@ -877,6 +1052,9 @@ class Authorizer:
 
         if risk_tier == RiskTier.MEDIUM:
             if tainted:
+                if allow_workspace_doc_write:
+                    reasons.append("Medium-risk non-executable local workspace write permitted under workspace taint.")
+                    return Decision.ALLOW
                 reasons.append("Medium-risk tool call in a tainted session requires human approval.")
                 return Decision.REQUIRE_APPROVAL
             reasons.append("Medium-risk tool call in a clean session permitted.")
@@ -931,6 +1109,7 @@ class Authorizer:
         policy_id: str | None = None,
         grant_id: str | None = None,
         taint_count: int = 0,
+        taint_level: TaintLevel = TaintLevel.CLEAN,
         session_known: bool = True,
         args_sha256: str | None = None,
     ) -> AuthorizationResult:
@@ -962,4 +1141,5 @@ class Authorizer:
             audit_id=event.audit_id,
             policy_id=policy_id,
             grant_id=grant_id,
+            taint_level=taint_level,
         )

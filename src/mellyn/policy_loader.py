@@ -6,10 +6,10 @@ import json
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
-from mellyn.models import Decision, RiskTier
+from mellyn.models import Decision, RiskTier, TaintLevel
 from mellyn.policy import (
     DEFAULT_TOOL_RISK_TIERS,
     DEFAULT_UNTRUSTED_CONTENT_TOOLS,
@@ -25,6 +25,8 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "schema_version",
         "allowed_mcp_servers",
         "trusted_mcp_servers",
+        "workspace_mcp_servers",
+        "allow_workspace_tainted_doc_writes",
         "untrusted_content_tools",
         "allowed_egress_domains",
         "egress_unknown_domain_require_approval",
@@ -33,6 +35,8 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "tool_capabilities",
         "server_presets",
         "pinned_tool_hashes",
+        "pinned_per_tool_hashes",
+        "unpinned_tool_policy",
         "scoped_rules",
         "injection_escalate_threshold",
         "injection_deny_threshold",
@@ -50,6 +54,7 @@ _ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
         "allow_when_tainted",
         "description",
         "mcp_server",
+        "max_taint_level",
     }
 )
 
@@ -162,6 +167,31 @@ def _parse_tool_capabilities(raw: Any) -> dict[str, ToolCapability]:
     return caps
 
 
+def _parse_per_tool_pins(raw: Any) -> dict[str, dict[str, str]]:
+    if not isinstance(raw, Mapping):
+        raise PolicyLoadError("Policy field 'pinned_per_tool_hashes' must be a mapping of server -> {tool -> digest}.")
+    parsed: dict[str, dict[str, str]] = {}
+    for srv, tool_map in raw.items():
+        if not isinstance(srv, str) or not srv.strip():
+            raise PolicyLoadError("Every server key in 'pinned_per_tool_hashes' must be a non-empty string.")
+        if not isinstance(tool_map, Mapping) or not tool_map:
+            raise PolicyLoadError(f"pinned_per_tool_hashes['{srv}'] must be a non-empty mapping.")
+        pins: dict[str, str] = {}
+        for tool_name, digest in tool_map.items():
+            if (
+                not isinstance(tool_name, str)
+                or not tool_name.strip()
+                or not isinstance(digest, str)
+                or not digest.strip()
+            ):
+                raise PolicyLoadError(
+                    f"Every entry in pinned_per_tool_hashes['{srv}'] must map a non-empty tool name to a digest."
+                )
+            pins[tool_name.strip()] = digest.strip().lower()
+        parsed[srv.strip()] = pins
+    return parsed
+
+
 def _parse_scoped_rules(raw: Any) -> tuple[ScopedRule, ...]:
     if not isinstance(raw, list):
         raise PolicyLoadError("Policy field 'scoped_rules' must be a list of rule tables.")
@@ -230,6 +260,20 @@ def _parse_scoped_rules(raw: Any) -> tuple[ScopedRule, ...]:
         if mcp_server is not None and (not isinstance(mcp_server, str) or not mcp_server.strip()):
             raise PolicyLoadError(f"Rule '{rule_id}' field 'mcp_server' must be a non-empty string.")
 
+        max_taint_raw = entry.get("max_taint_level")
+        max_taint_level: TaintLevel | None = None
+        if max_taint_raw is not None:
+            if not isinstance(max_taint_raw, str):
+                raise PolicyLoadError(
+                    f"Rule '{rule_id}' field 'max_taint_level' must be clean, workspace, or external."
+                )
+            try:
+                max_taint_level = TaintLevel(max_taint_raw.strip().lower())
+            except ValueError as exc:
+                raise PolicyLoadError(
+                    f"Rule '{rule_id}' field 'max_taint_level' must be clean, workspace, or external."
+                ) from exc
+
         try:
             rules.append(
                 ScopedRule(
@@ -241,6 +285,7 @@ def _parse_scoped_rules(raw: Any) -> tuple[ScopedRule, ...]:
                     allow_when_tainted=allow_when_tainted,
                     description=description,
                     mcp_server=mcp_server.strip() if mcp_server else None,
+                    max_taint_level=max_taint_level,
                 )
             )
         except (TypeError, ValueError) as exc:
@@ -268,6 +313,12 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
     trusted_mcp_servers = (
         frozenset(_require_str_list(data, "trusted_mcp_servers")) if "trusted_mcp_servers" in data else frozenset()
     )
+    workspace_mcp_servers = (
+        frozenset(_require_str_list(data, "workspace_mcp_servers")) if "workspace_mcp_servers" in data else frozenset()
+    )
+    allow_workspace_tainted_doc_writes = data.get("allow_workspace_tainted_doc_writes", True)
+    if not isinstance(allow_workspace_tainted_doc_writes, bool):
+        raise PolicyLoadError("Policy field 'allow_workspace_tainted_doc_writes' must be a boolean.")
 
     untrusted_content_tools = (
         frozenset(_require_str_list(data, "untrusted_content_tools"))
@@ -295,6 +346,15 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
         if "pinned_tool_hashes" in data
         else {}
     )
+    pinned_per_tool_hashes = (
+        _parse_per_tool_pins(data["pinned_per_tool_hashes"]) if "pinned_per_tool_hashes" in data else {}
+    )
+    unpinned_policy_raw = data.get("unpinned_tool_policy", "filter")
+    if not isinstance(unpinned_policy_raw, str) or unpinned_policy_raw.strip().lower() not in ("deny", "filter"):
+        raise PolicyLoadError("Policy field 'unpinned_tool_policy' must be 'deny' or 'filter'.")
+    unpinned_tool_policy: Literal["deny", "filter"] = (
+        "deny" if unpinned_policy_raw.strip().lower() == "deny" else "filter"
+    )
     scoped_rules = _parse_scoped_rules(data["scoped_rules"]) if "scoped_rules" in data else ()
 
     escalate = _require_threshold(data, "injection_escalate_threshold", 0.70)
@@ -314,8 +374,12 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
             tool_capabilities=tool_capabilities,
             server_presets=server_presets,
             pinned_tool_hashes=pinned_tool_hashes,
+            pinned_per_tool_hashes=pinned_per_tool_hashes,
+            unpinned_tool_policy=unpinned_tool_policy,
             allowed_mcp_servers=allowed_mcp_servers,
             trusted_mcp_servers=trusted_mcp_servers,
+            workspace_mcp_servers=workspace_mcp_servers,
+            allow_workspace_tainted_doc_writes=allow_workspace_tainted_doc_writes,
             untrusted_content_tools=untrusted_content_tools,
             allowed_egress_domains=allowed_egress_domains,
             egress_unknown_domain_require_approval=egress_unknown_domain_require_approval,

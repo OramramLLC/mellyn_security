@@ -56,7 +56,19 @@ _SCANNER_KEYS = frozenset(
     }
 )
 _SERVER_KEYS = frozenset(
-    {"name", "transport", "preset", "trusted", "command", "url", "oauth", "tools_sha256", "pass_env"}
+    {
+        "name",
+        "transport",
+        "preset",
+        "trusted",
+        "workspace",
+        "command",
+        "url",
+        "oauth",
+        "tools_sha256",
+        "tool_pins",
+        "pass_env",
+    }
 )
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN_PASS_ENV_PREFIXES = ("MELLYN_", LEGACY_ENV_PREFIX)
@@ -86,6 +98,8 @@ _POLICY_SECTION_KEYS = frozenset(
         "injection_escalate_threshold",
         "injection_deny_threshold",
         "deny_on_dlp_secret",
+        "unpinned_tool_policy",
+        "allow_workspace_tainted_doc_writes",
     }
 )
 
@@ -395,8 +409,9 @@ def _parse_server_entry(
     gateway_domains: list[str],
     server_presets: dict[str, str],
     pinned_hashes: dict[str, str],
+    pinned_per_tool: dict[str, dict[str, str]],
     merged_tiers: dict[str, str],
-) -> tuple[ServerSpec, bool]:
+) -> tuple[ServerSpec, bool, bool]:
     if not isinstance(entry, Mapping):
         raise PolicyLoadError(f"servers[{idx}] must be a table/object.")
     unknown_srv = set(entry) - _SERVER_KEYS
@@ -437,6 +452,7 @@ def _parse_server_entry(
         )
 
     trusted = _require_bool(entry, "trusted", False, f"servers[{idx}]")
+    workspace = _require_bool(entry, "workspace", False, f"servers[{idx}]")
 
     preset_raw = entry.get("preset")
     if preset_raw is not None:
@@ -467,6 +483,25 @@ def _parse_server_entry(
                 )
             pinned_hashes[name] = pin_clean
 
+    tool_pins_raw = entry.get("tool_pins")
+    if tool_pins_raw is not None:
+        if not isinstance(tool_pins_raw, Mapping):
+            raise PolicyLoadError(f"servers[{idx}].tool_pins must be a table mapping tool names to SHA-256 digests.")
+        if tool_pins_raw:
+            parsed_tool_pins: dict[str, str] = {}
+            for tname, digest in tool_pins_raw.items():
+                if not isinstance(tname, str) or not tname.strip() or not isinstance(digest, str):
+                    raise PolicyLoadError(
+                        f"servers[{idx}].tool_pins entries must map non-empty tool names to SHA-256 hex strings."
+                    )
+                clean_digest = digest.strip().lower()
+                if not _SHA256_HEX_RE.fullmatch(clean_digest):
+                    raise PolicyLoadError(
+                        f"servers[{idx}].tool_pins['{tname}'] must be a 64-character lowercase hex SHA-256 digest."
+                    )
+                parsed_tool_pins[tname.strip()] = clean_digest
+            pinned_per_tool[name] = parsed_tool_pins
+
     spec = ServerSpec(
         name=name,
         command=cmd_tuple,
@@ -475,7 +510,7 @@ def _parse_server_entry(
         oauth=oauth_cfg,
         pass_env=pass_env_tuple,
     )
-    return spec, trusted
+    return spec, trusted, workspace
 
 
 def _merge_policy_section(policy_raw: Any, policy_dict: dict[str, Any], merged_tiers: dict[str, str]) -> None:
@@ -518,12 +553,14 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
     seen_gateway_domains: set[str] = set()
     allowed_servers: list[str] = []
     trusted_servers: list[str] = []
+    workspace_servers: list[str] = []
     server_presets: dict[str, str] = {}
     pinned_hashes: dict[str, str] = {}
+    pinned_per_tool: dict[str, dict[str, str]] = {}
     merged_tiers: dict[str, str] = {}
 
     for idx, entry in enumerate(servers_raw):
-        spec, trusted = _parse_server_entry(
+        spec, trusted, workspace = _parse_server_entry(
             entry,
             idx,
             base_dir=base_dir,
@@ -534,12 +571,15 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
             gateway_domains=gateway_domains,
             server_presets=server_presets,
             pinned_hashes=pinned_hashes,
+            pinned_per_tool=pinned_per_tool,
             merged_tiers=merged_tiers,
         )
         server_specs.append(spec)
         allowed_servers.append(spec.name)
         if trusted:
             trusted_servers.append(spec.name)
+        if workspace:
+            workspace_servers.append(spec.name)
 
     # Two servers sharing a token cache would send each other's tokens; refuse the config instead.
     cache_owner: dict[Path, str] = {}
@@ -558,11 +598,14 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
         "schema_version": 1,
         "allowed_mcp_servers": allowed_servers,
         "trusted_mcp_servers": trusted_servers,
+        "workspace_mcp_servers": workspace_servers,
         "allowed_egress_domains": allowed_domains,
         "server_presets": server_presets,
     }
     if pinned_hashes:
         policy_dict["pinned_tool_hashes"] = pinned_hashes
+    if pinned_per_tool:
+        policy_dict["pinned_per_tool_hashes"] = pinned_per_tool
     _merge_policy_section(data.get("policy"), policy_dict, merged_tiers)
     if merged_tiers:
         policy_dict["tool_risk_tiers"] = merged_tiers

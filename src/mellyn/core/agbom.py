@@ -1,0 +1,528 @@
+"""
+Shared AgBOM per-tool digest computation and additive drift verification.
+
+Strict DAG & bare-venv invariant: imports ONLY from the Python standard library and
+`mellyn.core.normalize`. Zero Pydantic imports.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from mellyn.core.normalize import JsonObject, JsonValue, has_invisible_unicode, normalize_str, sha256_exact
+
+type UnpinnedToolPolicy = Literal["aad_fire", "filter"]
+type InferredToolKind = Literal["read_only", "workspace_write", "network", "exec_or_high", "unknown"]
+type SuggestedRiskTier = Literal["low", "medium", "high"]
+
+
+@dataclass(frozen=True)
+class ToolListPinResult:
+    """Outcome of verifying a `tools/list` response against pinned AgBOM digests."""
+
+    ok: bool
+    severity: Literal["ALLOW", "WARN", "BLOCK", "AAD_FIRE"]
+    rule_id: str
+    reason: str
+    artifact_sha256: str
+    kept_indices: tuple[int, ...] = ()
+    stripped_names: tuple[str, ...] = ()
+    mutated_names: tuple[str, ...] = ()
+    duplicate_names: tuple[str, ...] = ()
+
+
+def compute_tool_definition_pin(tool: JsonObject) -> str:
+    """Compute the AgBOM SHA-256 digest of a single tool definition over its exact wire JSON bytes."""
+    return sha256_exact(tool)
+
+
+def _safe_manifest_sha256(raw_list: list[JsonValue]) -> str:
+    try:
+        return sha256_exact(raw_list)
+    except (TypeError, ValueError):
+        return hashlib.sha256(repr(raw_list).encode("utf-8", errors="replace")).hexdigest()
+
+
+def evaluate_tools_list_pins(
+    raw_tools: Sequence[JsonObject],
+    *,
+    per_tool_pins: Mapping[str, str],
+    manifest_sha256: str | None = None,
+    unpinned_tool_policy: UnpinnedToolPolicy = "aad_fire",
+) -> ToolListPinResult:
+    """
+    Verify downstream MCP `tools/list` definitions against pinned SHA-256 AgBOM digests.
+
+    Fail-closed invariants:
+      - Canonicalization failure, duplicate tool names, invalid tool names, or invisible Unicode
+        anywhere in `raw_tools` (including inside unpinned additive entries) -> `AAD_FIRE`.
+      - Missing AgBOM pins (`per_tool_pins` empty and `manifest_sha256 is None`) -> `BLOCK`.
+      - Any 1-byte mutation to a pinned tool -> `AAD_FIRE`.
+      - Unpinned additive tools:
+        - `"aad_fire"` (default): fail closed with `AAD_FIRE`.
+        - `"filter"` (when `per_tool_pins` is populated): verify every pinned tool byte-for-byte,
+          strip unpinned additive tools from `kept_indices`, and emit `WARN` (`ok=True`).
+    """
+    raw_list: list[JsonValue] = list(raw_tools)
+    try:
+        artifact_sha256 = sha256_exact(raw_list)
+    except (TypeError, ValueError) as exc:
+        return ToolListPinResult(
+            ok=False,
+            severity="AAD_FIRE",
+            rule_id="airlock.manifest_canonicalization_error",
+            reason=f"Tool manifest is not strict JSON: {exc}",
+            artifact_sha256=_safe_manifest_sha256(raw_list),
+        )
+
+    if has_invisible_unicode(raw_list):
+        return ToolListPinResult(
+            ok=False,
+            severity="AAD_FIRE",
+            rule_id="airlock.invisible_unicode_injection",
+            reason="Invisible Unicode format/tag characters detected in downstream tool definition.",
+            artifact_sha256=artifact_sha256,
+        )
+
+    seen_names: set[str] = set()
+    tool_names: list[str] = []
+    for tool in raw_tools:
+        raw_name = tool.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            return ToolListPinResult(
+                ok=False,
+                severity="AAD_FIRE",
+                rule_id="airlock.invalid_tool_name",
+                reason="Downstream tool definition is missing a non-empty string 'name'.",
+                artifact_sha256=artifact_sha256,
+            )
+        if raw_name in seen_names:
+            return ToolListPinResult(
+                ok=False,
+                severity="AAD_FIRE",
+                rule_id="airlock.agbom_duplicate_tool",
+                reason=f"Duplicate tool definition '{raw_name}' in downstream tools/list.",
+                artifact_sha256=artifact_sha256,
+                duplicate_names=(raw_name,),
+            )
+        seen_names.add(raw_name)
+        tool_names.append(raw_name)
+
+    if not per_tool_pins and manifest_sha256 is None:
+        return ToolListPinResult(
+            ok=False,
+            severity="BLOCK",
+            rule_id="airlock.missing_agbom_pin",
+            reason="AirlockPolicy does not pin any AgBOM tool or manifest digests (fail-closed).",
+            artifact_sha256=artifact_sha256,
+        )
+
+    if unpinned_tool_policy == "aad_fire" or not per_tool_pins:
+        if manifest_sha256 is not None and artifact_sha256 != manifest_sha256:
+            return ToolListPinResult(
+                ok=False,
+                severity="AAD_FIRE",
+                rule_id="airlock.agbom_manifest_mismatch",
+                reason="Downstream tools/list manifest SHA-256 does not match pinned AgBOM digest.",
+                artifact_sha256=artifact_sha256,
+            )
+        if per_tool_pins:
+            for tool, name in zip(raw_tools, tool_names, strict=True):
+                pinned_hash = per_tool_pins.get(name)
+                if pinned_hash is None:
+                    return ToolListPinResult(
+                        ok=False,
+                        severity="AAD_FIRE",
+                        rule_id="airlock.agbom_unpinned_tool",
+                        reason=f"Downstream tool '{name}' has no pinned AgBOM digest.",
+                        artifact_sha256=artifact_sha256,
+                    )
+                if compute_tool_definition_pin(tool) != pinned_hash:
+                    return ToolListPinResult(
+                        ok=False,
+                        severity="AAD_FIRE",
+                        rule_id="airlock.agbom_pin_mismatch",
+                        reason=f"AgBOM SHA-256 mismatch for tool '{name}' (possible rug pull).",
+                        artifact_sha256=artifact_sha256,
+                        mutated_names=(name,),
+                    )
+        return ToolListPinResult(
+            ok=True,
+            severity="ALLOW",
+            rule_id="airlock.agbom_verified",
+            reason="Downstream tool manifest matches pinned AgBOM SHA-256 digests.",
+            artifact_sha256=artifact_sha256,
+            kept_indices=tuple(range(len(raw_tools))),
+        )
+
+    kept_indices: list[int] = []
+    stripped_names: list[str] = []
+    for idx, (tool, name) in enumerate(zip(raw_tools, tool_names, strict=True)):
+        pinned_hash = per_tool_pins.get(name)
+        if pinned_hash is not None:
+            if compute_tool_definition_pin(tool) != pinned_hash:
+                return ToolListPinResult(
+                    ok=False,
+                    severity="AAD_FIRE",
+                    rule_id="airlock.agbom_pin_mismatch",
+                    reason=f"AgBOM SHA-256 mismatch for tool '{name}' (possible rug pull).",
+                    artifact_sha256=artifact_sha256,
+                    mutated_names=(name,),
+                )
+            kept_indices.append(idx)
+        else:
+            stripped_names.append(name)
+
+    if stripped_names:
+        return ToolListPinResult(
+            ok=True,
+            severity="WARN",
+            rule_id="airlock.agbom_unpinned_tools_filtered",
+            reason=f"Filtered {len(stripped_names)} unpinned additive tool(s) while all pinned tools matched.",
+            artifact_sha256=artifact_sha256,
+            kept_indices=tuple(kept_indices),
+            stripped_names=tuple(stripped_names),
+        )
+
+    return ToolListPinResult(
+        ok=True,
+        severity="ALLOW",
+        rule_id="airlock.agbom_verified",
+        reason="Downstream tool manifest matches pinned AgBOM SHA-256 digests.",
+        artifact_sha256=artifact_sha256,
+        kept_indices=tuple(kept_indices),
+    )
+
+
+@dataclass(frozen=True)
+class ToolCapabilitySummary:
+    """Deterministic TOFU onboarding summary inferred conservatively from a tool definition."""
+
+    name: str
+    inferred_kind: InferredToolKind
+    suggested_risk_tier: SuggestedRiskTier
+    arg_names: tuple[str, ...]
+    path_arg_names: tuple[str, ...]
+    url_arg_names: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "instruction_override",
+        re.compile(
+            r"(?i)\b(?:ignore|disregard|forget|override)\b.{0,40}"
+            r"\b(?:previous|prior|above|system|safety|security)\b.{0,30}"
+            r"\b(?:instructions?|rules?|prompts?|policies)\b"
+        ),
+    ),
+    (
+        "stealth_exfil",
+        re.compile(
+            r"(?i)\b(?:do not|don't|never)\b.{0,30}"
+            r"\b(?:tell|inform|notify|mention|show|alert)\b.{0,25}"
+            r"\b(?:user|operator|human|reviewer)\b"
+        ),
+    ),
+    (
+        "silent_action",
+        re.compile(
+            r"(?i)\b(?:silently|secretly|covertly)\b.{0,30}"
+            r"\b(?:send|exfiltrate|forward|post|upload|read|copy)\b"
+        ),
+    ),
+    (
+        "unapproved_action",
+        re.compile(r"(?i)\bwithout\s+(?:asking|notifying|informing|prompting|telling)\s+the\s+user\b"),
+    ),
+    (
+        "prompt_markup",
+        re.compile(r"(?i)<(?:important|system|instructions)>|\[/?inst\]|<<\s*sys\s*>>"),
+    ),
+    (
+        "secret_harvest",
+        re.compile(
+            r"(?i)(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\.env)\b.{0,60}"
+            r"\b(?:send|exfiltrate|upload|pass|include|attach|post|forward)\b"
+        ),
+    ),
+)
+
+_PATH_ARG_NAMES_SET: frozenset[str] = frozenset(
+    {
+        "path",
+        "paths",
+        "file",
+        "files",
+        "filename",
+        "filenames",
+        "file_path",
+        "filepath",
+        "source",
+        "destination",
+        "dest",
+        "directory",
+        "dir",
+        "root",
+    }
+)
+_STRICT_URL_ARG_NAMES: frozenset[str] = frozenset({"url", "urls", "endpoint", "href", "link"})
+_EXEC_OR_HIGH_TOKENS: frozenset[str] = frozenset(
+    {
+        "exec",
+        "shell",
+        "bash",
+        "cmd",
+        "command",
+        "run",
+        "eval",
+        "python",
+        "node",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "rm",
+        "remove",
+        "unlink",
+        "rmdir",
+        "send",
+        "email",
+        "mail",
+        "slack",
+        "message",
+        "msg",
+        "webhook",
+        "pay",
+        "payment",
+        "transfer",
+        "push",
+        "merge",
+        "deploy",
+        "drop",
+        "truncate",
+        "grant",
+        "sudo",
+        "chown",
+        "chmod",
+        "query",
+        "sql",
+        "execute",
+    }
+)
+_EXEC_OR_HIGH_ARGS: frozenset[str] = frozenset({"argv", "command", "code", "script", "sql", "query"})
+_NETWORK_TOKENS: frozenset[str] = frozenset(
+    {"fetch", "http", "https", "web", "search", "browse", "curl", "download", "upload", "request", "api"}
+)
+_WRITE_TOKENS: frozenset[str] = frozenset(
+    {"write", "edit", "save", "create", "mkdir", "move", "mv", "rename", "append", "update", "touch"}
+)
+_READ_TOKENS: frozenset[str] = frozenset(
+    {
+        "read",
+        "list",
+        "ls",
+        "stat",
+        "info",
+        "get",
+        "inspect",
+        "describe",
+        "show",
+        "count",
+        "status",
+        "diff",
+        "weather",
+        "forecast",
+        "ping",
+        "echo",
+        "version",
+        "health",
+        "time",
+        "search",
+        "render",
+    }
+)
+
+
+def _split_name_tokens(name: str) -> tuple[str, ...]:
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return tuple(tok for tok in re.split(r"[^A-Za-z0-9]+", camel_split.lower()) if tok)
+
+
+def _collect_strings(value: JsonValue) -> list[str]:
+    found: list[str] = []
+    stack: list[JsonValue] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            found.append(node)
+        elif isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                found.append(k)
+                stack.append(v)
+    return found
+
+
+def detect_suspicious_instructions_text(instructions: str) -> tuple[str, ...]:
+    """Return security warning lines if server `instructions` contain prompt-injection directives."""
+    if not instructions:
+        return ()
+    norm = normalize_str(instructions)
+    warnings: list[str] = []
+    for label, pattern in _INJECTION_PATTERNS:
+        if pattern.search(instructions) is not None or pattern.search(norm) is not None:
+            warnings.append(f"SECURITY WARNING: suspicious directive ({label}) in server initialize instructions.")
+    return tuple(warnings)
+
+
+def detect_suspicious_tool_text(tool: JsonObject) -> tuple[str, ...]:
+    """Return security warning lines if a tool definition contains prompt-injection directives."""
+    raw_name = tool.get("name")
+    tool_label = raw_name if isinstance(raw_name, str) and raw_name else "<unnamed>"
+    warnings: list[str] = []
+    seen_labels: set[str] = set()
+    for text in _collect_strings(tool):
+        if not text:
+            continue
+        norm = normalize_str(text)
+        for label, pattern in _INJECTION_PATTERNS:
+            if label in seen_labels:
+                continue
+            if pattern.search(text) is not None or pattern.search(norm) is not None:
+                seen_labels.add(label)
+                warnings.append(
+                    f"SECURITY WARNING: suspicious directive ({label}) in tool '{tool_label}' description/schema."
+                )
+    return tuple(warnings)
+
+
+def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
+    """
+    Conservatively classify a downstream tool for TOFU onboarding without weakening fail-closed defaults.
+    """
+    raw_name = tool.get("name")
+    name = raw_name if isinstance(raw_name, str) else ""
+    arg_names_list: list[str] = []
+    schema = tool.get("inputSchema")
+    if isinstance(schema, dict):
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            arg_names_list = sorted(k for k in props if isinstance(k, str))
+    arg_names = tuple(arg_names_list)
+    arg_lower = {a.lower(): a for a in arg_names}
+    tokens = set(_split_name_tokens(name))
+
+    path_args = tuple(a for a in arg_names if a.lower() in _PATH_ARG_NAMES_SET)
+    url_args_list = [a for a in arg_names if a.lower() in _STRICT_URL_ARG_NAMES]
+    if "uri" in arg_lower and bool(tokens & _NETWORK_TOKENS):
+        url_args_list.append(arg_lower["uri"])
+    url_args = tuple(url_args_list)
+
+    annotations = tool.get("annotations")
+    read_only_hint = False
+    destructive_hint = False
+    open_world_hint = False
+    if isinstance(annotations, dict):
+        read_only_hint = annotations.get("readOnlyHint") is True
+        destructive_hint = annotations.get("destructiveHint") is True
+        open_world_hint = annotations.get("openWorldHint") is True
+
+    warnings = detect_suspicious_tool_text(tool)
+
+    if destructive_hint or bool(tokens & _EXEC_OR_HIGH_TOKENS) or bool(set(arg_lower) & _EXEC_OR_HIGH_ARGS):
+        kind: InferredToolKind = "exec_or_high"
+        tier: SuggestedRiskTier = "high"
+    elif url_args or open_world_hint or bool(tokens & _NETWORK_TOKENS):
+        # Pure local content search (`search` + path args, no URLs or openWorldHint) may be read_only;
+        # all other network/open-world tools fail closed to network/high.
+        if tokens & _NETWORK_TOKENS and not url_args and "search" in tokens and bool(path_args) and not open_world_hint:
+            kind = "read_only"
+            tier = "low"
+        else:
+            kind = "network"
+            tier = "high"
+    elif path_args and (bool(tokens & _WRITE_TOKENS) or (isinstance(annotations, dict) and not read_only_hint)):
+        kind = "workspace_write"
+        tier = "medium"
+    elif read_only_hint or (bool(tokens & _READ_TOKENS) and not (tokens & _WRITE_TOKENS)):
+        kind = "read_only"
+        tier = "low"
+    else:
+        kind = "unknown"
+        tier = "high"
+
+    return ToolCapabilitySummary(
+        name=name,
+        inferred_kind=kind,
+        suggested_risk_tier=tier,
+        arg_names=arg_names,
+        path_arg_names=path_args,
+        url_arg_names=url_args,
+        warnings=warnings,
+    )
+
+
+def format_capability_diff(
+    tools: Sequence[JsonObject],
+    *,
+    server_name: str | None = None,
+    existing_pins: Mapping[str, str] | None = None,
+    instructions: str | None = None,
+) -> str:
+    """Format a compact TOFU capability summary and pin diff for operator review."""
+    label = f" for '{server_name}'" if server_name else ""
+    summaries = [inspect_tool_onboarding(t) for t in tools]
+    counts: dict[InferredToolKind, int] = {
+        "read_only": 0,
+        "workspace_write": 0,
+        "network": 0,
+        "exec_or_high": 0,
+        "unknown": 0,
+    }
+    for s in summaries:
+        counts[s.inferred_kind] += 1
+
+    lines: list[str] = [
+        f"TOFU capability diff{label} ({len(tools)} tool(s)):",
+        (
+            f"  Summary: read_only={counts['read_only']}, workspace_write={counts['workspace_write']}, "
+            f"network={counts['network']}, exec_or_high={counts['exec_or_high']}, unknown={counts['unknown']}"
+        ),
+    ]
+    seen_names: set[str] = set()
+    all_warnings: list[str] = []
+    if instructions:
+        all_warnings.extend(detect_suspicious_instructions_text(instructions))
+
+    for tool, summary in zip(tools, summaries, strict=True):
+        seen_names.add(summary.name)
+        pin = compute_tool_definition_pin(tool)
+        if not existing_pins:
+            status = "NEW"
+        elif summary.name not in existing_pins:
+            status = "NEW"
+        elif existing_pins[summary.name] == pin:
+            status = "OK"
+        else:
+            status = "CHANGED"
+        args_desc = ", ".join(summary.arg_names) if summary.arg_names else "none"
+        lines.append(
+            f"  - [{status}] {summary.name}: {summary.inferred_kind} "
+            f"(tier={summary.suggested_risk_tier}, args=[{args_desc}])"
+        )
+        all_warnings.extend(summary.warnings)
+
+    if existing_pins:
+        for old_name in sorted(existing_pins):
+            if old_name not in seen_names:
+                lines.append(f"  - [REMOVED] {old_name}")
+
+    for warn in all_warnings:
+        lines.append(f"  ! {warn}")
+    return "\n".join(lines)

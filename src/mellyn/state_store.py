@@ -13,13 +13,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.egress.guards import SQLITE_FILE_SUFFIXES, OwnedFile
-from mellyn.models import ApprovalGrant, TaintSource
+from mellyn.models import (
+    ApprovalGrant,
+    TaintLevel,
+    TaintSource,
+    canonical_json_value,
+    max_taint_level,
+)
 
-STATE_SCHEMA_VERSION = 1
+STATE_SCHEMA_VERSION = 2
 _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
-_REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
+_V1_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
     "schema_meta": frozenset({"key", "value"}),
     "sessions": frozenset({"session_id", "created_at_us", "last_seen_at_us", "tainted", "taint_count"}),
     "session_taints": frozenset({"id", "session_id", "source_type", "origin", "recorded_at_us", "formatted_entry"}),
@@ -39,6 +46,30 @@ _REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
     ),
 }
 
+_REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
+    "schema_meta": frozenset({"key", "value"}),
+    "sessions": frozenset({"session_id", "created_at_us", "last_seen_at_us", "tainted", "taint_count", "taint_level"}),
+    "session_taints": frozenset(
+        {"id", "session_id", "source_type", "origin", "recorded_at_us", "formatted_entry", "provenance"}
+    ),
+    "grants": frozenset(
+        {
+            "grant_id",
+            "session_id",
+            "tool_name",
+            "mcp_server",
+            "mcp_method",
+            "arguments_json",
+            "approved_by",
+            "expires_at_us",
+            "max_uses",
+            "uses",
+            "scope_path_globs_json",
+            "max_taint_level",
+        }
+    ),
+}
+
 _SQL_CREATE_SCHEMA_META = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -52,7 +83,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at_us INTEGER NOT NULL,
     last_seen_at_us INTEGER NOT NULL,
     tainted INTEGER NOT NULL CHECK (tainted IN (0, 1)),
-    taint_count INTEGER NOT NULL CHECK (taint_count >= 0)
+    taint_count INTEGER NOT NULL CHECK (taint_count >= 0),
+    taint_level TEXT NOT NULL DEFAULT 'clean' CHECK (taint_level IN ('clean', 'workspace', 'external'))
 )
 """
 
@@ -63,7 +95,8 @@ CREATE TABLE IF NOT EXISTS session_taints (
     source_type TEXT NOT NULL,
     origin TEXT NOT NULL,
     recorded_at_us INTEGER NOT NULL,
-    formatted_entry TEXT NOT NULL
+    formatted_entry TEXT NOT NULL,
+    provenance TEXT NOT NULL DEFAULT 'external' CHECK (provenance IN ('workspace', 'external'))
 )
 """
 
@@ -83,7 +116,9 @@ CREATE TABLE IF NOT EXISTS grants (
     approved_by TEXT NOT NULL,
     expires_at_us INTEGER NOT NULL,
     max_uses INTEGER NOT NULL CHECK (max_uses >= 1),
-    uses INTEGER NOT NULL CHECK (uses >= 0 AND uses <= max_uses)
+    uses INTEGER NOT NULL CHECK (uses >= 0 AND uses <= max_uses),
+    scope_path_globs_json TEXT,
+    max_taint_level TEXT CHECK (max_taint_level IS NULL OR max_taint_level IN ('clean', 'workspace', 'external'))
 )
 """
 
@@ -137,6 +172,7 @@ class SessionSnapshot:
     taint_count: int
     taint_sample: tuple[TaintSource, ...]
     taint_entries: tuple[str, ...]
+    taint_level: TaintLevel = TaintLevel.CLEAN
 
 
 def _dt_to_us(value: datetime) -> int:
@@ -237,6 +273,7 @@ class _InMemorySessionRecord:
     taint_count: int = 0
     taint_sample: deque[TaintSource] = field(default_factory=deque)
     taint_entries: deque[str] = field(default_factory=deque)
+    taint_level: TaintLevel = TaintLevel.CLEAN
 
 
 class InMemoryStateStore:
@@ -278,6 +315,7 @@ class InMemoryStateStore:
             taint_count=state.taint_count,
             taint_sample=tuple(state.taint_sample),
             taint_entries=tuple(state.taint_entries),
+            taint_level=state.taint_level,
         )
 
     def create_session(
@@ -345,6 +383,7 @@ class InMemoryStateStore:
                 state.taint_entries = deque(state.taint_entries, maxlen=max_taint_sample)
             state.last_seen_at = now
             state.tainted = True
+            state.taint_level = max_taint_level(state.taint_level, source.provenance)
             state.taint_count += 1
             state.taint_sample.append(source)
             state.taint_entries.append(formatted_entry)
@@ -597,15 +636,43 @@ class SqliteStateStore:
             )
 
         version_row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", ("schema_version",)).fetchone()
-        if version_row is None or version_row[0] != str(STATE_SCHEMA_VERSION):
-            found = None if version_row is None else version_row[0]
-            raise StateStoreError(f"Unsupported state schema_version {found!r}; expected '{STATE_SCHEMA_VERSION}'.")
+        if version_row is None:
+            raise StateStoreError(f"Unsupported state schema_version None; expected '{STATE_SCHEMA_VERSION}'.")
+        found_version = version_row[0]
+        if found_version == "1":
+            self._verify_table_columns(conn, expected_columns=_V1_SCHEMA_COLUMNS)
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN taint_level TEXT NOT NULL DEFAULT 'clean' "
+                "CHECK (taint_level IN ('clean', 'workspace', 'external'))"
+            )
+            conn.execute("UPDATE sessions SET taint_level = CASE WHEN tainted = 1 THEN 'external' ELSE 'clean' END")
+            conn.execute(
+                "ALTER TABLE session_taints ADD COLUMN provenance TEXT NOT NULL DEFAULT 'external' "
+                "CHECK (provenance IN ('workspace', 'external'))"
+            )
+            conn.execute("ALTER TABLE grants ADD COLUMN scope_path_globs_json TEXT")
+            conn.execute(
+                "ALTER TABLE grants ADD COLUMN max_taint_level TEXT "
+                "CHECK (max_taint_level IS NULL OR max_taint_level IN ('clean', 'workspace', 'external'))"
+            )
+            conn.execute(
+                "UPDATE schema_meta SET value = ? WHERE key = ?",
+                (str(STATE_SCHEMA_VERSION), "schema_version"),
+            )
+        elif found_version != str(STATE_SCHEMA_VERSION):
+            raise StateStoreError(
+                f"Unsupported state schema_version {found_version!r}; expected '{STATE_SCHEMA_VERSION}'."
+            )
 
         self._verify_table_columns(conn)
         conn.execute("COMMIT")
 
     @staticmethod
-    def _verify_table_columns(conn: sqlite3.Connection) -> None:
+    def _verify_table_columns(
+        conn: sqlite3.Connection,
+        *,
+        expected_columns: dict[str, frozenset[str]] = _REQUIRED_SCHEMA_COLUMNS,
+    ) -> None:
         pragma_queries = (
             ("schema_meta", "PRAGMA table_info(schema_meta)"),
             ("sessions", "PRAGMA table_info(sessions)"),
@@ -614,7 +681,7 @@ class SqliteStateStore:
         )
         for table_name, pragma_sql in pragma_queries:
             cols = {row[1] for row in conn.execute(pragma_sql).fetchall()}
-            expected = _REQUIRED_SCHEMA_COLUMNS[table_name]
+            expected = expected_columns[table_name]
             if not expected <= cols:
                 missing = sorted(expected - cols)
                 raise StateStoreError(f"State table '{table_name}' is missing required columns: {missing}")
@@ -658,17 +725,26 @@ class SqliteStateStore:
     @staticmethod
     def _load_snapshot_conn(conn: sqlite3.Connection, session_id: str) -> SessionSnapshot | None:
         row = conn.execute(
-            "SELECT created_at_us, last_seen_at_us, tainted, taint_count FROM sessions WHERE session_id = ?",
+            "SELECT created_at_us, last_seen_at_us, tainted, taint_count, taint_level "
+            "FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
             return None
         taint_rows = conn.execute(
-            "SELECT source_type, origin, recorded_at_us, formatted_entry "
+            "SELECT source_type, origin, recorded_at_us, formatted_entry, provenance "
             "FROM session_taints WHERE session_id = ? ORDER BY id ASC",
             (session_id,),
         ).fetchall()
-        sample = tuple(TaintSource(source_type=r[0], origin=r[1], recorded_at=_us_to_dt(r[2])) for r in taint_rows)
+        sample = tuple(
+            TaintSource(
+                source_type=r[0],
+                origin=r[1],
+                recorded_at=_us_to_dt(r[2]),
+                provenance=TaintLevel(str(r[4])),
+            )
+            for r in taint_rows
+        )
         entries = tuple(r[3] for r in taint_rows)
         return SessionSnapshot(
             session_id=session_id,
@@ -678,6 +754,7 @@ class SqliteStateStore:
             taint_count=int(row[3]),
             taint_sample=sample,
             taint_entries=entries,
+            taint_level=TaintLevel(str(row[4])),
         )
 
     def create_session(
@@ -697,8 +774,9 @@ class SqliteStateStore:
                 if active >= max_sessions:
                     raise SessionLimitError(f"Session limit ({max_sessions}) reached; try again later.")
                 conn.execute(
-                    "INSERT INTO sessions (session_id, created_at_us, last_seen_at_us, tainted, taint_count) "
-                    "VALUES (?, ?, ?, 0, 0)",
+                    "INSERT INTO sessions "
+                    "(session_id, created_at_us, last_seen_at_us, tainted, taint_count, taint_level) "
+                    "VALUES (?, ?, ?, 0, 0, 'clean')",
                     (session_id, now_us, now_us),
                 )
             self._cached_session_count = active + 1
@@ -756,22 +834,32 @@ class SqliteStateStore:
         with self._lock:
             with self._write_tx() as conn:
                 pruned = self._prune_sessions_conn(conn, now, session_ttl_seconds)
-                exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
-                if exists is None:
+                existing_row = conn.execute(
+                    "SELECT taint_level FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if existing_row is None:
                     if not missing_ok:
                         raise KeyError(f"Unknown session '{session_id}'.")
                     result: tuple[int, tuple[str, ...]] | None = None
                 else:
+                    next_level = max_taint_level(TaintLevel(str(existing_row[0])), source.provenance)
                     conn.execute(
                         "INSERT INTO session_taints "
-                        "(session_id, source_type, origin, recorded_at_us, formatted_entry) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (session_id, source.source_type, source.origin, recorded_us, formatted_entry),
+                        "(session_id, source_type, origin, recorded_at_us, formatted_entry, provenance) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            session_id,
+                            source.source_type,
+                            source.origin,
+                            recorded_us,
+                            formatted_entry,
+                            source.provenance.value,
+                        ),
                     )
                     conn.execute(
-                        "UPDATE sessions SET last_seen_at_us = ?, tainted = 1, taint_count = taint_count + 1 "
-                        "WHERE session_id = ?",
-                        (now_us, session_id),
+                        "UPDATE sessions SET last_seen_at_us = ?, tainted = 1, "
+                        "taint_count = taint_count + 1, taint_level = ? WHERE session_id = ?",
+                        (now_us, next_level.value, session_id),
                     )
                     conn.execute(
                         "DELETE FROM session_taints WHERE session_id = ? "
@@ -829,10 +917,17 @@ class SqliteStateStore:
                         "UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?",
                         (now_us, grant.session_id),
                     )
+                    scope_json = (
+                        canonical_json_value(list(grant.scope_path_globs))
+                        if grant.scope_path_globs is not None
+                        else None
+                    )
+                    max_level_str = grant.max_taint_level.value if grant.max_taint_level is not None else None
                     conn.execute(
                         "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                        "arguments_json, approved_by, expires_at_us, max_uses, uses) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        "arguments_json, approved_by, expires_at_us, max_uses, uses, "
+                        "scope_path_globs_json, max_taint_level) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
                         (
                             grant.grant_id,
                             grant.session_id,
@@ -843,13 +938,29 @@ class SqliteStateStore:
                             grant.approved_by,
                             _dt_to_us(grant.expires_at),
                             grant.max_uses,
+                            scope_json,
+                            max_level_str,
                         ),
                     )
             if pruned > 0:
                 self._cached_session_count = max(0, self._cached_session_count - pruned)
 
     @staticmethod
+    def _decode_scope_globs(raw_json: object) -> tuple[str, ...] | None:
+        if raw_json is None:
+            return None
+        try:
+            parsed = strict_json_loads(str(raw_json))
+        except (StrictJsonError, ValueError) as exc:
+            raise StateStoreError(f"Corrupt grant scope_path_globs_json: {exc}") from exc
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise StateStoreError("Corrupt grant scope_path_globs_json: expected list of strings.")
+        return tuple(parsed)
+
+    @staticmethod
     def _row_to_grant(row: tuple[Any, ...]) -> ApprovalGrant:
+        scope_globs = SqliteStateStore._decode_scope_globs(row[9])
+        max_level = None if row[10] is None else TaintLevel(str(row[10]))
         return ApprovalGrant(
             grant_id=str(row[0]),
             session_id=str(row[1]),
@@ -860,6 +971,8 @@ class SqliteStateStore:
             approved_by=str(row[6]),
             expires_at=_us_to_dt(int(row[7])),
             max_uses=int(row[8]),
+            scope_path_globs=scope_globs,
+            max_taint_level=max_level,
         )
 
     def list_usable_grants(self, session_id: str, *, now: datetime) -> list[ApprovalGrant]:
@@ -867,7 +980,7 @@ class SqliteStateStore:
         with self._lock, self._read_tx() as conn:
             rows = conn.execute(
                 "SELECT grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                "arguments_json, approved_by, expires_at_us, max_uses "
+                "arguments_json, approved_by, expires_at_us, max_uses, scope_path_globs_json, max_taint_level "
                 "FROM grants WHERE session_id = ? AND uses < max_uses AND expires_at_us > ? "
                 "ORDER BY rowid ASC",
                 (session_id, now_us),
@@ -904,10 +1017,15 @@ class SqliteStateStore:
             if conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (grant.session_id,)).fetchone() is None:
                 return False
             # consume_grant deleted it when the last use was spent: re-create it with exactly that one use back.
+            scope_json = (
+                canonical_json_value(list(grant.scope_path_globs)) if grant.scope_path_globs is not None else None
+            )
+            max_level_str = grant.max_taint_level.value if grant.max_taint_level is not None else None
             conn.execute(
                 "INSERT INTO grants (grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                "arguments_json, approved_by, expires_at_us, max_uses, uses) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "arguments_json, approved_by, expires_at_us, max_uses, uses, "
+                "scope_path_globs_json, max_taint_level) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     grant.grant_id,
                     grant.session_id,
@@ -919,6 +1037,8 @@ class SqliteStateStore:
                     expires_us,
                     grant.max_uses,
                     max(0, grant.max_uses - 1),
+                    scope_json,
+                    max_level_str,
                 ),
             )
             return True
@@ -927,7 +1047,7 @@ class SqliteStateStore:
         with self._lock, self._read_tx() as conn:
             rows = conn.execute(
                 "SELECT grant_id, session_id, tool_name, mcp_server, mcp_method, "
-                "arguments_json, approved_by, expires_at_us, max_uses "
+                "arguments_json, approved_by, expires_at_us, max_uses, scope_path_globs_json, max_taint_level "
                 "FROM grants ORDER BY rowid ASC"
             ).fetchall()
             return {grant.grant_id: grant for grant in (self._row_to_grant(row) for row in rows)}

@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from mellyn.approvals import PendingApprovals
 from mellyn.authorizer import Authorizer
+from mellyn.core.agbom import UnpinnedToolPolicy, evaluate_tools_list_pins
+from mellyn.core.normalize import JsonObject, as_json_object
 from mellyn.gateway_protocol import (
     _DOWNSTREAM_METHODS,
     FORWARDED_SERVER_NOTIFICATIONS,
@@ -315,28 +317,101 @@ class MCPGateway:
     def _fetch_tools_strict(self, server: Downstream) -> tuple[bool, list[dict[str, Any]], str]:
         return fetch_tools_strict(server)
 
-    def _verify_pinned_server(self, server_name: str, expected_hash: str) -> tuple[bool, list[dict[str, Any]], str]:
+    def _verify_pinned_server(
+        self, server_name: str
+    ) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], tuple[str, ...], str]:
         ok, listed, err = self._fetch_tools_strict(self.servers[server_name])
         if not ok:
-            return False, [], err
-        try:
-            actual_hash = compute_tools_hash(listed)
-        except (TypeError, ValueError):
-            return False, [], f"Downstream MCP server '{server_name}' tool definitions failed canonical hashing."
-        if actual_hash != expected_hash:
-            return (
-                False,
-                [],
-                f"Downstream MCP server '{server_name}' tool definitions do not match pinned SHA-256 hash.",
+            return False, [], [], (), err
+        cfg = self.authorizer.policy.config
+        per_tool = cfg.pinned_per_tool_hashes.get(server_name)
+        whole_hash = cfg.pinned_tool_hashes.get(server_name)
+
+        if per_tool:
+            try:
+                raw_objs: list[JsonObject] = [as_json_object(item) for item in listed]
+            except (TypeError, ValueError):
+                return (
+                    False,
+                    listed,
+                    [],
+                    (),
+                    f"Downstream MCP server '{server_name}' tool definitions failed canonical hashing.",
+                )
+            pin_mode: UnpinnedToolPolicy = "filter" if cfg.unpinned_tool_policy == "filter" else "aad_fire"
+            pin_res = evaluate_tools_list_pins(
+                raw_objs,
+                per_tool_pins=per_tool,
+                manifest_sha256=None,
+                unpinned_tool_policy=pin_mode,
             )
-        return True, listed, ""
+            if not pin_res.ok:
+                return (
+                    False,
+                    listed,
+                    [],
+                    (),
+                    f"Downstream MCP server '{server_name}' tool definitions do not match pinned SHA-256 hash.",
+                )
+            if pin_mode == "aad_fire" and whole_hash is not None:
+                try:
+                    actual_hash = compute_tools_hash(listed)
+                except (TypeError, ValueError):
+                    return (
+                        False,
+                        listed,
+                        [],
+                        (),
+                        f"Downstream MCP server '{server_name}' tool definitions failed canonical hashing.",
+                    )
+                if actual_hash != whole_hash:
+                    return (
+                        False,
+                        listed,
+                        [],
+                        (),
+                        f"Downstream MCP server '{server_name}' tool definitions do not match pinned SHA-256 hash.",
+                    )
+            kept = [listed[idx] for idx in pin_res.kept_indices]
+            return True, listed, kept, pin_res.stripped_names, ""
+
+        if whole_hash is not None:
+            try:
+                actual_hash = compute_tools_hash(listed)
+            except (TypeError, ValueError):
+                return (
+                    False,
+                    listed,
+                    [],
+                    (),
+                    f"Downstream MCP server '{server_name}' tool definitions failed canonical hashing.",
+                )
+            if actual_hash != whole_hash:
+                return (
+                    False,
+                    listed,
+                    [],
+                    (),
+                    f"Downstream MCP server '{server_name}' tool definitions do not match pinned SHA-256 hash.",
+                )
+        return True, listed, listed, (), ""
 
     def _tools_list(self, req_id: Any, _params: dict[str, Any]) -> dict[str, Any]:
         tools: list[dict[str, Any]] = []
-        pinned = self.authorizer.policy.config.pinned_tool_hashes
+        cfg = self.authorizer.policy.config
+        pinned_whole = cfg.pinned_tool_hashes
+        pinned_per_tool = cfg.pinned_per_tool_hashes
         for name, server in self.servers.items():
-            if name in pinned:
-                ok, listed, err = self._verify_pinned_server(name, pinned[name])
+            is_pinned = name in pinned_per_tool or name in pinned_whole
+            stripped_names: tuple[str, ...] = ()
+            if is_pinned:
+                ok, raw_listed, kept_listed, stripped_names, err = self._verify_pinned_server(name)
+                # Always inspect raw listing before reporting pin denial so canary/hidden-Unicode attacks
+                # inside additive or mutated tools still trigger scanner/AAD containment.
+                if raw_listed:
+                    listing_err = self._check_listing(req_id, server_name=name, listed=raw_listed, kind="tools/list")
+                    if listing_err is not None:
+                        return listing_err
                 if not ok:
                     return _jsonrpc_error(
                         req_id,
@@ -344,15 +419,28 @@ class MCPGateway:
                         err,
                         {"decision": Decision.DENY.value, "mcp_server": name},
                     )
+                listed = kept_listed
             else:
                 listed = [t for t in self._list_all(server, "tools/list", "tools") if _valid_name(t.get("name"))]
-            # Tool names and descriptions are server-written text the agent reads, so they are scanned like results.
-            listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="tools/list")
-            if listing_err is not None:
-                return listing_err
+                # Tool names and descriptions are server-written text the agent reads, so they are scanned like results.
+                listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="tools/list")
+                if listing_err is not None:
+                    return listing_err
+            if stripped_names:
+                self._record_containment(
+                    tool_name="tools/list",
+                    mcp_server=name,
+                    decision="filtered_unpinned_tools",
+                    reasons=(
+                        f"Stripped {len(stripped_names)} unpinned additive tool(s) from '{name}': "
+                        f"{', '.join(stripped_names)}.",
+                    ),
+                    payload={"stripped_tools": list(stripped_names)},
+                    policy_id="gateway.agbom_drift",
+                )
             for tool in listed:
                 tools.append({**tool, "name": f"{name}{TOOL_SEPARATOR}{tool['name']}"})
-            if listed and name not in pinned:
+            if listed and not is_pinned:
                 self._taint_from(name, "mcp_tool_descriptions")
         return _jsonrpc_result(req_id, {"tools": tools})
 
@@ -451,13 +539,18 @@ class MCPGateway:
             mcp_server=server_name,
             mcp_method="tools/call",
         )
-        pinned = self.authorizer.policy.config.pinned_tool_hashes
+        cfg = self.authorizer.policy.config
+        is_pinned = server_name in cfg.pinned_per_tool_hashes or server_name in cfg.pinned_tool_hashes
         pin_denial: str | None = None
-        if server_name in pinned:
-            ok, listed, err = self._verify_pinned_server(server_name, pinned[server_name])
+        if is_pinned:
+            ok, raw_listed, kept_listed, _stripped, err = self._verify_pinned_server(server_name)
+            if raw_listed:
+                listing_err = self._check_listing(req_id, server_name=server_name, listed=raw_listed, kind="tools/list")
+                if listing_err is not None:
+                    return listing_err
             if not ok:
                 pin_denial = err
-            elif all(t["name"] != tool_name for t in listed):
+            elif all(t["name"] != tool_name for t in kept_listed):
                 pin_denial = f"Tool '{tool_name}' is not present in pinned tool definitions for '{server_name}'."
 
         # Forward exactly what was authorized, rebuilt from validated fields.
