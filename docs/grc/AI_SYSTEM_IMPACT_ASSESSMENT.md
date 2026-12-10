@@ -1,4 +1,4 @@
-# Mellyn Security: AI System Impact Assessment (AIIA)
+# Mellyn Security: AI System Impact Assessment (AIIA) (Template)
 
 **Document ID:** `GRC-AIIA-2026-001`\
 **System Under Assessment:** Mellyn Security Core Runtime (`mellyn proxy`, `mellyn-airlock`, `Authorizer`, `mellyn-pin` / `mellyn pin`, `mellyn.core.scan`, `mellyn.core.audit`, optional `deploy/` Squid stack)\
@@ -59,7 +59,7 @@ Per `SECURITY.md` and `docs/THREAT_MODEL.md` (§4), the following accepted techn
 *   **Workstation Deployments Without Squid:** Local developer runs receive application-layer URL/domain validation only (no kernel network namespace or post-DNS private-IP rejection). *Compensating Control:* Mandate the `deploy/docker-compose.yml` Squid stack for sensitive repositories or production-adjacent data.
 *   **Downstream Check-Then-Use File TOCTOU:** Paths are validated before a separate downstream MCP tool opens them. *Compensating Control:* Run untrusted servers in isolated containers/sandboxes with least-privilege filesystem mounts (`MELLYN_REQUIRE_WORKSPACE_MOUNT=1`).
 *   **Approved Test/Build Execution:** Taint-safe rules permitting `pytest` or approved `HIGH`-risk commands (`make`, `npm run`) execute workspace code. *Compensating Control:* Approvers must review workspace writes before authorizing execution ([docs/grc/AI_AGENT_ACCEPTABLE_USE_POLICY.md](AI_AGENT_ACCEPTABLE_USE_POLICY.md)).
-*   **Detection Is a Tripwire, Not a Boundary (`SECURITY.md`):** Canary/secret matching covers known encodings; ciphers, compression, arbitrary non-NFKC homoglyphs, and cross-call splitting remain out of scope for tripwire matching. *Compensating Control:* Enforce least-privilege tool tiers, network egress allowlists, and ongoing adversarial evaluation in `mellyn-redteam`.
+*   **Detection Is a Tripwire, Not a Boundary (`SECURITY.md`):** Canary/secret matching covers known encodings; ciphers, compression, arbitrary non-NFKC homoglyphs, and cross-call splitting remain out of scope for tripwire matching. *Compensating Control:* Enforce least-privilege tool tiers, network egress allowlists, and ongoing adversarial evaluation in `RTAB` (Runtime Assurance Bench).
 *   **Self-Declared `approved_by` Label:** Possession of the `Role.APPROVER` key is cryptographically verified, while the `approved_by` label is self-reported until per-user SSO is integrated. *Compensating Control:* Issue per-approver credentials and restrict host/TTY access to the approval surface.
 
 ---

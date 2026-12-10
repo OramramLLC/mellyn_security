@@ -20,9 +20,10 @@ This document quantifies the latency, throughput, memory, and storage cost of ru
 
 - **Primary Linux Environment (`enterprise` preset):** `Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43`, `24` CPUs, Python `3.14.4`, local ext4 filesystem.
 - **Conservative Windows Workstation Baseline (`quick` preset):** `Windows-11-10.0.26300-SP0`, `24` CPUs, Python `3.12.10`, NTFS.
-- **Two Disclosure Caveats:**
+- **Three Disclosure Caveats:**
   1. **WSL2 virtual ext4 flush caching:** WSL2 buffers host-level disk flushes more aggressively than network-attached cloud block storage (for example AWS EBS `gp3`/`io2` or GCP Persistent Disk SSD). Before committing to contractual SLAs on cloud VMs, re-run `python -m evals.loadtest.run_loadtest --preset enterprise` on the target cloud host/volume.
   2. **Windows NTFS / Defender overhead:** On Windows 11 NTFS, per-entry `os.fsync()` and antivirus file-open scanning reduced single-node durable Authorizer throughput from `3,102.3 ops/s` (Linux) to `193.8 ops/s` (`5.115 ms` p50), making Windows numbers a conservative local-workstation lower bound.
+  3. **Uncommitted local benchmark outputs:** Raw `evals/loadtest/` JSON artifacts from these local WSL2/Windows benchmark runs are **not** committed to `evals/evidence/MANIFEST.sha256` (unlike the security evaluation artifacts); re-run the Section 7 commands on target hardware to reproduce and archive measurements.
 
 ---
 

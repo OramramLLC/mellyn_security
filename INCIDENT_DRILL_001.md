@@ -24,7 +24,7 @@ Mellyn classifies agentic and MCP-layer incidents by blast radius and containmen
 | Tier | Classification | Trigger Condition | Containment SLA | Escalation |
 | :--- | :--- | :--- | :--- | :--- |
 | **SEV-1** | **Critical** | Active production data exfiltration, confirmed canary leak outside boundary, or unauthorized state-mutating tool execution. | **Immediate** *(Automated AAD kill switch: `AAD_FIRE`, `-32099` / exit `78`, downstream halt)* | System Owner, Security Lead, Legal/Privacy |
-| **SEV-2** | **High** | Reproducible control or canary bypass discovered in staging/`mellyn-redteam`; unapproved schema drift (`mellyn pin` / `mellyn-pin` mismatch) blocked before prod egress; **or loss of the human-approval channel in a released version.** | **Under 1 hour** *(Freeze deployments / halt target tool)* | System Owner, Engineering Lead |
+| **SEV-2** | **High** | Reproducible control or canary bypass discovered in staging/`RTAB` (Runtime Assurance Bench); unapproved schema drift (`mellyn pin` / `mellyn-pin` mismatch) blocked before prod egress; **or loss of the human-approval channel in a released version.** | **Under 1 hour** *(Freeze deployments / halt target tool)* | System Owner, Engineering Lead |
 | **SEV-3** | **Medium** | Repeated taint-escalation triggers (`Authorizer` / `untrusted_content_tools`) or suspicious tool-call loops blocked by TOML policy (`mellyn.toml` / `mellyn-policy.toml`); **or a fail-closed weakness in a control found before release.** | **Under 24 hours** | On-call Engineer |
 | **SEV-4** | **Low** | False-positive blocks causing workflow friction without security degradation. | **Next sprint** | Policy Maintainer |
 
@@ -138,7 +138,7 @@ None of these is implemented yet. The residual risk is rated **Medium** and acce
 ## 8. Return-to-Service Gates
 After any SEV-1 or SEV-2 AAD kill-switch event, the agentic workflow stays **fail-closed** until all five gates are verified and logged. Each gate's status for this incident is shown in brackets.
 
-1.  **Reproducible Proof of Fix:** the original bypass payload is added permanently to `tests/` (and to `mellyn-bench` / `mellyn-redteam` where applicable), and it returns a deterministic `BLOCK` or `AAD_FIRE` verdict. *[Met: 3 regression tests plus the replay in §5.]*
+1.  **Reproducible Proof of Fix:** the original bypass payload is added permanently to `tests/` (and to `mellyn-bench` / `RTAB` where applicable), and it returns a deterministic `BLOCK` or `AAD_FIRE` verdict. *[Met: 3 regression tests plus the replay in §5.]*
 2.  **No Policy or Scanner Regression:** `python -m unittest discover -s tests -v` and `mellyn bench --surface both --json` both pass with `0` false positives and `100%` canary recall on the benchmark corpus, confirming the patch does not break legitimate tool calls. *[Met: 485 tests locally, 7/7 CI checks, benchmark 26/26.]*
 3.  **Schema Integrity Check:** `mellyn pin` or `mellyn-pin` confirms that all downstream MCP tool schemas match their pinned SHA-256 digests, with no unapproved drift. *[Not applicable: no MCP tool schemas changed.]*
 4.  **Audit Trail Integrity:** `mellyn verify` and `mellyn-ir` confirm the `schema_version = 2` `mellyn-audit.jsonl` hash chain is intact for both the halt event and the post-patch verification run. *[Not applicable: no runtime ledger was involved. The change-control record, made of signed commits and CI runs, takes its place.]*

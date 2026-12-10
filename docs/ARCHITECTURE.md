@@ -92,10 +92,16 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │   │   └── squid.conf
 │   ├── requirements.lock
 │   ├── requirements-ci-lint.lock
+│   ├── requirements-ci-mypy.lock
 │   └── requirements-ci-tests.lock
 ├── docs/
 │   ├── ARCHITECTURE.md
-│   └── THREAT_MODEL.md
+│   ├── EVALUATION_RESULTS.md
+│   ├── PERFORMANCE_AND_SIZING.md
+│   ├── THREAT_MODEL.md
+│   ├── VERIFICATION_ARCHITECTURE.md
+│   └── grc/
+├── evals/
 ├── examples/
 │   └── airlock_demo/
 │       ├── README.md
@@ -103,7 +109,8 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │       ├── run_demo.py
 │       └── sample_mcp_server.py
 ├── scripts/
-│   └── verify_container_stack.py
+│   ├── verify_container_stack.py
+│   └── verify_evidence_pack.py
 ├── src/
 │   └── mellyn/
 │       ├── __init__.py
@@ -133,6 +140,7 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │       ├── scanner.py
 │       ├── state_store.py
 │       ├── stdio_downstream.py
+│       ├── telemetry.py
 │       ├── unified_config.py
 │       ├── airlock/
 │       │   ├── __init__.py
@@ -152,7 +160,8 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 │       │   ├── scan_canary.py
 │       │   ├── scan_secrets.py
 │       │   ├── scan_text.py
-│       │   └── schemas.py
+│       │   ├── schemas.py
+│       │   └── strict_input.py
 │       ├── egress/
 │       │   ├── __init__.py
 │       │   ├── bench.py
@@ -188,5 +197,5 @@ Mellyn intentionally maintains two enforcement engines and two audit-writing ent
 ## 5. External Guardrails, Red-Team Harness & Archived Scope
 
 - **Guardrail & CI Pack (`OramramLLC/mellyn-guardrails`):** Supplies Gitleaks, Semgrep, OWASP AI rule parity checks, dependency verification, and reusable CI gate orchestration pinned to an immutable commit SHA in [.pre-commit-config.yaml](../.pre-commit-config.yaml) and [.github/workflows/ai-security-gate.yml](../.github/workflows/ai-security-gate.yml).
-- **Red-Team Evaluation (`mellyn-redteam`):** Adversarial harness and conformance reporting live in a sibling repository rather than the runtime package.
+- **Runtime Assurance Bench (`RTAB`, formerly `mellyn-redteam`):** Adversarial harness, runtime assurance benchmark, and conformance reporting live in a sibling repository rather than the runtime package.
 - **Parked Monolith Features:** Legacy web viewer and post-runtime enterprise components are documented under Section 7 of [docs/THREAT_MODEL.md](THREAT_MODEL.md) and preserved on `archive/v1-monolith-full`.

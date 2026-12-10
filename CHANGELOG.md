@@ -173,7 +173,7 @@ migrations* were accepted.
     `scan_canary`, `scan_secrets`; `audit_storage`, `audit_verify`; `safe_http`, `oauth_flows`; `gateway_protocol`,
     `gateway_router`, `stdio_downstream`; `airlock/framing`, `airlock/process`; plus `RESOURCE_READ_TOOL` in
     `models.py` to keep `gateway_protocol` a clean leaf), expanding `src/mellyn/` from `41` to `53` modules while
-    re-exporting public symbols so existing callers and `mellyn-redteam` pins remain unbroken.
+    re-exporting public symbols so existing callers and `RTAB` (Runtime Assurance Bench, formerly `mellyn-redteam`) pins remain unbroken.
 - **Gateway-only remote server hosts (`UnifiedConfig.gateway_egress_domains`, PRs #31, #39).**
   - *Why:* Adding a remote `streamable-http` MCP server's host or OAuth endpoints (such as `github.com`) to
     `policy.allowed_egress_domains` inadvertently permitted *every* agent tool to exfiltrate data to
@@ -375,7 +375,7 @@ migrations* were accepted.
     focused strictly on deterministic MCP wire and authorization enforcement.
   - **Red-team harness & OWASP/ATLAS conformance suite** (`examples/adversarial_eval/`, `examples/observe_redteam/`,
     `tests/conformance/`, `scripts/run_conformance_report.py`, and their tests) -> split out to standalone
-    `mellyn-redteam`, leaving `mellyn-bench` in core to regression-gate the unified scanner.
+    `RTAB` (Runtime Assurance Bench, formerly `mellyn-redteam`), leaving `mellyn-bench` in core to regression-gate the unified scanner.
 
 ## [1.0.0] - 2026-11-24
 
