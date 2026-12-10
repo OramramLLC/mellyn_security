@@ -27,12 +27,12 @@ from typing import Any, Literal
 
 from mellyn.core.agbom import (
     compute_tool_definition_pin,
-    detect_suspicious_tool_text,
+    detect_catalog_security_warnings,
     format_capability_diff,
     inspect_tool_onboarding,
 )
 from mellyn.core.audit_storage import is_link_or_junction as _is_link_or_junction
-from mellyn.core.normalize import as_json_object, has_invisible_unicode
+from mellyn.core.normalize import JsonObject, as_json_object, has_invisible_unicode
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import SERVER_NAME
 from mellyn.http_downstream import StreamableHttpDownstream
@@ -136,22 +136,34 @@ def _walk_unicode_anomalies(value: Any, *, tool_label: str, path: str, out: list
             _walk_unicode_anomalies(v, tool_label=tool_label, path=f"{path}.{key_str}", out=out)
 
 
-def _scan_tool_warnings(tools: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+def _scan_tool_warnings(
+    tools: Sequence[Mapping[str, Any]],
+    *,
+    instructions: Sequence[tuple[str, str]] = (),
+) -> tuple[str, ...]:
     warnings: list[str] = []
     seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            warnings.append(msg)
+
+    raw_objs: list[JsonObject] = []
     for idx, entry in enumerate(tools):
         tname = entry.get("name")
         label = tname if isinstance(tname, str) and tname else f"index_{idx}"
         local: list[str] = []
         _walk_unicode_anomalies(entry, tool_label=label, path="definition", out=local)
+        for msg in local:
+            _add(msg)
         try:
-            local.extend(detect_suspicious_tool_text(as_json_object(entry)))
+            raw_objs.append(as_json_object(entry))
         except (TypeError, ValueError):
             pass
-        for msg in local:
-            if msg not in seen:
-                seen.add(msg)
-                warnings.append(msg)
+
+    for msg in detect_catalog_security_warnings(raw_objs, instructions=instructions):
+        _add(msg)
     return tuple(warnings)
 
 
@@ -160,17 +172,25 @@ def _inspect_downstream_tools(
 ) -> tuple[tuple[dict[str, Any], ...], str, dict[str, str], tuple[str, ...]]:
     from mellyn.gateway_protocol import compute_tools_hash, fetch_tools_strict, initialize_downstream
 
+    init_instructions: list[str] = []
+    list_instructions: list[str] = []
     deadline = time.monotonic() + timeout_seconds
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise GatewayPinError(f"Timed out before initializing server '{name}'.")
         try:
-            initialize_downstream(server, timeout=remaining)
+            initialize_downstream(server, timeout=remaining, out_instructions=init_instructions)
         except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
             raise GatewayPinError(f"MCP initialize failed for '{name}': {exc}") from exc
 
-        ok, tools, err = fetch_tools_strict(server, deadline=deadline, label_prefix="Server", include_error_detail=True)
+        ok, tools, err = fetch_tools_strict(
+            server,
+            deadline=deadline,
+            label_prefix="Server",
+            include_error_detail=True,
+            out_instructions=list_instructions,
+        )
         if not ok:
             raise GatewayPinError(err)
     finally:
@@ -185,6 +205,13 @@ def _inspect_downstream_tools(
     except (TypeError, ValueError) as exc:
         raise GatewayPinError(f"Tool definitions from '{name}' could not be canonically hashed: {exc}") from exc
 
+    for instr_text in (*init_instructions, *list_instructions):
+        if has_invisible_unicode(instr_text):
+            raise GatewayPinError(
+                f"Server '{name}' instructions contain invisible Unicode format/tag characters "
+                "(potential pre-poisoned server); refusing to pin."
+            )
+
     invisible = invisible_unicode_tools(tools)
     if invisible:
         # A pinned server's tool descriptions are not tainted at runtime, so pinning hidden text would hand it to the
@@ -193,7 +220,11 @@ def _inspect_downstream_tools(
             f"Tool definition(s) {', '.join(invisible)} from '{name}' contain invisible Unicode format/tag characters "
             "(potential pre-poisoned server); refusing to pin."
         )
-    warnings = _scan_tool_warnings(tools)
+    labeled_instructions: list[tuple[str, str]] = [
+        *[("initialize instructions", s) for s in init_instructions],
+        *[("tools/list instructions", s) for s in list_instructions],
+    ]
+    warnings = _scan_tool_warnings(tools, instructions=labeled_instructions)
     return tuple(tools), tools_sha256, tool_pins, warnings
 
 

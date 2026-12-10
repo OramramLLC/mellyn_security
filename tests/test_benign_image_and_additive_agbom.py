@@ -274,6 +274,32 @@ class TestVerifiedBase64ImagesBucket1(unittest.TestCase):
         self.assertFalse(res_secret.clean)
         self.assertTrue(res_secret.secret_matched)
 
+    def test_corrupt_or_truncated_png_header_prefix_stays_blocked(self) -> None:
+        """Corrupt chunk length or missing IEND after PNG header/IHDR must not bypass entropy scanning."""
+        valid_ihdr_prefix = self.png_bytes[:33]  # 8-byte PNG signature + 25-byte valid IHDR chunk
+        high_ent_tail = _pseudo_random_bytes(32, label=b"corrupt-png-tail")
+        corrupt_b64 = base64.b64encode(valid_ihdr_prefix + high_ent_tail).decode("ascii")
+        corrupt_uri = f"data:image/png;base64,{corrupt_b64}"
+        # Also test a truncated chunk like fp-base64-image-data-uri-010 (IHDR + truncated trailing bytes, no IEND)
+        truncated_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIABQABNjN9GQAAAAlwSFlzAAAWJQ=="
+        truncated_uri = f"data:image/png;base64,{truncated_b64}"
+
+        cfg = ScannerConfig(
+            canary_tokens=(),
+            block_known_secrets=True,
+            detect_high_entropy=True,
+            entropy_threshold=4.0,
+            min_entropy_length=20,
+        )
+        for label, payload in (("corrupt_tail", corrupt_uri), ("truncated_no_iend", truncated_uri)):
+            with self.subTest(case=label):
+                fmt, meta = inspect_base64_image(payload)
+                self.assertIsNone(fmt)
+                self.assertEqual(meta, ())
+                res = scan_value({"image": payload}, cfg)
+                self.assertFalse(res.clean)
+                self.assertTrue(res.high_entropy_matched)
+
     @unittest.skipUnless(_HAS_PYDANTIC, "Requires pydantic installed in active venv.")
     def test_airlock_evaluators_allow_benign_images_and_block_smuggling(self) -> None:
         from mellyn.airlock.engine import compute_tool_pin, evaluate_tool_call, evaluate_tool_response

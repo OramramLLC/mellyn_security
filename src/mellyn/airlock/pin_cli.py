@@ -41,6 +41,7 @@ from mellyn.airlock.process import (
     spawn_contained_subprocess,
 )
 from mellyn.core.agbom import (
+    detect_catalog_security_warnings,
     detect_suspicious_instructions_text,
     detect_suspicious_tool_text,
     format_capability_diff,
@@ -200,6 +201,22 @@ async def inspect_mcp_server(
 
                 if not isinstance(list_resp.result, dict):
                     raise PinInspectionError("tools/list result must be a JSON object.")
+                raw_list_instr = list_resp.result.get("instructions")
+                if isinstance(raw_list_instr, str):
+                    if has_invisible_unicode(raw_list_instr):
+                        raise PinInspectionError(
+                            "Server tools/list instructions contain invisible Unicode format/tag characters "
+                            "(potential pre-poisoned server); refusing to pin."
+                        )
+                    if normalize_value(raw_list_instr) != raw_list_instr:
+                        norm_warn = "WARNING: Server tools/list instructions contain non-NFKC compatibility characters."
+                        if norm_warn not in warnings:
+                            warnings.append(norm_warn)
+                    for instr_warn in detect_suspicious_instructions_text(
+                        raw_list_instr, source="tools/list instructions"
+                    ):
+                        if instr_warn not in warnings:
+                            warnings.append(instr_warn)
                 raw_tools = list_resp.result.get("tools")
                 if not isinstance(raw_tools, list):
                     raise PinInspectionError("tools/list result must contain a 'tools' list.")
@@ -241,6 +258,10 @@ async def inspect_mcp_server(
                 cursor = next_cursor
             else:
                 raise PinInspectionError(f"Downstream server exceeded MAX_PIN_PAGES ({MAX_PIN_PAGES}).")
+
+        for cat_warn in detect_catalog_security_warnings([t.wire_dict() for t in tools]):
+            if cat_warn not in warnings:
+                warnings.append(cat_warn)
 
         pins = {tool.name: compute_tool_pin(tool) for tool in tools}
         manifest_sha = compute_manifest_pin(tools)

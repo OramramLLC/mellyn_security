@@ -7,13 +7,18 @@ Builds on `mellyn.gateway_protocol` without importing `mellyn.mcp_gateway`.
 from __future__ import annotations
 
 import sys
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from mellyn.approvals import PendingApprovals
 from mellyn.authorizer import Authorizer
-from mellyn.core.agbom import UnpinnedToolPolicy, evaluate_tools_list_pins
-from mellyn.core.normalize import JsonObject, as_json_object
+from mellyn.core.agbom import (
+    UnpinnedToolPolicy,
+    detect_catalog_security_warnings,
+    evaluate_tools_list_pins,
+)
+from mellyn.core.normalize import JsonObject, JsonValue, as_json_object, sha256_exact
 from mellyn.gateway_protocol import (
     _DOWNSTREAM_METHODS,
     FORWARDED_SERVER_NOTIFICATIONS,
@@ -49,6 +54,8 @@ from mellyn.models import (
     canonical_json,
 )
 from mellyn.scanner import ScannerConfig, ScanResult, invisible_unicode_tools, scan_value
+
+_MAX_CLEAN_LISTING_CACHE = 64
 
 
 class MCPGateway:
@@ -86,6 +93,7 @@ class MCPGateway:
         self._quarantined_servers: set[str] = set()
         self._aad_tripped = False
         self._resource_owner: dict[str, str | None] = {}  # uri -> server (None when two servers claim it)
+        self._clean_tool_listings: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     # ---- AAD & Scanner helpers -------------------------------------------------------------------
 
@@ -216,12 +224,59 @@ class MCPGateway:
             {"decision": Decision.DENY.value, "mcp_server": server_name},
         )
 
+    def _reject_poisoned_tools(
+        self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
+    ) -> dict[str, Any] | None:
+        """Block `tools/list` listings containing unnamed tools, homoglyphs, opaque media, or prompt injections."""
+        if kind != "tools/list" or not listed:
+            return None
+        cache_key: tuple[str, str] | None = None
+        try:
+            raw_objs: list[JsonObject] = [as_json_object(item) for item in listed]
+            raw_values: list[JsonValue] = list(raw_objs)
+            listing_digest = sha256_exact(raw_values)
+        except (TypeError, ValueError):
+            warnings: tuple[str, ...] = ("SECURITY WARNING: non-JSON tool definition entry in tools/list.",)
+        else:
+            cache_key = (server_name, listing_digest)
+            if cache_key in self._clean_tool_listings:
+                self._clean_tool_listings.move_to_end(cache_key)
+                return None
+            warnings = detect_catalog_security_warnings(raw_objs)
+        if not warnings:
+            if cache_key is not None:
+                self._clean_tool_listings[cache_key] = None
+                if len(self._clean_tool_listings) > _MAX_CLEAN_LISTING_CACHE:
+                    self._clean_tool_listings.popitem(last=False)
+            return None
+        observed = self.mode == "observe"
+        self._record_containment(
+            tool_name=kind,
+            mcp_server=server_name,
+            decision="observed_poisoned_listing" if observed else "blocked_listing",
+            reasons=(f"{kind} from '{server_name}' triggered {len(warnings)} tool-poisoning check(s).",),
+            payload={"warnings": list(warnings), "listed": listed},
+            policy_id="gateway.tool_poisoning",
+        )
+        if observed:
+            return None
+        return _jsonrpc_error(
+            req_id,
+            MELLYN_POLICY_DENIED,
+            f"Listing from '{server_name}' blocked: suspicious or poisoned tool definition detected.",
+            {"decision": Decision.DENY.value, "mcp_server": server_name},
+        )
+
     def _check_listing(
         self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
     ) -> dict[str, Any] | None:
-        return self._reject_hidden_text(
-            req_id, server_name=server_name, listed=listed, kind=kind
-        ) or self._apply_scanner(req_id, server_name=server_name, tool_name=kind, payload=listed, direction="response")
+        return (
+            self._reject_hidden_text(req_id, server_name=server_name, listed=listed, kind=kind)
+            or self._apply_scanner(
+                req_id, server_name=server_name, tool_name=kind, payload=listed, direction="response"
+            )
+            or self._reject_poisoned_tools(req_id, server_name=server_name, listed=listed, kind=kind)
+        )
 
     # ---- Taint helpers --------------------------------------------------------------------------
 
@@ -421,11 +476,12 @@ class MCPGateway:
                     )
                 listed = kept_listed
             else:
-                listed = [t for t in self._list_all(server, "tools/list", "tools") if _valid_name(t.get("name"))]
-                # Tool names and descriptions are server-written text the agent reads, so they are scanned like results.
-                listing_err = self._check_listing(req_id, server_name=name, listed=listed, kind="tools/list")
+                raw_listed = self._list_all(server, "tools/list", "tools")
+                # Server-authored names, schemas, and descriptions are agent-facing text; inspect before filtering.
+                listing_err = self._check_listing(req_id, server_name=name, listed=raw_listed, kind="tools/list")
                 if listing_err is not None:
                     return listing_err
+                listed = [t for t in raw_listed if _valid_name(t.get("name"))]
             if stripped_names:
                 self._record_containment(
                     tool_name="tools/list",
