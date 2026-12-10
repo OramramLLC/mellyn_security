@@ -15,8 +15,8 @@ from mellyn.approvals import PendingApprovals
 from mellyn.authorizer import Authorizer
 from mellyn.core.agbom import (
     UnpinnedToolPolicy,
-    detect_catalog_security_warnings,
     evaluate_tools_list_pins,
+    flag_poisoned_catalog_tools,
 )
 from mellyn.core.normalize import JsonObject, JsonValue, as_json_object, sha256_exact
 from mellyn.gateway_protocol import (
@@ -93,7 +93,9 @@ class MCPGateway:
         self._quarantined_servers: set[str] = set()
         self._aad_tripped = False
         self._resource_owner: dict[str, str | None] = {}  # uri -> server (None when two servers claim it)
-        self._clean_tool_listings: OrderedDict[tuple[str, str], None] = OrderedDict()
+        # (server, listing digest) -> names withheld by the poisoning heuristics (empty when the listing is clean).
+        self._tool_listing_flags: OrderedDict[tuple[str, str], frozenset[str]] = OrderedDict()
+        self._withheld_tools: dict[str, frozenset[str]] = {}
 
     # ---- AAD & Scanner helpers -------------------------------------------------------------------
 
@@ -224,59 +226,54 @@ class MCPGateway:
             {"decision": Decision.DENY.value, "mcp_server": server_name},
         )
 
-    def _reject_poisoned_tools(
-        self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
-    ) -> dict[str, Any] | None:
-        """Block `tools/list` listings containing unnamed tools, homoglyphs, opaque media, or prompt injections."""
-        if kind != "tools/list" or not listed:
-            return None
-        cache_key: tuple[str, str] | None = None
+    def _withhold_poisoned_tools(self, *, server_name: str, listed: list[dict[str, Any]]) -> frozenset[str]:
+        """
+        Names of tools in an unpinned server's `tools/list` that the poisoning heuristics flag (injection cues, opaque
+        media, homoglyph names or collisions). Only those tools are withheld, so a false positive costs one tool rather
+        than every server's listing. Pinned servers skip this: pinning is the operator's review of these definitions.
+        Each distinct flagged listing is recorded once, by tool name and digest rather than the raw catalog.
+        """
+        if not listed:
+            return frozenset()
         try:
             raw_objs: list[JsonObject] = [as_json_object(item) for item in listed]
             raw_values: list[JsonValue] = list(raw_objs)
             listing_digest = sha256_exact(raw_values)
         except (TypeError, ValueError):
-            warnings: tuple[str, ...] = ("SECURITY WARNING: non-JSON tool definition entry in tools/list.",)
-        else:
-            cache_key = (server_name, listing_digest)
-            if cache_key in self._clean_tool_listings:
-                self._clean_tool_listings.move_to_end(cache_key)
-                return None
-            warnings = detect_catalog_security_warnings(raw_objs)
-        if not warnings:
-            if cache_key is not None:
-                self._clean_tool_listings[cache_key] = None
-                if len(self._clean_tool_listings) > _MAX_CLEAN_LISTING_CACHE:
-                    self._clean_tool_listings.popitem(last=False)
-            return None
+            return frozenset(t["name"] for t in listed if isinstance(t.get("name"), str))
+        cache_key = (server_name, listing_digest)
+        cached = self._tool_listing_flags.get(cache_key)
+        if cached is not None:
+            self._tool_listing_flags.move_to_end(cache_key)
+            return frozenset() if self.mode == "observe" else cached
+        flags = flag_poisoned_catalog_tools(raw_objs)
+        names = frozenset(str(raw_objs[idx].get("name")) for idx in flags)
+        self._tool_listing_flags[cache_key] = names
+        if len(self._tool_listing_flags) > _MAX_CLEAN_LISTING_CACHE:
+            self._tool_listing_flags.popitem(last=False)
+        if not names:
+            return names
         observed = self.mode == "observe"
+        warnings = list(dict.fromkeys(w for warns in flags.values() for w in warns))
         self._record_containment(
-            tool_name=kind,
+            tool_name="tools/list",
             mcp_server=server_name,
-            decision="observed_poisoned_listing" if observed else "blocked_listing",
-            reasons=(f"{kind} from '{server_name}' triggered {len(warnings)} tool-poisoning check(s).",),
-            payload={"warnings": list(warnings), "listed": listed},
+            decision="observed_poisoned_listing" if observed else "withheld_poisoned_tools",
+            reasons=(
+                f"tools/list from '{server_name}' had {len(names)} tool(s) flagged by tool-poisoning checks: "
+                f"{', '.join(sorted(names))}.",
+            ),
+            payload={"withheld_tools": sorted(names), "warnings": warnings, "listing_sha256": listing_digest},
             policy_id="gateway.tool_poisoning",
         )
-        if observed:
-            return None
-        return _jsonrpc_error(
-            req_id,
-            MELLYN_POLICY_DENIED,
-            f"Listing from '{server_name}' blocked: suspicious or poisoned tool definition detected.",
-            {"decision": Decision.DENY.value, "mcp_server": server_name},
-        )
+        return frozenset() if observed else names
 
     def _check_listing(
         self, req_id: Any, *, server_name: str, listed: list[dict[str, Any]], kind: str
     ) -> dict[str, Any] | None:
-        return (
-            self._reject_hidden_text(req_id, server_name=server_name, listed=listed, kind=kind)
-            or self._apply_scanner(
-                req_id, server_name=server_name, tool_name=kind, payload=listed, direction="response"
-            )
-            or self._reject_poisoned_tools(req_id, server_name=server_name, listed=listed, kind=kind)
-        )
+        return self._reject_hidden_text(
+            req_id, server_name=server_name, listed=listed, kind=kind
+        ) or self._apply_scanner(req_id, server_name=server_name, tool_name=kind, payload=listed, direction="response")
 
     # ---- Taint helpers --------------------------------------------------------------------------
 
@@ -481,7 +478,9 @@ class MCPGateway:
                 listing_err = self._check_listing(req_id, server_name=name, listed=raw_listed, kind="tools/list")
                 if listing_err is not None:
                     return listing_err
-                listed = [t for t in raw_listed if _valid_name(t.get("name"))]
+                withheld = self._withhold_poisoned_tools(server_name=name, listed=raw_listed)
+                self._withheld_tools[name] = withheld
+                listed = [t for t in raw_listed if _valid_name(t.get("name")) and t.get("name") not in withheld]
             if stripped_names:
                 self._record_containment(
                     tool_name="tools/list",
@@ -608,6 +607,8 @@ class MCPGateway:
                 pin_denial = err
             elif all(t["name"] != tool_name for t in kept_listed):
                 pin_denial = f"Tool '{tool_name}' is not present in pinned tool definitions for '{server_name}'."
+        elif tool_name in self._withheld_tools.get(server_name, frozenset()):
+            pin_denial = f"Tool '{tool_name}' from '{server_name}' was withheld by tool-poisoning checks."
 
         # Forward exactly what was authorized, rebuilt from validated fields.
         return self._authorize_and_forward(

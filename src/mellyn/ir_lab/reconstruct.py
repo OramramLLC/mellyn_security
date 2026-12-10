@@ -241,6 +241,7 @@ _GATEWAY_DECISION_MAP: dict[str, tuple[Severity, bool, bool]] = {
     "tainted": ("INFO", True, False),
     "legacy_log_rotated": ("INFO", True, False),
     "v1_log_rotated": ("INFO", True, False),
+    "key_migration_rotated": ("WARN", True, False),
     "segment_rotated": ("INFO", True, False),
     "ledger_sealed": ("INFO", True, False),
     "ledger_recovery": ("WARN", True, False),
@@ -589,15 +590,13 @@ def render_markdown(report: IncidentReport) -> str:
             "checked against the supplied checkpoint"
             if v.end_proof == "checkpoint"
             else "checked against the supplied anchor"
-            if v.end_proof == "anchor"
-            else "proven by trailing signed shutdown seal"
         )
     else:
         chain_label = "VALID PREFIX, END UNPROVEN"
-        tail_note = (
-            "NOT checked / unproven at tail (supply --checkpoint, --anchor-seq/--anchor-hash, "
-            "or verify a signed sealed ledger)"
-        )
+        tail_note = "NOT checked / unproven at tail (supply --checkpoint or --anchor-seq/--anchor-hash)"
+        if v.sealed and v.signature_verified:
+            # A signed seal shows the last writing session closed cleanly, not that no later entries were cut off.
+            tail_note += "; last session sealed, which does not prove the tail"
     if v.signature_verified:
         sig_note = f"verified (`kid={v.key_id}`)"
     elif v.signed:

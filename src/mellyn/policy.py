@@ -738,10 +738,10 @@ class PolicyEngine:
             return TaintLevel.CLEAN
         if request.mcp_server in self.config.trusted_mcp_servers:
             return TaintLevel.CLEAN
+        # Only an operator's explicit `workspace_mcp_servers` listing lowers a server's output to WORKSPACE. A path-
+        # shaped capability says what a tool touches, not that its server (which writes the response text) or the
+        # files it reads (cloned repos, downloads) are trustworthy, so untrusted servers stay EXTERNAL.
         if request.mcp_server in self.config.workspace_mcp_servers:
-            return TaintLevel.WORKSPACE
-        cap = self.capability_for(request.tool_name, request.mcp_server)
-        if is_workspace_read_only_capability(cap) or is_workspace_write_only_capability(cap):
             return TaintLevel.WORKSPACE
         return TaintLevel.EXTERNAL
 

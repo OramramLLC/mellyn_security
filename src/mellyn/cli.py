@@ -415,11 +415,12 @@ def _verify_gateway_ledger_cli(argv: list[str]) -> int:
         )
     else:
         seg_suffix = f" across {result.segment_count} segments" if result.segment_count > 1 else ""
+        # A signed seal shows the last writing session closed cleanly, not that no later entries were cut off.
+        sealed_note = "; last session sealed, which does not prove the tail" if result.sealed else ""
         print(
             f"Gateway audit chain VALID PREFIX, END UNPROVEN ({result.entry_count} entries{seg_suffix}, "
-            f"last_seq={result.last_seq}, last_hash={result.last_hash}) — supply --checkpoint, "
-            "--anchor-seq/--anchor-hash, or verify a signed sealed ledger "
-            "(pass --allow-prefix to accept an unanchored prefix)"
+            f"last_seq={result.last_seq}, last_hash={result.last_hash}{sealed_note}) — supply --checkpoint "
+            "or --anchor-seq/--anchor-hash (pass --allow-prefix to accept an unanchored prefix)"
         )
     if not result.valid:
         return 2

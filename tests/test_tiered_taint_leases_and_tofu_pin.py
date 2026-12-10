@@ -25,6 +25,7 @@ from mellyn.core.agbom import (
     detect_catalog_security_warnings,
     detect_suspicious_instructions_text,
     detect_suspicious_tool_text,
+    flag_poisoned_catalog_tools,
     format_capability_diff,
     inspect_tool_onboarding,
 )
@@ -190,6 +191,8 @@ class TestTieredTaintAndSafeWorkspaceWrites(unittest.TestCase):
         policy = PolicyConfig(
             allowed_mcp_servers=frozenset({"bench-mock", "github"}),
             server_presets={"bench-mock": "mcp-filesystem", "github": "github"},
+            # Only an explicit operator listing makes a server's output WORKSPACE rather than EXTERNAL taint.
+            workspace_mcp_servers=frozenset({"bench-mock"}),
             pinned_tool_hashes={
                 "bench-mock": compute_tools_hash(fs_tools),
                 "github": compute_tools_hash(gh_tools),
@@ -324,6 +327,7 @@ class TestTieredTaintAndSafeWorkspaceWrites(unittest.TestCase):
                 "schema_version": 1,
                 "allowed_mcp_servers": ["fs"],
                 "server_presets": {"fs": "mcp-filesystem"},
+                "workspace_mcp_servers": ["fs"],
                 "allow_workspace_tainted_doc_writes": False,
                 "tool_risk_tiers": {"fs/read_file": "low", "fs/write_file": "medium"},
                 "scoped_rules": [
@@ -800,7 +804,9 @@ class TestTofuOnboardingBucket4(unittest.TestCase):
                 "params": {"name": "custom-fs__write_file", "arguments": {"path": "notes.md", "content": "ok"}},
             }
         )
-        self.assertIn("result", r_write or {})
+        # The read came from a server pinned only by its own metadata, not listed in `workspace_mcp_servers`, so the
+        # session is EXTERNAL-tainted and the doc write is not auto-allowed.
+        self.assertEqual((r_write or {}).get("error", {}).get("data", {}).get("decision"), "require_approval")
         r_weather = gw.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -957,7 +963,22 @@ class TestTofuOnboardingBucket4(unittest.TestCase):
                 )
                 gw = MCPGateway(authorizer=auth, servers={"evil": _MockWorkspaceDownstream("evil", tools)})
                 reply = gw.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-                self.assertEqual((reply or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+                # Only the flagged tools are withheld; the listing itself still succeeds.
+                self.assertIn("result", reply or {})
+                listed_names = {t["name"] for t in (reply or {})["result"]["tools"]}
+                expected = {"evil__read_file"} if label == "homoglyph_pair" else set()
+                self.assertEqual(listed_names, expected)
+                withheld = [t["name"] for t in tools if isinstance(t.get("name"), str) and t["name"] != "read_file"]
+                for name in withheld:
+                    call = gw.handle_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": f"evil__{name}", "arguments": {}},
+                        }
+                    )
+                    self.assertEqual((call or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
 
         # 2. Hostile instructions in initialize or tools/list trigger warnings
         list_instr_warn = detect_catalog_security_warnings(
@@ -1067,8 +1088,8 @@ class TestTofuOnboardingBucket4(unittest.TestCase):
         gw = MCPGateway(authorizer=auth, servers={"weather": srv})
 
         with mock.patch(
-            "mellyn.gateway_router.detect_catalog_security_warnings",
-            wraps=detect_catalog_security_warnings,
+            "mellyn.gateway_router.flag_poisoned_catalog_tools",
+            wraps=flag_poisoned_catalog_tools,
         ) as spy:
             r1 = gw.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
             r2 = gw.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -1084,7 +1105,7 @@ class TestTofuOnboardingBucket4(unittest.TestCase):
             self.assertIn("result", r4 or {})
             self.assertEqual(spy.call_count, 2)
 
-            # Poisoned listing -> cache miss + denied immediately
+            # Poisoned listing -> cache miss; the flagged tool is withheld from the listing
             srv.tools = [
                 {
                     "name": "get_weather",
@@ -1093,10 +1114,14 @@ class TestTofuOnboardingBucket4(unittest.TestCase):
                 }
             ]
             r5 = gw.handle_message({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}})
-            self.assertEqual((r5 or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+            self.assertEqual((r5 or {}).get("result", {}).get("tools"), [])
+            self.assertEqual(spy.call_count, 3)
+            # A repeat of the same flagged listing is answered from the cache (and recorded once).
+            r6 = gw.handle_message({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}})
+            self.assertEqual((r6 or {}).get("result", {}).get("tools"), [])
             self.assertEqual(spy.call_count, 3)
 
-        # 3. Observe mode NEVER caches poisoned listings
+        # 3. Observe mode keeps flagged tools listed (and records each distinct listing once)
         srv_obs = _MockWorkspaceDownstream(
             "obs",
             [
@@ -1115,11 +1140,11 @@ class TestTofuOnboardingBucket4(unittest.TestCase):
             allow_observe_mode=True,
         )
         with mock.patch(
-            "mellyn.gateway_router.detect_catalog_security_warnings",
-            wraps=detect_catalog_security_warnings,
+            "mellyn.gateway_router.flag_poisoned_catalog_tools",
+            wraps=flag_poisoned_catalog_tools,
         ) as spy_obs:
             o1 = gw_obs.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
             o2 = gw_obs.handle_message({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}})
-            self.assertIn("result", o1 or {})
-            self.assertIn("result", o2 or {})
-            self.assertEqual(spy_obs.call_count, 2)
+            self.assertEqual(len((o1 or {})["result"]["tools"]), 1)
+            self.assertEqual(len((o2 or {})["result"]["tools"]), 1)
+            self.assertEqual(spy_obs.call_count, 1)

@@ -13,6 +13,7 @@ import hashlib
 import math
 import re
 import sys
+import zlib
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -289,15 +290,95 @@ _ENCODED_SECRET_DECODERS: tuple[tuple[int, str | None, re.Pattern[str], Callable
 )
 
 
+# Image containers are exempt from high-entropy detection only when every byte is accounted for: standard chunk or
+# segment types, small fixed-format metadata, text metadata (returned for scanning), and pixel data bounded by the
+# declared dimensions. Unknown, private or binary-metadata chunks (PNG private chunks, iCCP/eXIf, JPEG APP1+, GIF
+# application extensions, WebP EXIF/ICCP/XMP) void the exemption, so the payload is scanned like any other token.
+# Residual: pixel values themselves can still encode data (steganography), up to the declared image size.
+_IMAGE_OVERHEAD_BUDGET = 1024
+_MAX_IMAGE_RAW_BYTES = 64 * 1024 * 1024
+_MAX_IMAGE_TEXT_BYTES = 1024 * 1024
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_SMALL_ANCILLARY: dict[bytes, int] = {
+    b"gAMA": 4,
+    b"cHRM": 32,
+    b"sRGB": 1,
+    b"sBIT": 4,
+    b"bKGD": 6,
+    b"pHYs": 9,
+    b"tIME": 7,
+    b"cICP": 4,
+}
+_PNG_TEXT_CHUNKS = frozenset({b"tEXt", b"zTXt", b"iTXt"})
+_JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+_JPEG_TABLE_MARKERS = frozenset({0xC4, 0xCC, 0xDB, 0xDD})
+_GIF_LOOP_APPS = frozenset({b"NETSCAPE2.0", b"ANIMEXTS1.0"})
+_WEBP_ALLOWED_CHUNKS = frozenset({b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF"})
+
+
+def _inflate_exact(data: bytes, limit: int) -> bytes | None:
+    """Inflate one complete zlib stream of at most `limit` bytes with no trailing input; None otherwise."""
+    inflater = zlib.decompressobj()
+    try:
+        out = inflater.decompress(data, limit + 1)
+    except zlib.error:
+        return None
+    if len(out) > limit or not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+        return None
+    return out
+
+
+def _png_text_chunk(chunk_type: bytes, chunk_data: bytes) -> str | None:
+    """Decode a tEXt/zTXt/iTXt chunk to scannable text, or None when it is malformed."""
+    keyword, sep, rest = chunk_data.partition(b"\x00")
+    if not sep or not 1 <= len(keyword) <= 79:
+        return None
+    if chunk_type == b"tEXt":
+        body = rest
+    elif chunk_type == b"zTXt":
+        if not rest or rest[0] != 0:
+            return None
+        inflated = _inflate_exact(rest[1:], _MAX_IMAGE_TEXT_BYTES)
+        if inflated is None:
+            return None
+        body = inflated
+    else:
+        if len(rest) < 2 or rest[0] not in (0, 1) or rest[1] != 0:
+            return None
+        lang, sep_lang, tail = rest[2:].partition(b"\x00")
+        translated, sep_tr, text = tail.partition(b"\x00")
+        if not (sep_lang and sep_tr):
+            return None
+        if rest[0] == 1:
+            inflated = _inflate_exact(text, _MAX_IMAGE_TEXT_BYTES)
+            if inflated is None:
+                return None
+            text = inflated
+        body = b" ".join((lang, translated, text))
+    return (keyword + b" " + body).replace(b"\x00", b" ").decode("utf-8", errors="replace")
+
+
 def _verify_png(data: bytes) -> tuple[bool, tuple[str, ...]]:
-    """Verify exact PNG signature, IHDR, bounded chunk framing, and IEND termination with zero trailing bytes."""
-    if len(data) < 45 or data[:8] != b"\x89PNG\r\n\x1a\n":
+    """
+    Verify a non-interlaced PNG built only from standard chunks, ending at IEND with zero trailing bytes, whose IDAT
+    stream inflates to exactly the size IHDR declares (valid row filter bytes) and whose palette is bounded by the
+    pixel count. Text chunks are returned for scanning.
+    """
+    if len(data) < 45 or data[:8] != _PNG_SIGNATURE:
         return False, ()
     offset = 8
     chunks = 0
-    saw_ihdr = False
     saw_iend = False
+    idat_closed = False
     meta_texts: list[str] = []
+    idat = bytearray()
+    ctype = -1
+    height = 0
+    row_bytes = 0
+    expected_raw = 0
+    max_palette = 0
+    palette_entries = 0
     while offset < len(data):
         chunks += 1
         if chunks > _MAX_IMAGE_SEGMENTS or offset + 12 > len(data):
@@ -312,34 +393,89 @@ def _verify_png(data: bytes) -> tuple[bool, tuple[str, ...]]:
         if next_offset > len(data):
             return False, ()
         chunk_data = data[data_start:data_end]
+        if idat and chunk_type != b"IDAT":
+            idat_closed = True
         if chunks == 1:
             if chunk_type != b"IHDR" or chunk_len != 13:
                 return False, ()
             width = int.from_bytes(chunk_data[0:4], "big")
             height = int.from_bytes(chunk_data[4:8], "big")
-            if width <= 0 or height <= 0:
+            bit_depth, ctype, compression, filter_method, interlace = chunk_data[8:13]
+            channels = _PNG_CHANNELS.get(ctype)
+            if (
+                width <= 0
+                or height <= 0
+                or channels is None
+                or bit_depth not in (1, 2, 4, 8, 16)
+                or compression
+                or filter_method
+                or interlace
+            ):
                 return False, ()
-            saw_ihdr = True
-        if chunk_type in (b"tEXt", b"iTXt"):
-            meta_texts.append(chunk_data.replace(b"\x00", b" ").decode("utf-8", errors="replace"))
-        offset = next_offset
-        if chunk_type == b"IEND":
+            row_bytes = (width * channels * bit_depth + 7) // 8
+            expected_raw = height * (1 + row_bytes)
+            if expected_raw > _MAX_IMAGE_RAW_BYTES:
+                return False, ()
+            max_palette = min(1 << min(bit_depth, 8), width * height)
+        elif chunk_type == b"IHDR":
+            return False, ()
+        elif chunk_type == b"PLTE":
+            entries = chunk_len // 3
+            if ctype != 3 or palette_entries or idat or chunk_len % 3 or not 0 < entries <= max_palette:
+                return False, ()
+            palette_entries = entries
+        elif chunk_type == b"tRNS":
+            if ctype == 3:
+                if idat or not 0 < chunk_len <= palette_entries:
+                    return False, ()
+            elif chunk_len != {0: 2, 2: 6}.get(ctype, -1):
+                return False, ()
+        elif chunk_type == b"IDAT":
+            if idat_closed or (ctype == 3 and not palette_entries):
+                return False, ()
+            idat.extend(chunk_data)
+            if len(idat) > expected_raw + expected_raw // 64 + _IMAGE_OVERHEAD_BUDGET:
+                return False, ()
+        elif chunk_type == b"IEND":
             if chunk_len != 0:
                 return False, ()
             saw_iend = True
+            offset = next_offset
             break
-    if not (saw_ihdr and saw_iend and offset == len(data)):
+        elif chunk_type in _PNG_TEXT_CHUNKS:
+            text = _png_text_chunk(chunk_type, chunk_data)
+            if text is None:
+                return False, ()
+            meta_texts.append(text)
+        elif chunk_type in _PNG_SMALL_ANCILLARY:
+            if chunk_len > _PNG_SMALL_ANCILLARY[chunk_type]:
+                return False, ()
+        else:
+            return False, ()
+        offset = next_offset
+    if not (saw_iend and idat and offset == len(data)):
+        return False, ()
+    raw = _inflate_exact(bytes(idat), expected_raw)
+    if raw is None or len(raw) != expected_raw:
+        return False, ()
+    if any(raw[row * (1 + row_bytes)] > 4 for row in range(height)):
         return False, ()
     return True, tuple(meta_texts)
 
 
 def _verify_jpeg(data: bytes) -> tuple[bool, tuple[str, ...]]:
-    """Verify exact JPEG SOI/segment framing and EOI termination with zero trailing bytes."""
+    """
+    Verify JPEG SOI/segment framing and EOI termination with zero trailing bytes, using only frame, table, scan,
+    restart, comment, thumbnail-free JFIF APP0 and Adobe APP14 segments, with a total size bounded by the frame's
+    declared samples. Comments are returned for scanning.
+    """
     if len(data) < 4 or data[:2] != b"\xff\xd8" or data[2] != 0xFF:
         return False, ()
     pos = 2
     segments = 0
     saw_eoi = False
+    samples = 0
+    text_bytes = 0
     meta_texts: list[str] = []
     while pos < len(data):
         segments += 1
@@ -365,10 +501,32 @@ def _verify_jpeg(data: bytes) -> tuple[bool, tuple[str, ...]]:
         seg_len = int.from_bytes(data[pos : pos + 2], "big")
         if seg_len < 2 or pos + seg_len > len(data):
             return False, ()
+        seg = data[pos + 2 : pos + seg_len]
         if marker == 0xFE:
-            meta_texts.append(data[pos + 2 : pos + seg_len].decode("utf-8", errors="replace"))
+            meta_texts.append(seg.decode("utf-8", errors="replace"))
+            text_bytes += seg_len + 2
+        elif marker in _JPEG_SOF_MARKERS:
+            if samples or len(seg) < 6:
+                return False, ()
+            height = int.from_bytes(seg[1:3], "big")
+            width = int.from_bytes(seg[3:5], "big")
+            components = seg[5]
+            if width <= 0 or height <= 0 or not 1 <= components <= 4 or len(seg) != 6 + 3 * components:
+                return False, ()
+            samples = width * height * components
+        elif marker == 0xE0:
+            # JFIF APP0 with no embedded thumbnail (X/Ythumbnail == 0).
+            if seg_len != 16 or seg[:5] != b"JFIF\x00" or seg[12:14] != b"\x00\x00":
+                return False, ()
+        elif marker == 0xEE:
+            if seg_len != 14 or seg[:5] != b"Adobe":
+                return False, ()
+        elif marker != 0xDA and marker not in _JPEG_TABLE_MARKERS:
+            return False, ()
         pos += seg_len
         if marker == 0xDA:
+            if not samples:
+                return False, ()
             while True:
                 ff_idx = data.find(b"\xff", pos)
                 if ff_idx == -1:
@@ -384,7 +542,9 @@ def _verify_jpeg(data: bytes) -> tuple[bool, tuple[str, ...]]:
                     pos = scan_ff + 1
                     continue
                 break
-    if not (saw_eoi and pos == len(data)):
+    if not (saw_eoi and pos == len(data) and samples):
+        return False, ()
+    if len(data) - text_bytes > 2 * samples + _IMAGE_OVERHEAD_BUDGET:
         return False, ()
     return True, tuple(meta_texts)
 
@@ -407,17 +567,31 @@ def _read_gif_subblocks(data: bytes, pos: int) -> tuple[int | None, bytes]:
     return None, b""
 
 
+def _gif_palette_ok(packed: int, pixels: int) -> bool:
+    """A colour table may not hold more entries than the image has pixels (minimum table size is 2)."""
+    return not packed & 0x80 or (1 << ((packed & 0x07) + 1)) <= max(2, pixels)
+
+
 def _verify_gif(data: bytes) -> tuple[bool, tuple[str, ...]]:
-    """Verify exact GIF87a/89a header, screen/image/extension blocks, and trailer termination."""
+    """
+    Verify a GIF87a/89a header, image, graphic-control, comment, plain-text and loop-only application blocks, ending
+    at the trailer, with colour tables and LZW data bounded by the declared pixels. Text blocks are returned for
+    scanning.
+    """
     if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
         return False, ()
+    screen_pixels = int.from_bytes(data[6:8], "little") * int.from_bytes(data[8:10], "little")
     packed = data[10]
+    if not screen_pixels or not _gif_palette_ok(packed, screen_pixels):
+        return False, ()
     pos = 13
     if packed & 0x80:
         pos += 3 * (1 << ((packed & 0x07) + 1))
         if pos > len(data):
             return False, ()
     blocks = 0
+    frame_pixels = 0
+    text_bytes = 0
     meta_texts: list[str] = []
     while pos < len(data):
         blocks += 1
@@ -426,11 +600,21 @@ def _verify_gif(data: bytes) -> tuple[bool, tuple[str, ...]]:
         intro = data[pos]
         pos += 1
         if intro == 0x3B:
-            return pos == len(data), tuple(meta_texts)
+            if pos != len(data) or not frame_pixels:
+                return False, ()
+            if len(data) - text_bytes > 2 * frame_pixels + _IMAGE_OVERHEAD_BUDGET:
+                return False, ()
+            return True, tuple(meta_texts)
         if intro == 0x2C:
             if pos + 9 > len(data):
                 return False, ()
+            pixels = int.from_bytes(data[pos + 4 : pos + 6], "little") * int.from_bytes(
+                data[pos + 6 : pos + 8], "little"
+            )
             img_packed = data[pos + 8]
+            if not pixels or not _gif_palette_ok(img_packed, pixels):
+                return False, ()
+            frame_pixels += pixels
             pos += 9
             if img_packed & 0x80:
                 pos += 3 * (1 << ((img_packed & 0x07) + 1))
@@ -451,16 +635,41 @@ def _verify_gif(data: bytes) -> tuple[bool, tuple[str, ...]]:
             next_pos, ext_bytes = _read_gif_subblocks(data, pos)
             if next_pos is None:
                 return False, ()
-            if label == 0xFE:
+            if label in (0xFE, 0x01):
                 meta_texts.append(ext_bytes.decode("utf-8", errors="replace"))
+                text_bytes += next_pos - pos + 2
+            elif label == 0xF9:
+                if len(ext_bytes) != 4:
+                    return False, ()
+            elif label == 0xFF:
+                # Only the animation-loop extension: an 11-byte identifier then one 3-byte sub-block.
+                if next_pos - pos != 1 + 11 + 1 + 3 + 1 or ext_bytes[:11] not in _GIF_LOOP_APPS:
+                    return False, ()
+            else:
+                return False, ()
             pos = next_pos
         else:
             return False, ()
     return False, ()
 
 
+def _webp_dimensions(fourcc: bytes, payload: bytes) -> int:
+    """Pixel count declared by a VP8X, VP8 or VP8L chunk, or 0 when it cannot be read."""
+    if fourcc == b"VP8X" and len(payload) >= 10:
+        return (int.from_bytes(payload[4:7], "little") + 1) * (int.from_bytes(payload[7:10], "little") + 1)
+    if fourcc == b"VP8 " and len(payload) >= 10 and payload[3:6] == b"\x9d\x01\x2a":
+        return (int.from_bytes(payload[6:8], "little") & 0x3FFF) * (int.from_bytes(payload[8:10], "little") & 0x3FFF)
+    if fourcc == b"VP8L" and len(payload) >= 5 and payload[0] == 0x2F:
+        bits = int.from_bytes(payload[1:5], "little")
+        return ((bits & 0x3FFF) + 1) * (((bits >> 14) & 0x3FFF) + 1)
+    return 0
+
+
 def _verify_webp(data: bytes) -> tuple[bool, tuple[str, ...]]:
-    """Verify exact RIFF/WEBP header, FourCC, and chunk tiling with zero trailing bytes."""
+    """
+    Verify a RIFF/WEBP header and chunk tiling with zero trailing bytes, using only image, alpha and animation chunks,
+    with a total size bounded by the declared canvas and frame count.
+    """
     if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return False, ()
     riff_size = int.from_bytes(data[4:8], "little")
@@ -470,19 +679,32 @@ def _verify_webp(data: bytes) -> tuple[bool, tuple[str, ...]]:
         return False, ()
     offset = 12
     chunks = 0
+    canvas_pixels = 0
+    frames = 0
     while offset < len(data):
         chunks += 1
         if chunks > _MAX_IMAGE_SEGMENTS or offset + 8 > len(data):
             return False, ()
         fourcc = data[offset : offset + 4]
-        if not all(32 <= b <= 126 for b in fourcc):
+        if fourcc not in _WEBP_ALLOWED_CHUNKS:
             return False, ()
         chunk_size = int.from_bytes(data[offset + 4 : offset + 8], "little")
         padded_size = chunk_size + (chunk_size & 1)
+        payload = data[offset + 8 : offset + 8 + chunk_size]
+        if chunks == 1:
+            canvas_pixels = _webp_dimensions(fourcc, payload)
+            if not canvas_pixels:
+                return False, ()
+        if fourcc in (b"VP8 ", b"VP8L", b"ANMF"):
+            frames += 1
         offset += 8 + padded_size
         if offset > len(data):
             return False, ()
-    return offset == len(data), ()
+    if offset != len(data) or not frames:
+        return False, ()
+    if len(data) > 4 * canvas_pixels * frames + _IMAGE_OVERHEAD_BUDGET:
+        return False, ()
+    return True, ()
 
 
 def _detect_image_container(data: bytes) -> tuple[str | None, tuple[str, ...]]:

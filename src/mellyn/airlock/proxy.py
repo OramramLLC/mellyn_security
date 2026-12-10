@@ -118,6 +118,7 @@ from mellyn.core.audit_signing import (
     AUDIT_SEAL_ON_CLOSE_ENV,
     FileCheckpointStore,
     load_hmac_signer_from_env,
+    load_ledger_key_migration_from_env,
 )
 from mellyn.core.normalize import (
     JsonObject,
@@ -2171,6 +2172,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_store=checkpoint_store,
             seal_on_close=seal_on_close,
             record_recovery=seal_on_close,
+            key_migration=load_ledger_key_migration_from_env(),
         )
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"mellyn-airlock: failed to open audit ledger '{args.audit_log}': {exc}\n")

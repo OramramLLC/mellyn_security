@@ -36,6 +36,7 @@ from mellyn.core.audit_signing import (
     AUDIT_SEAL_ON_CLOSE_ENV,
     FileCheckpointStore,
     load_hmac_signer_from_env,
+    load_ledger_key_migration_from_env,
 )
 from mellyn.core.strict_input import StrictJsonError, parse_content_length, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
@@ -696,6 +697,10 @@ def create_app_from_env() -> FastAPI:
       MELLYN_AUDIT_HMAC_KEY_FILE    optional file holding >=32-byte HMAC-SHA256 key (mutually exclusive with env key)
       MELLYN_AUDIT_CHECKPOINT_PATH  optional monotonic checkpoint JSON path outside the audit log domain
       MELLYN_AUDIT_SEAL_ON_CLOSE    "1"/"0" override for writing a shutdown seal on clean close (auto-enabled if signed)
+      MELLYN_AUDIT_ADOPT_UNSIGNED_LEDGER  "1" for ONE restart after first setting an HMAC key: verify the existing
+                                    unsigned ledger, archive it (and its checkpoint) aside, and start a signed one
+      MELLYN_AUDIT_HMAC_PREVIOUS_KEY_FILE  file holding the previous key for ONE restart after rotating the HMAC
+                                    key: the existing ledger must verify under it before it is archived aside
       MELLYN_AUDIT_MAX_BYTES        optional positive byte cap to rotate MELLYN_AUDIT_LOG_PATH into chained segments
       MELLYN_AUDIT_MAX_ENTRIES      optional positive entry cap to rotate MELLYN_AUDIT_LOG_PATH into chained segments
       MELLYN_STATE_DB_PATH          optional SQLite file path for persistent sessions, taint, and single-use grants
@@ -742,9 +747,14 @@ def create_app_from_env() -> FastAPI:
             checkpoint_store=checkpoint_store,
             seal_on_close=seal_on_close,
             record_recovery=seal_on_close,
+            key_migration=load_ledger_key_migration_from_env(),
         )
         if audit_logger.rotated_legacy_path is not None:
-            kind_label = "unchained pre-1.1" if audit_logger.rotated_legacy_format == "pre_chain" else "v1"
+            kind_label = {
+                "pre_chain": "unchained pre-1.1",
+                "v2_unsigned": "unsigned",
+                "v2_prior_signer": "prior-signer",
+            }.get(audit_logger.rotated_legacy_format or "", "v1")
             print(
                 f"mellyn: moved the {kind_label} audit log to {audit_logger.rotated_legacy_path} "
                 "and started a new hash-chained log.",

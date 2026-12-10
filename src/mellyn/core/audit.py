@@ -27,6 +27,7 @@ import os
 import secrets
 import threading
 import time
+import warnings
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +36,7 @@ from typing import TYPE_CHECKING, TextIO
 from mellyn.core.audit_signing import (
     CheckpointStore,
     LedgerCheckpoint,
+    LedgerKeyMigration,
     LedgerSigningKey,
     build_checkpoint,
     sign_entry,
@@ -561,6 +563,21 @@ def _default_recovery_event(
 _ROTATION_RETRY_BACKOFF_SECONDS = 1.0
 
 
+def _key_change_hint(signer: LedgerSigningKey | None, *, segmented: bool = False) -> str:
+    """Point an operator who just enabled or rotated the HMAC key at the one-restart migration."""
+    if signer is None:
+        return ""
+    if segmented:
+        return (
+            " If the HMAC key was just enabled or rotated, verify the ledger with `mellyn verify` under the old key, "
+            "then move it, its segments and the checkpoint aside (key migration does not cover segmented ledgers)."
+        )
+    return (
+        " If the HMAC key was just enabled or rotated, set MELLYN_AUDIT_ADOPT_UNSIGNED_LEDGER=1 or "
+        "MELLYN_AUDIT_HMAC_PREVIOUS_KEY_FILE for one restart to verify and archive the old ledger."
+    )
+
+
 def _read_all_fd(fd: int) -> bytes:
     os.lseek(fd, 0, os.SEEK_SET)
     chunks: list[bytes] = []
@@ -606,8 +623,12 @@ class CoreAuditLedger:
         record_recovery: bool = False,
         seal_event_factory: Callable[[int, int, str, int, str], JsonObject] | None = None,
         recovery_event_factory: Callable[[int, str, int], JsonObject] | None = None,
+        key_migration: LedgerKeyMigration | None = None,
     ) -> None:
         """
+        `key_migration` (operator opt-in, one restart) archives an existing ledger written unsigned or under a
+        previous HMAC key, once it fully verifies under that old configuration, and starts a new signed ledger.
+
         `keep_open=True` holds the ledger and lock file descriptors open between appends (see `_HeldFile`); the
         owner must call `close()`. `exclusive_writer=True` acquires a non-blocking `.writer.lock` lease and fails
         closed if another active writer already holds the ledger.
@@ -622,6 +643,8 @@ class CoreAuditLedger:
             raise ValueError("max_segment_entries must be a positive integer.")
         if path is None and (exclusive_writer or max_segment_bytes is not None or max_segment_entries is not None):
             raise ValueError("exclusive_writer and segment rotation require a file-backed ledger path.")
+        if key_migration is not None and signer is None:
+            raise ValueError("An audit ledger key migration needs the new HMAC signing key to be configured.")
 
         self.path = path
         self._sink = sink
@@ -662,6 +685,8 @@ class CoreAuditLedger:
         self._seal_event_factory = seal_event_factory
         self._recovery_event_factory = recovery_event_factory
         self._sealed = False
+        self._checkpoint_error: str | None = None
+        self._checkpoint_conflict: str | None = None
 
         if self.path is None:
             self._lock_path: Path | None = None
@@ -686,8 +711,13 @@ class CoreAuditLedger:
                     stored_cp = self._checkpoint_store.load()
                     if stored_cp is not None:
                         cp_err = verify_checkpoint_signature(stored_cp, self._signer)
-                        if cp_err is not None:
-                            raise LedgerIntegrityError(cp_err)
+                        # During a key migration the checkpoint may still be the old configuration's; it is then
+                        # checked against the old ledger below rather than accepted here.
+                        if cp_err is not None and (
+                            key_migration is None
+                            or verify_checkpoint_signature(stored_cp, key_migration.previous_verifier) is not None
+                        ):
+                            raise LedgerIntegrityError(cp_err + _key_change_hint(self._signer))
 
                 archived = discover_ledger_segments(self.path)
                 hardlink_leftover = self._drop_hardlinked_active_locked(archived)
@@ -705,6 +735,7 @@ class CoreAuditLedger:
                     if not check.valid or check.last_hash is None:
                         raise LedgerIntegrityError(
                             f"Refusing to append to tampered segmented audit ledger '{self.path}': {check.reason}"
+                            + _key_change_hint(self._signer, segmented=True)
                         )
                     self._next_seq = check.entry_count
                     self._prev_hash = check.last_hash
@@ -807,9 +838,18 @@ class CoreAuditLedger:
                                 rotated_format="pre_chain",
                                 rotation_event_factory=rotation_event_factory,
                             )
+                        elif key_migration is not None and self._migrate_ledger_key_locked(
+                            raw=raw,
+                            anchor=anchor,
+                            stored_cp=stored_cp,
+                            migration=key_migration,
+                            rotation_event_factory=rotation_event_factory,
+                        ):
+                            pass
                         else:
                             raise LedgerIntegrityError(
                                 f"Refusing to append to tampered audit ledger '{self.path}': {check.reason}"
+                                + _key_change_hint(self._signer)
                             )
                 else:
                     if anchor is not None:
@@ -897,6 +937,11 @@ class CoreAuditLedger:
     def checkpoint_store(self) -> CheckpointStore | None:
         return self._checkpoint_store
 
+    @property
+    def checkpoint_error(self) -> str | None:
+        """The last checkpoint save failure, cleared by the next successful save."""
+        return self._checkpoint_error
+
     def owned_files(self) -> tuple[tuple[Path, tuple[str, ...]], ...]:
         """Files owned by this ledger (its JSONL/lock/siblings plus any checkpoint file)."""
         files: list[tuple[Path, tuple[str, ...]]] = []
@@ -925,7 +970,28 @@ class CoreAuditLedger:
                 return fn()
         return fn()
 
+    def _refresh_tail_locked(self) -> None:
+        """Adopt entries another writer appended since our last write. The caller holds the OS lock."""
+        if self.path is None:
+            return
+        if self._held_ledger is not None:
+            if not self._fd_unchanged_since_last_write(self._held_ledger.get()):
+                self._adopt_verified_tail(anchor=self.head)
+            return
+        _reject_symlink_path(self.path)
+        fd = _open_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        try:
+            if not self._fd_unchanged_since_last_write(fd):
+                self._adopt_verified_tail(anchor=self.head)
+        finally:
+            os.close(fd)
+
     def _seal_locked(self, *, reason: str) -> CoreLedgerEntry | None:
+        if self._next_seq < 1 or self._sealed:
+            return None
+        # The seal's metadata names the entry it closes, so build it from the on-disk tail: another writer sharing
+        # this ledger may have appended (or sealed) since our last write, and a stale seal breaks the chain.
+        self._refresh_tail_locked()
         if self._next_seq < 1 or self._sealed:
             return None
         factory = self._seal_event_factory or _default_seal_event
@@ -1002,6 +1068,39 @@ class CoreAuditLedger:
             pre_sanitized=False,
             allow_rotate=False,
         )
+
+    def _migrate_ledger_key_locked(
+        self,
+        *,
+        raw: bytes,
+        anchor: LedgerAnchor | None,
+        stored_cp: LedgerCheckpoint | None,
+        migration: LedgerKeyMigration,
+        rotation_event_factory: Callable[[Path, str, str], JsonObject] | None,
+    ) -> bool:
+        """
+        Archive a ledger written unsigned or under the previous key, and its checkpoint, then start a new signed
+        chain whose first entry pins the archived file's SHA-256. Returns False (nothing moved) unless the old ledger
+        fully verifies under the old configuration, including any stored checkpoint.
+        """
+        prev = migration.previous_verifier
+        old = verify_ledger_bytes_core(raw, anchor=anchor, verifier=prev, checkpoint=stored_cp)
+        if not old.valid or old.ledger_format != "v2":
+            return False
+        if prev is None and old.signed:
+            return False
+        if prev is not None and not old.signature_verified:
+            return False
+        tag, rotated_format = ("unsigned", "v2_unsigned") if prev is None else ("prior-signer", "v2_prior_signer")
+        if self._checkpoint_store is not None:
+            self._checkpoint_store.archive_aside(tag=tag)
+        self._rotate_legacy_locked(
+            raw=raw,
+            tag=tag,
+            rotated_format=rotated_format,
+            rotation_event_factory=rotation_event_factory,
+        )
+        return True
 
     def _drop_hardlinked_active_locked(self, archived: Sequence[Path]) -> bool:
         """
@@ -1151,6 +1250,11 @@ class CoreAuditLedger:
 
         if self._writer_lease is not None:
             self._writer_lease.ensure_held()
+        if self._checkpoint_conflict is not None:
+            raise LedgerIntegrityError(
+                f"Audit checkpoint for '{self.path}' disagrees with this ledger ({self._checkpoint_conflict}); "
+                "refusing further appends."
+            )
         if allow_rotate:
             if self._rotation_incomplete:
                 raise LedgerIntegrityError(
@@ -1278,7 +1382,19 @@ class CoreAuditLedger:
                 updated_at_utc=ts_utc,
                 signer=self._signer,
             )
-            self._checkpoint_store.save(cp)
+            # The entry is already durable, so a failed checkpoint save must not fail this append: callers would
+            # treat a committed audit record as an error. A transient I/O error is retried by the next save (which
+            # carries a later seq); a conflicting or regressed checkpoint refuses further appends instead.
+            try:
+                self._checkpoint_store.save(cp)
+            except LedgerIntegrityError as exc:
+                self._checkpoint_error = self._checkpoint_conflict = str(exc)
+                warnings.warn(f"Audit checkpoint conflict after seq {seq}: {exc}", RuntimeWarning, stacklevel=2)
+            except OSError as exc:
+                self._checkpoint_error = str(exc)
+                warnings.warn(f"Audit checkpoint save failed after seq {seq}: {exc}", RuntimeWarning, stacklevel=2)
+            else:
+                self._checkpoint_error = None
 
         return CoreLedgerEntry(
             schema_version=LEDGER_SCHEMA_VERSION,
@@ -1339,6 +1455,7 @@ class AuditLedger:
         checkpoint_store: CheckpointStore | None = None,
         seal_on_close: bool = False,
         record_recovery: bool = False,
+        key_migration: LedgerKeyMigration | None = None,
     ) -> None:
         self._core = CoreAuditLedger(
             path,
@@ -1354,6 +1471,7 @@ class AuditLedger:
             checkpoint_store=checkpoint_store,
             seal_on_close=seal_on_close,
             record_recovery=record_recovery,
+            key_migration=key_migration,
         )
         self.path = path
         self.canary_tokens = self._core.canary_tokens

@@ -363,17 +363,16 @@ def _compute_end_proof(
     last_seq: int | None,
     anchor: LedgerAnchor | None,
     checkpoint: LedgerCheckpoint | None,
-    sealed: bool,
-    signature_verified: bool,
 ) -> tuple[bool, str]:
+    # A trailing signed `ledger_sealed` entry is not an end proof: reopening a sealed ledger appends nothing, so
+    # every earlier clean shutdown leaves a validly signed seal that a truncated ledger can end on. Only state kept
+    # outside the ledger (a checkpoint or an anchor) proves the tail. `sealed` is still reported on its own.
     if last_seq is None:
         return False, "empty"
     if checkpoint is not None and last_seq == checkpoint.seq:
         return True, "checkpoint"
     if anchor is not None and last_seq == anchor[0]:
         return True, "anchor"
-    if sealed and signature_verified:
-        return True, "signed_seal"
     return False, "prefix_only"
 
 
@@ -745,8 +744,6 @@ def verify_ledger_bytes_core(
         last_seq=final_last_seq,
         anchor=anchor,
         checkpoint=checkpoint,
-        sealed=last_entry_is_seal,
-        signature_verified=sig_verified,
     )
 
     return CoreLedgerVerification(
@@ -1099,8 +1096,6 @@ def _verify_segment_sequence_core(
         last_seq=last_seq,
         anchor=anchor,
         checkpoint=checkpoint,
-        sealed=last_seg_sealed,
-        signature_verified=sig_verified,
     )
 
     return (
