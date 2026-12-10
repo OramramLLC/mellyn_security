@@ -97,7 +97,9 @@ def _make_valid_gif(*, version: bytes = b"GIF89a", comment: bytes | None = None)
 
 
 def _make_valid_webp() -> bytes:
-    vp8l_payload = _pseudo_random_bytes(64, label=b"webp-vp8l")
+    # VP8L header: signature 0x2F, then 14-bit width-1 and height-1 (8x8), alpha 0, version 0.
+    vp8l_header = b"\x2f" + struct.pack("<I", 7 | (7 << 14))
+    vp8l_payload = vp8l_header + _pseudo_random_bytes(59, label=b"webp-vp8l")
     vp8l_chunk = b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
     return b"RIFF" + struct.pack("<I", 4 + len(vp8l_chunk)) + b"WEBP" + vp8l_chunk
 

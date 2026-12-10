@@ -60,6 +60,23 @@ GUARDRAIL_PATHS: tuple[str, ...] = (
     "GEMINI.md",
 )
 
+# Agent-instruction files that coding agents load from ANY directory (Claude Code and Codex read nested CLAUDE.md /
+# AGENTS.md files, Copilot reads copilot-instructions.md, llms.txt is read as site/repo guidance). GUARDRAIL_PATHS
+# protects the root copies; these basenames are write-protected at every depth so a tool call cannot plant
+# persistent instructions for a later agent session in a subdirectory.
+AGENT_INSTRUCTION_FILENAMES: frozenset[str] = frozenset(
+    {
+        "claude.md",
+        "claude.local.md",
+        "agents.md",
+        "agent.md",
+        "gemini.md",
+        "copilot-instructions.md",
+        "llms.txt",
+        "llms-full.txt",
+    }
+)
+
 # Suffixes for `owned_file_entries`: "" protects the file itself, ".*" every `<name>.<suffix>` sibling (an audit
 # ledger's `.lock` file and the `.v1-*` / `.pre-chain-*` files older ledgers are moved aside to), and "-wal" style
 # suffixes the companion files SQLite writes next to a database.
@@ -359,6 +376,8 @@ class WorkspacePathGuard:
         # Block agent self-modification of security guardrails (and ancestor directories containing them)
         if is_write and self.is_protected(rel_posix):
             return False, "Modifying protected guardrail path is denied."
+        if is_write and filename.casefold() in AGENT_INSTRUCTION_FILENAMES:
+            return False, "Modifying an agent-instruction file is denied at any depth."
 
         return True, "Workspace path permitted."
 

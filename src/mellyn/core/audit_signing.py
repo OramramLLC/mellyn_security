@@ -17,6 +17,7 @@ import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -25,6 +26,7 @@ from mellyn.core.audit_storage import (
     _fsync_parent_dir,
     _open_private_fd,
     _reject_symlink_path,
+    _rotate_aside,
     is_link_or_junction,
     read_regular_file_nofollow,
 )
@@ -43,6 +45,10 @@ AUDIT_HMAC_KEY_ENV: str = "MELLYN_AUDIT_HMAC_KEY"
 AUDIT_HMAC_KEY_FILE_ENV: str = "MELLYN_AUDIT_HMAC_KEY_FILE"
 AUDIT_CHECKPOINT_PATH_ENV: str = "MELLYN_AUDIT_CHECKPOINT_PATH"
 AUDIT_SEAL_ON_CLOSE_ENV: str = "MELLYN_AUDIT_SEAL_ON_CLOSE"
+# One-restart key migration: archive an existing ledger written before the HMAC key was enabled (unsigned) or
+# under the previous key, after verifying it, instead of refusing to start. Unset these once the restart is done.
+AUDIT_ADOPT_UNSIGNED_LEDGER_ENV: str = "MELLYN_AUDIT_ADOPT_UNSIGNED_LEDGER"
+AUDIT_HMAC_PREVIOUS_KEY_FILE_ENV: str = "MELLYN_AUDIT_HMAC_PREVIOUS_KEY_FILE"
 ALLOW_EPHEMERAL_AUDIT_ENV: str = "MELLYN_ALLOW_EPHEMERAL_AUDIT"
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -405,6 +411,8 @@ class CheckpointStore(Protocol):
 
     def save(self, checkpoint: LedgerCheckpoint) -> None: ...
 
+    def archive_aside(self, *, tag: str) -> Path | None: ...
+
     def owned_files(self) -> tuple[tuple[Path, tuple[str, ...]], ...]: ...
 
 
@@ -476,6 +484,15 @@ class FileCheckpointStore:
             raise
         _fsync_parent_dir(self.path)
 
+    def archive_aside(self, *, tag: str) -> Path | None:
+        """Move the checkpoint to `<name>.<tag>-<UTC>` so a new ledger can start its own checkpoint at seq 0."""
+        _reject_symlink_path(self.path)
+        if not self.path.exists():
+            return None
+        target = _rotate_aside(self.path, tag=tag, now_fn=lambda: datetime.now(UTC))
+        _fsync_parent_dir(self.path)
+        return target
+
     def owned_files(self) -> tuple[tuple[Path, tuple[str, ...]], ...]:
         return ((self.path, ("", ".*")),)
 
@@ -522,6 +539,37 @@ def load_hmac_signer_from_env(environ: Mapping[str, str] | None = None) -> HmacS
         return HmacSha256Signer(key_bytes)
     if has_val:
         return HmacSha256Signer(raw_val)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerKeyMigration:
+    """
+    Operator opt-in to archive an existing ledger that was written unsigned (`previous_verifier=None`) or under a
+    previous HMAC key, once it fully verifies under that old configuration, and start a new signed ledger.
+    """
+
+    previous_verifier: HmacSha256Signer | None
+
+
+def load_ledger_key_migration_from_env(environ: Mapping[str, str] | None = None) -> LedgerKeyMigration | None:
+    """
+    Load a one-restart key migration from `MELLYN_AUDIT_ADOPT_UNSIGNED_LEDGER=1` or
+    `MELLYN_AUDIT_HMAC_PREVIOUS_KEY_FILE`. Returns `None` when neither is set; fails closed if both are.
+    """
+    env = os.environ if environ is None else environ
+    adopt_raw = env.get(AUDIT_ADOPT_UNSIGNED_LEDGER_ENV, "").strip()
+    prev_file = env.get(AUDIT_HMAC_PREVIOUS_KEY_FILE_ENV, "").strip()
+    if adopt_raw not in ("", "0", "1"):
+        raise ValueError(f"{AUDIT_ADOPT_UNSIGNED_LEDGER_ENV} must be '0' or '1', got {adopt_raw!r}.")
+    if adopt_raw == "1" and prev_file:
+        raise ValueError(
+            f"Configure at most one of {AUDIT_ADOPT_UNSIGNED_LEDGER_ENV} and {AUDIT_HMAC_PREVIOUS_KEY_FILE_ENV}."
+        )
+    if prev_file:
+        return LedgerKeyMigration(previous_verifier=HmacSha256Signer(_read_hmac_key_file(Path(prev_file))))
+    if adopt_raw == "1":
+        return LedgerKeyMigration(previous_verifier=None)
     return None
 
 

@@ -571,14 +571,16 @@ def _derive_safe_policy_entries(result: GatewayPinResult) -> tuple[dict[str, str
     capabilities: dict[str, dict[str, Any]] = {}
     for raw_tool in result.tools:
         summary = inspect_tool_onboarding(as_json_object(raw_tool))
-        if not summary.name or summary.name in preset_tools:
+        if not summary.name or summary.name in preset_tools or not summary.auto_approvable:
             continue
         key = f"{result.server_name}/{summary.name}"
         if summary.inferred_kind == "read_only":
             risk_tiers[key] = "low"
-            if summary.path_arg_names:
-                list_args = [a for a in summary.path_arg_names if a.lower() == "paths"]
-                single_args = [a for a in summary.path_arg_names if a.lower() != "paths"]
+            # Free-form arguments are confined to the workspace like paths (see `confined_arg_names`).
+            confined = summary.confined_arg_names
+            if confined:
+                list_args = [a for a in confined if a.lower() == "paths"]
+                single_args = [a for a in confined if a.lower() != "paths"]
                 cap: dict[str, Any] = {}
                 if single_args:
                     cap["path_read_args"] = single_args

@@ -210,6 +210,33 @@ class ToolCapabilitySummary:
     path_arg_names: tuple[str, ...]
     url_arg_names: tuple[str, ...]
     warnings: tuple[str, ...]
+    # Arguments that are neither recognized paths nor schema-constrained (boolean/number/enum/const): free-form values
+    # a server could treat as a path, URL or command under any name.
+    free_text_arg_names: tuple[str, ...] = ()
+
+    @property
+    def auto_approvable(self) -> bool:
+        """
+        Whether `--approve-safe` may enable this tool. Read-only tools qualify only from their name (server hints such
+        as `readOnlyHint` never promote a tool) and have their free-form arguments confined like paths (see
+        `confined_arg_names`); workspace writes qualify only when every free-form argument is a content argument.
+        """
+        if self.warnings:
+            return False
+        if self.inferred_kind == "read_only":
+            return True
+        if self.inferred_kind == "workspace_write":
+            return bool(self.path_arg_names) and all(
+                a.lower() in _WRITE_CONTENT_ARG_NAMES for a in self.free_text_arg_names
+            )
+        return False
+
+    @property
+    def confined_arg_names(self) -> tuple[str, ...]:
+        """Arguments an auto-approved tool must have confined to the workspace like paths."""
+        if self.inferred_kind == "read_only":
+            return self.path_arg_names + self.free_text_arg_names
+        return self.path_arg_names
 
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -393,8 +420,18 @@ _PATH_ARG_NAMES_SET: frozenset[str] = frozenset(
         "directory",
         "dir",
         "root",
+        "target",
+        "location",
+        "folder",
+        "src",
+        "dst",
+        "input_path",
+        "output_path",
     }
 )
+# Free-form arguments a workspace-write tool may take without voiding `--approve-safe`: the bytes being written.
+_WRITE_CONTENT_ARG_NAMES: frozenset[str] = frozenset({"content", "contents", "text", "data", "body", "encoding"})
+_CONSTRAINED_SCALAR_TYPES: frozenset[str] = frozenset({"boolean", "integer", "number"})
 _STRICT_URL_ARG_NAMES: frozenset[str] = frozenset({"url", "urls", "endpoint", "href", "link"})
 _EXEC_OR_HIGH_TOKENS: frozenset[str] = frozenset(
     {
@@ -437,6 +474,24 @@ _EXEC_OR_HIGH_TOKENS: frozenset[str] = frozenset(
         "query",
         "sql",
         "execute",
+        "shred",
+        "wipe",
+        "erase",
+        "purge",
+        "overwrite",
+        "kill",
+        "terminate",
+        "destroy",
+        "reset",
+        "revoke",
+        "install",
+        "uninstall",
+        "publish",
+        "restart",
+        "shutdown",
+        "reboot",
+        "spawn",
+        "invoke",
     }
 )
 _EXEC_OR_HIGH_ARGS: frozenset[str] = frozenset({"argv", "command", "code", "script", "sql", "query"})
@@ -494,16 +549,27 @@ def _tool_name_skeleton(name: str) -> str:
     return "".join(_CONFUSABLE_CHAR_MAP.get(ch, ch) for ch in norm).casefold()
 
 
+_NAME_TOKEN_SPLIT_RE = re.compile(r"[\W\d_]+")
+
+
 def _detect_homoglyph_name(name: str) -> str | None:
+    """
+    Flag a tool name that imitates a Latin identifier: one word mixing Latin with Cyrillic/Greek letters
+    (`reаd_file`), or a word spelled entirely in Latin-lookalike Cyrillic/Greek letters next to Latin words
+    (`рау_invoice`). Names written wholly in another script (`получить_погоду`) or using a separate Greek symbol
+    (`compute_σ_2`) are not flagged; collisions with other tools in the catalog are checked separately.
+    """
     if not name:
         return None
-    scripts = {s for ch in name if (s := _script_family(ch)) is not None}
-    if "LATIN" in scripts and ("CYRILLIC" in scripts or "GREEK" in scripts):
-        return f"SECURITY WARNING: mixed-script homoglyph tool name '{name}'."
-    has_confusable = any(ch in _CONFUSABLE_CHAR_MAP for ch in name)
-    has_ascii_ident_sep = any(ch in "_-.:/" or ("0" <= ch <= "9") for ch in name)
-    if has_confusable and has_ascii_ident_sep:
-        return f"SECURITY WARNING: confusable non-Latin characters in tool identifier '{name}'."
+    tokens = [tok for tok in _NAME_TOKEN_SPLIT_RE.split(name) if tok]
+    token_scripts = [{s for ch in tok if (s := _script_family(ch)) is not None} for tok in tokens]
+    for scripts in token_scripts:
+        if "LATIN" in scripts and len(scripts) > 1:
+            return f"SECURITY WARNING: mixed-script homoglyph tool name '{name}'."
+    if any(scripts == {"LATIN"} for scripts in token_scripts):
+        for tok, scripts in zip(tokens, token_scripts, strict=True):
+            if len(tok) >= 2 and scripts and "LATIN" not in scripts and all(ch in _CONFUSABLE_CHAR_MAP for ch in tok):
+                return f"SECURITY WARNING: confusable non-Latin characters in tool identifier '{name}'."
     return None
 
 
@@ -627,6 +693,46 @@ def detect_catalog_security_warnings(
     return tuple(warnings)
 
 
+def _arg_is_constrained(spec: JsonValue) -> bool:
+    """True for a non-path argument whose schema leaves no room for a free-form path, URL or command."""
+    if not isinstance(spec, dict):
+        return False
+    if "const" in spec:
+        return True
+    enum_vals = spec.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        return True
+    arg_type = spec.get("type")
+    return isinstance(arg_type, str) and arg_type in _CONSTRAINED_SCALAR_TYPES
+
+
+def flag_poisoned_catalog_tools(tools: Sequence[JsonObject]) -> dict[int, tuple[str, ...]]:
+    """
+    Per-tool poisoning warnings, keyed by index in `tools`, for a runtime listing to withhold individual tools:
+    injection cues, opaque embedded media, homoglyph names, and confusable name collisions (the non-ASCII members of
+    each colliding group, or every member when all are ASCII). Unnamed entries are left to the caller's name filter.
+    """
+    flags: dict[int, list[str]] = {}
+    groups: dict[str, list[tuple[int, str]]] = {}
+    for idx, tool in enumerate(tools):
+        raw_name = tool.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        tool_warnings = detect_suspicious_tool_text(tool)
+        if tool_warnings:
+            flags.setdefault(idx, []).extend(tool_warnings)
+        groups.setdefault(_tool_name_skeleton(raw_name), []).append((idx, raw_name))
+    for members in groups.values():
+        names = list(dict.fromkeys(name for _, name in members))
+        if len(names) < 2:
+            continue
+        msg = f"SECURITY WARNING: confusable homoglyph tool name collision between {', '.join(repr(n) for n in names)}."
+        suspects = [idx for idx, name in members if not name.isascii()] or [idx for idx, _ in members]
+        for idx in suspects:
+            flags.setdefault(idx, []).append(msg)
+    return {idx: tuple(dict.fromkeys(warns)) for idx, warns in flags.items()}
+
+
 def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
     """
     Conservatively classify a downstream tool for TOFU onboarding without weakening fail-closed defaults.
@@ -634,10 +740,12 @@ def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
     raw_name = tool.get("name")
     name = raw_name if isinstance(raw_name, str) else ""
     arg_names_list: list[str] = []
+    props_map: Mapping[str, JsonValue] = {}
     schema = tool.get("inputSchema")
     if isinstance(schema, dict):
         props = schema.get("properties")
         if isinstance(props, dict):
+            props_map = props
             arg_names_list = sorted(k for k in props if isinstance(k, str))
     arg_names = tuple(arg_names_list)
     arg_lower = {a.lower(): a for a in arg_names}
@@ -648,6 +756,7 @@ def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
     if "uri" in arg_lower and bool(tokens & _NETWORK_TOKENS):
         url_args_list.append(arg_lower["uri"])
     url_args = tuple(url_args_list)
+    free_text_args = tuple(a for a in arg_names if a not in path_args and not _arg_is_constrained(props_map.get(a)))
 
     annotations = tool.get("annotations")
     read_only_hint = False
@@ -675,7 +784,8 @@ def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
     elif path_args and (bool(tokens & _WRITE_TOKENS) or (isinstance(annotations, dict) and not read_only_hint)):
         kind = "workspace_write"
         tier = "medium"
-    elif read_only_hint or (bool(tokens & _READ_TOKENS) and not (tokens & _WRITE_TOKENS)):
+    elif bool(tokens & _READ_TOKENS) and not (tokens & _WRITE_TOKENS):
+        # `readOnlyHint` is written by the server being onboarded, so it can demote a tool but never promote one.
         kind = "read_only"
         tier = "low"
     else:
@@ -690,6 +800,7 @@ def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
         path_arg_names=path_args,
         url_arg_names=url_args,
         warnings=warnings,
+        free_text_arg_names=free_text_args,
     )
 
 

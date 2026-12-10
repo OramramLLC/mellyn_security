@@ -34,6 +34,7 @@ from mellyn.core.audit import (
 from mellyn.core.audit_signing import (
     CheckpointStore,
     LedgerCheckpoint,
+    LedgerKeyMigration,
     LedgerSigningKey,
     LedgerVerifier,
 )
@@ -382,6 +383,7 @@ class AuditLogger:
         checkpoint_store: CheckpointStore | None = None,
         seal_on_close: bool = False,
         record_recovery: bool = False,
+        key_migration: LedgerKeyMigration | None = None,
     ) -> tuple[AuditLogger, LedgerHandle]:
         """
         Verify any existing ledger at `path` fail-closed (rotating unchained or v1 logs aside), then open for
@@ -392,6 +394,13 @@ class AuditLogger:
             if rotated_format == "pre_chain":
                 decision = "legacy_log_rotated"
                 reason = f"Moved the unchained pre-1.1 audit log to '{rotated.name}' and started a new v2 chain."
+            elif rotated_format in ("v2_unsigned", "v2_prior_signer"):
+                decision = "key_migration_rotated"
+                old_config = "unsigned" if rotated_format == "v2_unsigned" else "under the previous HMAC key"
+                reason = (
+                    f"Verified the audit log written {old_config}, moved it to '{rotated.name}', "
+                    "and started a new signed v2 chain."
+                )
             else:
                 decision = "v1_log_rotated"
                 reason = f"Moved the {rotated_format} audit log to '{rotated.name}' and started a new v2 chain."
@@ -538,6 +547,7 @@ class AuditLogger:
                 checkpoint_store=checkpoint_store,
                 seal_on_close=seal_on_close,
                 record_recovery=record_recovery,
+                key_migration=key_migration,
                 seal_event_factory=_seal_event,
                 recovery_event_factory=_recovery_event,
             )

@@ -119,7 +119,7 @@ class TestAuditEndProofAndHmac(_TmpCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli_main(["verify", str(gw_path)]), 3)
 
-    def test_signed_sealed_ledger_proves_end_and_rejects_truncation_or_forgery(self) -> None:
+    def test_signed_sealed_ledger_rejects_forgery_but_seal_does_not_prove_end(self) -> None:
         key_bytes = b"k" * 40
         signer = HmacSha256Signer(key_bytes)
         key_file = self.root / "audit.key"
@@ -131,15 +131,15 @@ class TestAuditEndProofAndHmac(_TmpCase):
         logger.record_taint(session_id="ses_1", taint_count=2, taint_sources=("web:2",))
         handle.close()
 
-        # Matching key proves end via signed_seal (exit 0)
+        # Matching key verifies every signature, but a trailing seal alone is not an end proof (exit 3)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = cli_main(["verify", str(gw_path), "--hmac-key-file", str(key_file), "--json"])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 3)
         report = json.loads(out.getvalue())
         self.assertTrue(report["valid"])
-        self.assertTrue(report["end_proven"])
-        self.assertEqual(report["end_proof"], "signed_seal")
+        self.assertFalse(report["end_proven"])
+        self.assertEqual(report["end_proof"], "prefix_only")
         self.assertTrue(report["signed"])
         self.assertTrue(report["signature_verified"])
         self.assertTrue(report["sealed"])
@@ -213,7 +213,8 @@ class TestAuditEndProofAndHmac(_TmpCase):
         handle.close()
         with mock.patch.dict(os.environ, {"MY_AUDIT_KEY": "c" * 32}, clear=True):
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli_main(["verify", str(gw_path), "--hmac-key-env", "MY_AUDIT_KEY"]), 0)
+                # No checkpoint/anchor, so the end is unproven (exit 3); a wrong key would fail closed (exit 2).
+                self.assertEqual(cli_main(["verify", str(gw_path), "--hmac-key-env", "MY_AUDIT_KEY"]), 3)
 
     def test_recovery_seal_appended_when_reopening_unsealed_ledger(self) -> None:
         signer = HmacSha256Signer(b"r" * 32)
@@ -239,8 +240,43 @@ class TestAuditEndProofAndHmac(_TmpCase):
 
         res = verify_gateway_audit_file(gw_path, verifier=signer, require_signed=True)
         self.assertTrue(res.valid, res.reason)
-        self.assertTrue(res.end_proven)
-        self.assertEqual(res.end_proof, "signed_seal")
+        self.assertTrue(res.sealed)
+        self.assertFalse(res.end_proven)
+        self.assertEqual(res.end_proof, "prefix_only")
+
+    def test_rollback_to_earlier_signed_seal_is_not_reported_as_proven_end(self) -> None:
+        """Truncating back to an earlier session's signed seal must not verify as a proven end (exit 0)."""
+        key_bytes = b"s" * 40
+        signer = HmacSha256Signer(key_bytes)
+        key_file = self.root / "rollback.key"
+        key_file.write_bytes(key_bytes)
+
+        gw_path = self.root / "rollback.jsonl"
+        logger, handle = AuditLogger.open_chained(gw_path, signer=signer, seal_on_close=True)
+        logger.record_taint(session_id="ses_1", taint_count=1, taint_sources=("web:1",))
+        logger.record_taint(session_id="ses_1", taint_count=2, taint_sources=("web:2",))
+        handle.close()
+        session1_lines = len(gw_path.read_bytes().splitlines())
+
+        logger2, handle2 = AuditLogger.open_chained(gw_path, signer=signer, seal_on_close=True)
+        for n in range(5):
+            logger2.record_taint(session_id="ses_2", taint_count=n + 1, taint_sources=(f"web:{n}",))
+        handle2.close()
+
+        raw_lines = gw_path.read_bytes().splitlines(keepends=True)
+        self.assertGreater(len(raw_lines), session1_lines)
+        rolled_back = self.root / "rolled_back.jsonl"
+        rolled_back.write_bytes(b"".join(raw_lines[:session1_lines]))
+
+        res = verify_gateway_audit_file(rolled_back, verifier=signer, require_signed=True)
+        self.assertTrue(res.valid, res.reason)
+        self.assertTrue(res.sealed)
+        self.assertFalse(res.end_proven)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli_main(["verify", str(rolled_back), "--hmac-key-file", str(key_file)])
+        self.assertEqual(rc, 3)
+        self.assertIn("END UNPROVEN", out.getvalue())
 
     def test_malformed_seal_metadata_fails_closed(self) -> None:
         signer = HmacSha256Signer(b"m" * 32)

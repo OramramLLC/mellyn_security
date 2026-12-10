@@ -27,6 +27,7 @@ from mellyn.core.audit_signing import (
     AUDIT_SEAL_ON_CLOSE_ENV,
     FileCheckpointStore,
     load_hmac_signer_from_env,
+    load_ledger_key_migration_from_env,
 )
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
@@ -480,9 +481,14 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint_store=checkpoint_store,
             seal_on_close=seal_on_close,
             record_recovery=seal_on_close,
+            key_migration=load_ledger_key_migration_from_env(),
         )
         if audit_logger.rotated_legacy_path is not None:
-            kind_label = "unchained pre-1.1" if audit_logger.rotated_legacy_format == "pre_chain" else "v1"
+            kind_label = {
+                "pre_chain": "unchained pre-1.1",
+                "v2_unsigned": "unsigned",
+                "v2_prior_signer": "prior-signer",
+            }.get(audit_logger.rotated_legacy_format or "", "v1")
             print(
                 f"Moved the {kind_label} audit log to {audit_logger.rotated_legacy_path} "
                 "and started a new hash-chained log.",

@@ -322,14 +322,13 @@ def render_starter_policy_toml(
     for tool in inspection.tools:
         if approve_safe:
             summary = inspect_tool_onboarding(tool.wire_dict())
-            tool_allow = False
-            if summary.inferred_kind == "read_only":
-                tool_allow = (not summary.path_arg_names) or bool(clean_roots)
-            elif summary.inferred_kind == "workspace_write":
-                tool_allow = bool(summary.path_arg_names) and bool(clean_roots)
+            # Free-form arguments of an approved read-only tool are confined to `workspace_roots` like paths, so a
+            # server-named `location`/`key` argument cannot read outside the workspace.
+            confined = summary.confined_arg_names
+            tool_allow = summary.auto_approvable and ((not confined) or bool(clean_roots))
             if tool_allow:
                 approved_names.append(tool.name)
-            rule_specs.append((tool, tool_allow, summary.path_arg_names, summary.arg_names))
+            rule_specs.append((tool, tool_allow, confined, summary.arg_names))
         else:
             rule_specs.append((tool, False, (), ()))
 
