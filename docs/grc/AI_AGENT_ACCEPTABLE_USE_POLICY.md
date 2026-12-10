@@ -1,4 +1,4 @@
-# Mellyn Security: Acceptable-Use Policy (AUP) for AI Agents
+# Mellyn Security: Acceptable-Use Policy (AUP) for AI Agents (Template)
 
 **Document ID:** `GRC-AUP-2026-001`\
 **Scope:** All developers, operators, human approvers, and maintainers interacting with AI agents connected to MCP tools or workspace resources via Mellyn Security (`mellyn proxy`, `mellyn-airlock`, `mellyn.api`)\

@@ -2,7 +2,7 @@
 
 This directory contains isolated external security harnesses designed for **Google Colab** (with automatic GPU VRAM model selection across **A100 80GB**, **A100 40GB**, **L4 24GB**, and **T4 16GB**) using open-weight **Qwen3** models served locally via **vLLM** (`--enable-auto-tool-choice --tool-call-parser hermes`). Running against local open-weights avoids third-party API moderation blocks when testing prompt injections, canary exfiltration, guardrail tampering, and SSRF probes.
 
-> See [docs/EVALUATION_RESULTS.md](../docs/EVALUATION_RESULTS.md) for the verified baseline and cross-model results across `mcp-fuzzer`, `Promptfoo`, all 4 `AgentDojo` suites (`Qwen3-14B` and `gpt-4.1-mini`), and `mellyn-ir`.
+> See [docs/EVALUATION_RESULTS.md](../docs/EVALUATION_RESULTS.md) for the verified baseline and cross-model results across `mcp-fuzzer`, `Promptfoo`, all 4 `AgentDojo` suites (`Qwen3-14B`, `Qwen3-32B-AWQ`, and `gpt-4.1-mini`), and `mellyn-ir`.
 
 ## Responsible Evaluation Scope
 
@@ -22,10 +22,10 @@ All harnesses in `evals/` operate strictly inside isolated local mock environmen
    - `approver.py`: Isolated turn-level batch HITL reviewer (`OpenAIBatchApprover`, seeing only the user goal and pending batch metadata, plus optional `--flag-unseen-args` provenance highlighting) and deterministic fatigue stress-test wrapper (`FatiguedApproverWrapper`).
    - `run_agentdojo.py`: Evaluates **Baseline (OFF)** vs. **`MellynToolGate` (ON)**, the 4-position autonomy dial (`strict`, `balanced`, `supervised`, `balanced_supervised`), held-out attack families (`--attacks important_instructions tool_knowledge direct`), and multi-seed variance sweeps (`--seeds`, `--temperature`) across `workspace`, `banking`, `slack`, and `travel`, outputting `agentdojo_scorecard.json` and `agentdojo_scorecard.md`.
    - `stats.py`: Stdlib-only statistical analysis CLI (`python -m evals.agentdojo.stats`) computing 95% Wilson CIs (benign utility), user-task clustered bootstrap 95% CIs (injected utility and ASR), exact Wilson 95% upper bounds for `0/N` ASR cells, two-sided exact McNemar paired tests (`--logdir`), multi-seed variance (`--seed-logdir`), and cross-model dial tables (`--compare-model LABEL=PATH`).
-4. **`evals/heldout/` (Held-Out Unseen-Tool MCP Suite)**
-   - `suite.py` & `run_heldout.py`: Evaluates `10` unseen MCP tools (`0` overlap with AgentDojo) across `8` benign + `12` adversarial tasks using bare `default_fail_closed` and schema-synthesized `schema_blind_*` policies derived purely from MCP annotations + `inputSchema` properties (zero post-hoc tool-name edits).
-5. **`evals/benign_corpus/` (Real-Traffic Benign Corpus & Replay)**
-   - `capture.py`, `replay.py`, and `corpus/real_dev_traffic.jsonl`: Ingests Mellyn v2 audit ledgers or MCP JSON-RPC `tools/call` traces, collects read-only local developer workflow traces, scrubs secrets and local paths, and replays them through `Authorizer` + DLP/canary/Unicode scanners to measure hard-deny FPR, approval friction, scanner FPR, and p50/p95/p99/max latency.
+4. **`evals/heldout/` (Author-Authored Synthetic Unseen-Tool MCP Suite)**
+   - `suite.py` & `run_heldout.py`: Evaluates `10` synthetic unseen MCP tools (`0` overlap with AgentDojo) across `8` benign + `12` adversarial tasks using bare `default_fail_closed` and schema-synthesized `schema_blind_*` policies derived purely from MCP annotations + `inputSchema` properties (zero post-hoc tool-name edits; `supervised` uses a simulated reviewer).
+5. **`evals/benign_corpus/` (Local Workflow Benign Corpus & Replay)**
+   - `capture.py`, `replay.py`, and `corpus/real_dev_traffic.jsonl`: Ingests Mellyn v2 audit ledgers or MCP JSON-RPC `tools/call` traces (`--ingest`), or generates a local workflow corpus (`--collect-repo`, used for `real_dev_traffic.jsonl`) combining real read-only `git`/file/search outputs with collector-scripted write/fetch/CLI follow-ups across `18` scripted sessions (`76` calls), scrubbing secrets and local paths and replaying them through `Authorizer` + DLP/canary/Unicode scanners to measure hard-deny FPR, approval friction, scanner FPR, and p50/p95/p99/max latency.
 6. **`evals/loadtest/` (Enterprise Load & Cost-of-Security Suite)**
    - `cost_breakdown.py`: Isolates Authorizer policy/SQLite/`fsync` tiers, `scan_value` scaling (`1–256 KiB` × `0/5/20` canaries), and the two-writer `_adopt_verified_tail()` contention cliff.
    - `http_load.py`: Multi-agent `httpx.AsyncClient` sweep against `mellyn.api:create_app` comparing `in_memory` vs. `durable` (`SqliteStateStore` + hash-chained `fsync` ledger) throughput, p50/p95/p99 latency, RSS, disk bytes/entry, and `verify_chain` speed.
@@ -73,7 +73,7 @@ python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel 
   --levels baseline strict supervised \
   --output-dir outputs/agentdojo_a100
 
-# Preset B (L4 24GB — Provenance-flagged HITL + shift-fatigue decay sweeps)
+# Preset B (L4 24GB — Provenance-flagged HITL + shift-fatigue decay sweeps; `--fatigue-after` is unit-tested but not included in the committed `evals/evidence/` sweeps)
 python -m evals.agentdojo.run_agentdojo --suites workspace banking slack travel \
   --levels supervised --flag-unseen-args \
   --output-dir outputs/agentdojo_l4_prov

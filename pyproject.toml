@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mellyn-security"
 version = "1.0.0"
-description = "OWASP-aligned AI Security Engineering Reference Architecture & B2B Guardrail Platform"
+description = "Fail-closed MCP airlock, runtime authorization gateway, and tamper-evident audit ledger"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }

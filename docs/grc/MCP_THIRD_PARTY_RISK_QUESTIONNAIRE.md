@@ -1,4 +1,4 @@
-# Mellyn Security: Third-Party Risk Questionnaire (MCP Servers)
+# Mellyn Security: Third-Party Risk Questionnaire (MCP Servers) (Template)
 
 **Document ID:** `GRC-TPRM-MCP-2026-001`\
 **Applies To:** Every external or third-party Model Context Protocol (MCP) server onboarded to `mellyn proxy` (`[[servers]]` in `mellyn.toml` / `mellyn-gateway.toml`) or `mellyn-airlock`\

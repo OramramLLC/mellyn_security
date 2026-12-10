@@ -71,7 +71,7 @@ Enforced by `AGENTS.md` and tests:
 ### Sibling Repositories & Parked Scope (Do Not Flag Missing Components)
 
 - **`OramramLLC/mellyn-guardrails` (`21c719e49137c4f7cd2857f073528bbb436f5a07`):** External Gitleaks, Semgrep, OWASP rule-sync (`--require-pack-canonical`), and dependency/anti-slopsquatting CI & pre-commit pack.
-- **`mellyn-redteam` (sibling repo):** Adversarial evaluation scorecard, observe-mode red-team workflow, and OWASP/ATLAS conformance suite live outside `V1`.
+- **`mellyn-redteam` (sibling repo, subsequently renamed to `RTAB` — Runtime Assurance Bench):** Adversarial evaluation scorecard, observe-mode red-team workflow, and OWASP/ATLAS conformance suite live outside `V1`.
 - **`archive/v1-monolith-full` (parked tag):** Legacy React viewer console (`frontend/`, `viewer_server.py`), inbound HTTP/OIDC gateway (PR #29), and approval webhooks (PR #30). `Role.VIEWER` is intentionally kept in `src/mellyn/credentials.py`.
 
 ---
