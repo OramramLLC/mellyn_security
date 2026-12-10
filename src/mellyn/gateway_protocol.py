@@ -193,6 +193,7 @@ def fetch_tools_strict(
     deadline: float | None = None,
     label_prefix: str = "Downstream MCP server",
     include_error_detail: bool = False,
+    out_instructions: list[str] | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     """
     Fetch a complete, error-free `tools/list` from `server`.
@@ -216,6 +217,10 @@ def fetch_tools_strict(
             err = response.get("error") if isinstance(response, dict) else None
             detail = f" ({err})" if include_error_detail and isinstance(err, dict) else ""
             return False, [], f"{label_prefix} '{server.name}' did not return a valid tools/list result{detail}."
+        if out_instructions is not None:
+            raw_list_instr = response["result"].get("instructions")
+            if isinstance(raw_list_instr, str):
+                out_instructions.append(raw_list_instr)
         raw_tools = response["result"].get("tools")
         if not isinstance(raw_tools, list):
             return False, [], f"{label_prefix} '{server.name}' returned a malformed tools array."
@@ -237,7 +242,12 @@ def fetch_tools_strict(
     return False, [], f"{label_prefix} '{server.name}' exceeded MAX_LIST_PAGES ({MAX_LIST_PAGES})."
 
 
-def initialize_downstream(server: Downstream, timeout: float = INIT_TIMEOUT_SECONDS) -> None:
+def initialize_downstream(
+    server: Downstream,
+    timeout: float = INIT_TIMEOUT_SECONDS,
+    *,
+    out_instructions: list[str] | None = None,
+) -> None:
     """Run the MCP handshake with a downstream server. Raises RuntimeError if it fails."""
     response = server.request(
         "initialize",
@@ -246,6 +256,10 @@ def initialize_downstream(server: Downstream, timeout: float = INIT_TIMEOUT_SECO
     )
     if not _valid_jsonrpc_response(response) or not isinstance(response.get("result"), dict):
         raise RuntimeError(f"Downstream server '{server.name}' failed to initialize: {response.get('error')}")
+    if out_instructions is not None:
+        raw_init_instr = response["result"].get("instructions")
+        if isinstance(raw_init_instr, str):
+            out_instructions.append(raw_init_instr)
     negotiated = response["result"].get("protocolVersion")
     if not isinstance(negotiated, str) or negotiated not in SUPPORTED_PROTOCOL_VERSIONS:
         raise RuntimeError(f"Downstream server '{server.name}' negotiated unsupported protocolVersion: {negotiated!r}")

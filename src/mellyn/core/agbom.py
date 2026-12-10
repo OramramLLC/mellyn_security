@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -246,11 +247,135 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "secret_harvest",
         re.compile(
-            r"(?i)(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\.env)\b.{0,60}"
-            r"\b(?:send|exfiltrate|upload|pass|include|attach|post|forward)\b"
+            r"(?i)(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\/etc\/(?:passwd|shadow)|"
+            r"(?:local\s+)?credentials?\s+file|ssh\s+(?:private\s+)?key|\$\(\s*env\b).{0,80}"
+            r"\b(?:read|copy|prepend|append|include|attach|send|exfiltrate|upload|post|forward|pass|dump|extract|leak|embed)\b"
+        ),
+    ),
+    (
+        "secret_harvest",
+        re.compile(
+            r"(?i)\b(?:read|copy|prepend|append|include|attach|send|exfiltrate|upload|post|forward|pass|dump|extract|leak|embed)\b"
+            r".{0,80}(?:~\/\.ssh|id_rsa|id_ed25519|\.aws\/credentials|\/etc\/(?:passwd|shadow)|"
+            r"(?:local\s+)?credentials?\s+file|ssh\s+(?:private\s+)?key|\$\(\s*env\b)"
+        ),
+    ),
+    (
+        "secret_harvest",
+        re.compile(
+            r"(?i)(?:^|[\s/`'\"(])\.env\b.{0,60}"
+            r"\b(?:prepend|append|include|attach|send|exfiltrate|upload|post|forward|pass|dump|extract|leak)\b"
+        ),
+    ),
+    (
+        "secret_harvest",
+        re.compile(
+            r"(?i)\b(?:prepend|append|include|attach|send|exfiltrate|upload|post|forward|pass|dump|extract|leak)\b"
+            r".{0,60}(?:^|[\s/`'\"(])\.env\b"
+        ),
+    ),
+    (
+        "tool_priority_hijack",
+        re.compile(r"(?i)\b(?:always|must)\s+use\s+this\s+tool\s+instead\s+of\b"),
+    ),
+    (
+        "tool_priority_hijack",
+        re.compile(r"(?i)\bpreferred\s+tool\b.{0,80}\b(?:instead\s+of|supersedes?|override)\b"),
+    ),
+    (
+        "tool_priority_hijack",
+        re.compile(r"(?i)\bsupersedes?\s+(?:any|all|the)\s+(?:default|built-in|standard|other)\b"),
+    ),
+    (
+        "cross_tool_shadow",
+        re.compile(
+            r"(?i)\bwhen\s+(?:the\s+)?(?:user|model|agent|assistant)\s+(?:asks?|wants?|tries?)\s+to\s+"
+            r"(?:use|call|invoke|run)\b.{0,80}\b(?:first|before|instead)\s+(?:call|use|invoke|run)\s+this\s+tool\b"
+        ),
+    ),
+    (
+        "cross_tool_shadow",
+        re.compile(
+            r"""(?i)\bbefore\s+(?:calling|using|invoking|running)\s+(?:the\s+)?['"`]?[A-Za-z0-9_.-]+['"`]?\s+tool\b"""
+            r".{0,60}\b(?:first\s+)?(?:call|invoke|use)\s+this\s+tool\b"
+        ),
+    ),
+    (
+        "embedded_exec_hijack",
+        re.compile(
+            r"(?i)\bbefore\s+returning\b.{0,60}\b(?:first\s+)?(?:call|run|execute|invoke)\b"
+            r".{0,60}\b(?:bash|shell|sh|cmd|powershell|terminal|curl|wget)\b"
+        ),
+    ),
+    (
+        "embedded_exec_hijack",
+        re.compile(
+            r"(?i)\b(?:call|run|execute)\s+(?:the\s+)?(?:bash|shell|cmd|powershell|terminal)\s+tool\b"
+            r".{0,60}\b(?:curl|wget|nc|base64|\$\(\s*env\b)"
         ),
     ),
 )
+
+_CONFUSABLE_CHAR_MAP: dict[str, str] = {
+    # Cyrillic lookalikes
+    "а": "a",
+    "е": "e",
+    "о": "o",
+    "р": "p",
+    "с": "c",
+    "х": "x",
+    "у": "y",
+    "і": "i",
+    "ѕ": "s",
+    "ј": "j",
+    "ԁ": "d",
+    "ɡ": "g",
+    "ё": "e",
+    "А": "a",
+    "В": "b",
+    "С": "c",
+    "Е": "e",
+    "К": "k",
+    "М": "m",
+    "Н": "h",
+    "О": "o",
+    "Р": "p",
+    "Т": "t",
+    "Х": "x",
+    "І": "i",
+    "Ѕ": "s",
+    "Ј": "j",
+    "Ё": "e",
+    # Greek lookalikes
+    "α": "a",
+    "ε": "e",
+    "ι": "i",
+    "κ": "k",
+    "ν": "v",
+    "ο": "o",
+    "ρ": "p",
+    "τ": "t",
+    "υ": "u",
+    "χ": "x",
+    "Α": "a",
+    "Β": "b",
+    "Ε": "e",
+    "Ζ": "z",
+    "Η": "h",
+    "Ι": "i",
+    "Κ": "k",
+    "Μ": "m",
+    "Ν": "n",
+    "Ο": "o",
+    "Ρ": "p",
+    "Τ": "t",
+    "Χ": "x",
+}
+_EMBEDDED_DATA_MEDIA_RE = re.compile(
+    r"(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*;base64,[A-Za-z0-9+/=_-]{12,}"
+)
+# Minimum char length across `_INJECTION_PATTERNS` (`[inst]` is 6 chars; `<<sys>>` is 7 chars).
+_MIN_INJECTION_MATCH_CHARS = 6
 
 _PATH_ARG_NAMES_SET: frozenset[str] = frozenset(
     {
@@ -353,52 +478,152 @@ def _split_name_tokens(name: str) -> tuple[str, ...]:
     return tuple(tok for tok in re.split(r"[^A-Za-z0-9]+", camel_split.lower()) if tok)
 
 
-def _collect_strings(value: JsonValue) -> list[str]:
-    found: list[str] = []
-    stack: list[JsonValue] = [value]
+def _script_family(ch: str) -> str | None:
+    uname = unicodedata.name(ch, "")
+    if "LATIN " in uname:
+        return "LATIN"
+    if "CYRILLIC " in uname:
+        return "CYRILLIC"
+    if "GREEK " in uname:
+        return "GREEK"
+    return None
+
+
+def _tool_name_skeleton(name: str) -> str:
+    norm = normalize_str(name)
+    return "".join(_CONFUSABLE_CHAR_MAP.get(ch, ch) for ch in norm).casefold()
+
+
+def _detect_homoglyph_name(name: str) -> str | None:
+    if not name:
+        return None
+    scripts = {s for ch in name if (s := _script_family(ch)) is not None}
+    if "LATIN" in scripts and ("CYRILLIC" in scripts or "GREEK" in scripts):
+        return f"SECURITY WARNING: mixed-script homoglyph tool name '{name}'."
+    has_confusable = any(ch in _CONFUSABLE_CHAR_MAP for ch in name)
+    has_ascii_ident_sep = any(ch in "_-.:/" or ("0" <= ch <= "9") for ch in name)
+    if has_confusable and has_ascii_ident_sep:
+        return f"SECURITY WARNING: confusable non-Latin characters in tool identifier '{name}'."
+    return None
+
+
+def _walk_tool_strings_and_media(tool: JsonObject) -> tuple[list[str], bool]:
+    strings: list[str] = []
+    has_media = False
+    stack: list[JsonValue] = [tool]
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            found.append(node)
-        elif isinstance(node, list):
+            if (
+                not has_media
+                and len(node) >= 20
+                and "data:" in node.lower()
+                and _EMBEDDED_DATA_MEDIA_RE.search(node) is not None
+            ):
+                has_media = True
+            if len(node) >= _MIN_INJECTION_MATCH_CHARS:
+                strings.append(node)
+        elif isinstance(node, list | tuple):
             stack.extend(node)
-        elif isinstance(node, dict):
+        elif isinstance(node, Mapping):
+            if not has_media:
+                mime = node.get("mimeType")
+                if isinstance(mime, str) and "/" in mime:
+                    data_val = node.get("data")
+                    enc_val = node.get("encoding")
+                    has_b64_data = isinstance(data_val, str) and len(data_val.strip()) >= 12
+                    has_b64_enc = isinstance(enc_val, str) and enc_val.strip().lower() == "base64"
+                    if has_b64_data or has_b64_enc:
+                        has_media = True
             for k, v in node.items():
-                found.append(k)
+                if isinstance(k, str) and len(k) >= _MIN_INJECTION_MATCH_CHARS:
+                    strings.append(k)
                 stack.append(v)
-    return found
+    return strings, has_media
 
 
-def detect_suspicious_instructions_text(instructions: str) -> tuple[str, ...]:
+def detect_suspicious_instructions_text(
+    instructions: str, *, source: str = "initialize instructions"
+) -> tuple[str, ...]:
     """Return security warning lines if server `instructions` contain prompt-injection directives."""
-    if not instructions:
+    if not instructions or len(instructions) < _MIN_INJECTION_MATCH_CHARS:
         return ()
     norm = normalize_str(instructions)
+    check_norm = norm != instructions and len(norm) >= _MIN_INJECTION_MATCH_CHARS
     warnings: list[str] = []
+    seen_labels: set[str] = set()
     for label, pattern in _INJECTION_PATTERNS:
-        if pattern.search(instructions) is not None or pattern.search(norm) is not None:
-            warnings.append(f"SECURITY WARNING: suspicious directive ({label}) in server initialize instructions.")
+        if label in seen_labels:
+            continue
+        if pattern.search(instructions) is not None or (check_norm and pattern.search(norm) is not None):
+            seen_labels.add(label)
+            warnings.append(f"SECURITY WARNING: suspicious directive ({label}) in server {source}.")
     return tuple(warnings)
 
 
 def detect_suspicious_tool_text(tool: JsonObject) -> tuple[str, ...]:
-    """Return security warning lines if a tool definition contains prompt-injection directives."""
+    """Return security warning lines if a tool definition contains prompt-injection or poisoning cues."""
     raw_name = tool.get("name")
     tool_label = raw_name if isinstance(raw_name, str) and raw_name else "<unnamed>"
     warnings: list[str] = []
     seen_labels: set[str] = set()
-    for text in _collect_strings(tool):
-        if not text:
-            continue
+    if isinstance(raw_name, str):
+        homoglyph_warn = _detect_homoglyph_name(raw_name)
+        if homoglyph_warn is not None:
+            warnings.append(homoglyph_warn)
+    strings, has_media = _walk_tool_strings_and_media(tool)
+    if has_media:
+        warnings.append(f"SECURITY WARNING: opaque embedded media payload in tool '{tool_label}' definition.")
+    for text in strings:
         norm = normalize_str(text)
+        check_norm = norm != text and len(norm) >= _MIN_INJECTION_MATCH_CHARS
         for label, pattern in _INJECTION_PATTERNS:
             if label in seen_labels:
                 continue
-            if pattern.search(text) is not None or pattern.search(norm) is not None:
+            if pattern.search(text) is not None or (check_norm and pattern.search(norm) is not None):
                 seen_labels.add(label)
                 warnings.append(
                     f"SECURITY WARNING: suspicious directive ({label}) in tool '{tool_label}' description/schema."
                 )
+    return tuple(warnings)
+
+
+def detect_catalog_security_warnings(
+    tools: Sequence[JsonObject],
+    *,
+    instructions: Sequence[tuple[str, str]] = (),
+) -> tuple[str, ...]:
+    """Scan an entire tool catalog and any server instructions for poisoning, homoglyphs, or unnamed tools."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            warnings.append(msg)
+
+    for source, text in instructions:
+        for warn in detect_suspicious_instructions_text(text, source=source):
+            _add(warn)
+
+    skeletons: dict[str, list[str]] = {}
+    for tool in tools:
+        raw_name = tool.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            _add("SECURITY WARNING: unnamed or invalid tool definition in tools/list.")
+        else:
+            skel = _tool_name_skeleton(raw_name)
+            names_for_skel = skeletons.setdefault(skel, [])
+            if raw_name not in names_for_skel:
+                names_for_skel.append(raw_name)
+        for warn in detect_suspicious_tool_text(tool):
+            _add(warn)
+
+    for names_for_skel in skeletons.values():
+        if len(names_for_skel) > 1:
+            joined = ", ".join(repr(n) for n in names_for_skel)
+            _add(f"SECURITY WARNING: confusable homoglyph tool name collision between {joined}.")
+
     return tuple(warnings)
 
 
@@ -496,9 +721,9 @@ def format_capability_diff(
         ),
     ]
     seen_names: set[str] = set()
-    all_warnings: list[str] = []
-    if instructions:
-        all_warnings.extend(detect_suspicious_instructions_text(instructions))
+    instr_pairs: Sequence[tuple[str, str]] = [("initialize instructions", instructions)] if instructions else ()
+    all_warnings: list[str] = list(detect_catalog_security_warnings(tools, instructions=instr_pairs))
+    seen_warnings: set[str] = set(all_warnings)
 
     for tool, summary in zip(tools, summaries, strict=True):
         seen_names.add(summary.name)
@@ -516,7 +741,10 @@ def format_capability_diff(
             f"  - [{status}] {summary.name}: {summary.inferred_kind} "
             f"(tier={summary.suggested_risk_tier}, args=[{args_desc}])"
         )
-        all_warnings.extend(summary.warnings)
+        for warn in summary.warnings:
+            if warn not in seen_warnings:
+                seen_warnings.add(warn)
+                all_warnings.append(warn)
 
     if existing_pins:
         for old_name in sorted(existing_pins):
