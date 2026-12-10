@@ -23,6 +23,7 @@ from mellyn.audit import (
     hash_untrusted_identifier,
     redact_text,
 )
+from mellyn.core.arg_rules import evaluate_arg_names, evaluate_regex_rules
 from mellyn.egress import _CONTROL_CHARACTERS, EgressValidator, WorkspacePathGuard
 from mellyn.egress.guards import OwnedFile, owned_file_entries
 from mellyn.models import RESOURCE_READ_TOOL as RESOURCE_READ_TOOL
@@ -584,6 +585,13 @@ class Authorizer:
             capability.shell_argv_arg if capability is not None and capability.shell_argv_arg is not None else "argv"
         )
         if capability is not None:
+            names_result = evaluate_arg_names(
+                request.arguments,
+                capability.compiled_arg_rules,
+                implicit_allowed=capability.bound_arg_names,
+            )
+            if not names_result.allowed:
+                return names_result.reason, argv_key
             cap_ok, cap_reasons = self._enforce_capability(
                 capability,
                 request.arguments,
@@ -592,7 +600,15 @@ class Authorizer:
             if not cap_ok:
                 return cap_reasons[0], argv_key
             reasons.extend(cap_reasons)
-            if request.mcp_server is not None and not self.policy.has_explicit_capability(
+            regex_result = evaluate_regex_rules(request.arguments, capability.compiled_arg_rules)
+            if not regex_result.allowed:
+                return regex_result.reason, argv_key
+            if not capability.pure and not capability.has_io_guards:
+                path_ok, path_reasons = self._guard_unbound_paths(request.arguments)
+                if not path_ok:
+                    return path_reasons[0], argv_key
+                reasons.extend(path_reasons)
+            elif request.mcp_server is not None and not self.policy.has_explicit_capability(
                 request.tool_name, request.mcp_server
             ):
                 bound_args: frozenset[str] = (

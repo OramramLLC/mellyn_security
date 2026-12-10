@@ -34,6 +34,7 @@ from mellyn.airlock.models import (
     ToolPolicyRule,
 )
 from mellyn.core.agbom import compute_tool_definition_pin, evaluate_tools_list_pins
+from mellyn.core.arg_rules import evaluate_arg_names, evaluate_regex_rules
 from mellyn.core.normalize import (
     JsonObject,
     JsonValue,
@@ -395,81 +396,22 @@ def _evaluate_path_rules(
 def _evaluate_argument_names(arguments: JsonObject, *, tool_rule: ToolPolicyRule | None) -> tuple[bool, str]:
     if tool_rule is None or tool_rule.allowed_arg_names is None:
         return True, "No argument-name allowlist configured."
-    permitted = {*tool_rule.allowed_arg_names, *tool_rule.path_arg_names}
-    undeclared = [key for key in arguments if key not in permitted]
-    if undeclared:
-        return False, f"{len(undeclared)} argument(s) not declared in allowed_arg_names."
+    result = evaluate_arg_names(
+        arguments,
+        tool_rule.compiled_arg_rules,
+        implicit_allowed=frozenset(tool_rule.path_arg_names),
+    )
+    if not result.allowed:
+        return False, result.reason
     return True, "All arguments declared."
-
-
-def _check_allow_regex_str(val: str, *, label: str, allow_pattern: str) -> str | None:
-    if has_invisible_unicode(val):
-        return f"Argument '{label}' contains invisible Unicode characters."
-    # The exact value is what gets forwarded, so the allow-rule must match the exact value. Rejecting
-    # non-NFKC input stops compatibility characters (e.g. full-width letters) matching after normalization.
-    if normalize_str(val) != val:
-        return f"Argument '{label}' is not in Unicode NFKC normal form."
-    if re.fullmatch(allow_pattern, val) is None:
-        return f"Argument '{label}' failed required regex constraint."
-    return None
-
-
-def _find_deny_regex_hit(node: JsonValue, *, location: str, deny_pattern: str) -> str | None:
-    if isinstance(node, str):
-        norm_val = normalize_str(node)
-        if re.search(deny_pattern, node) is not None or re.search(deny_pattern, norm_val) is not None:
-            return f"Argument '{location}' matched blocked regex constraint."
-        return None
-    if isinstance(node, list):
-        for idx, item in enumerate(node):
-            hit = _find_deny_regex_hit(item, location=f"{location}[{idx}]", deny_pattern=deny_pattern)
-            if hit is not None:
-                return hit
-        return None
-    if isinstance(node, dict):
-        for child_key, child_val in node.items():
-            norm_key = normalize_str(child_key)
-            if re.search(deny_pattern, child_key) is not None or re.search(deny_pattern, norm_key) is not None:
-                return f"Argument '{location}.{child_key}' key matched blocked regex constraint."
-            hit = _find_deny_regex_hit(child_val, location=f"{location}.{child_key}", deny_pattern=deny_pattern)
-            if hit is not None:
-                return hit
-        return None
-    return None
 
 
 def _evaluate_regex_rules(arguments: JsonObject, *, tool_rule: ToolPolicyRule | None) -> tuple[bool, str]:
     if tool_rule is None:
         return True, "No regex rules configured."
-    for key, allow_pattern in tool_rule.arg_regex_rules.items():
-        if key not in arguments:
-            return False, f"Missing required argument '{key}' for regex policy rule."
-        val = arguments[key]
-        if isinstance(val, str):
-            err = _check_allow_regex_str(val, label=key, allow_pattern=allow_pattern)
-            if err is not None:
-                return False, err
-        elif isinstance(val, list):
-            if not val:
-                return False, f"Argument '{key}' list cannot be empty for regex policy validation."
-            for idx, item in enumerate(val):
-                if not isinstance(item, str):
-                    return False, f"Argument '{key}[{idx}]' must be a string for regex policy validation."
-                err = _check_allow_regex_str(item, label=f"{key}[{idx}]", allow_pattern=allow_pattern)
-                if err is not None:
-                    return False, err
-        else:
-            return False, f"Argument '{key}' must be a string or list of strings for regex policy validation."
-
-    for key, deny_pattern in tool_rule.arg_deny_regex_rules.items():
-        if key not in arguments:
-            continue
-        val = arguments[key]
-        if not isinstance(val, str | list | dict):
-            return False, f"Argument '{key}' must be a string, list, or object for deny regex inspection."
-        hit = _find_deny_regex_hit(val, location=key, deny_pattern=deny_pattern)
-        if hit is not None:
-            return False, hit
+    result = evaluate_regex_rules(arguments, tool_rule.compiled_arg_rules)
+    if not result.allowed:
+        return False, result.reason
     return True, "Regex rules satisfied."
 
 

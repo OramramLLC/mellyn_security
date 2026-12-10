@@ -5,8 +5,14 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal
 
+from mellyn.core.arg_rules import (
+    DEFAULT_MAX_ARG_REGEX_CHARS,
+    CompiledArgRules,
+    compile_arg_rules,
+)
 from mellyn.models import Decision, RiskTier, TaintLevel, ToolCallRequest, canonical_json_value
 
 DEFAULT_TOOL_RISK_TIERS: dict[str, RiskTier] = {
@@ -89,9 +95,16 @@ class ToolCapability:
     url_args: tuple[str, ...] = ()
     shell_argv_arg: str | None = None
     pure: bool = False
+    allowed_arg_names: tuple[str, ...] | None = None
+    arg_regex_rules: Mapping[str, str] = field(default_factory=dict)
+    arg_deny_regex_rules: Mapping[str, str] = field(default_factory=dict)
+    max_arg_regex_chars: int = DEFAULT_MAX_ARG_REGEX_CHARS
+    _compiled_arg_rules: CompiledArgRules = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        has_guards = any(
+    @property
+    def has_io_guards(self) -> bool:
+        """True when this capability declares path, URL, or shell-argv hard boundaries."""
+        return any(
             (
                 self.path_read_args,
                 self.optional_path_read_args,
@@ -102,12 +115,55 @@ class ToolCapability:
                 self.shell_argv_arg is not None,
             )
         )
+
+    @property
+    def bound_arg_names(self) -> frozenset[str]:
+        """Top-level argument keys explicitly bound by I/O capability guards."""
+        names = {
+            *self.path_read_args,
+            *self.optional_path_read_args,
+            *self.path_read_list_args,
+            *self.path_write_args,
+            *self.url_read_args,
+            *self.url_args,
+        }
+        if self.shell_argv_arg is not None:
+            names.add(self.shell_argv_arg)
+        return frozenset(names)
+
+    @property
+    def compiled_arg_rules(self) -> CompiledArgRules:
+        """Compiled shared argument-name and regex rules for this capability."""
+        return self._compiled_arg_rules
+
+    def __post_init__(self) -> None:
+        has_guards = self.has_io_guards
+        has_arg_rules = (
+            self.allowed_arg_names is not None or bool(self.arg_regex_rules) or bool(self.arg_deny_regex_rules)
+        )
         if self.pure and has_guards:
             raise ValueError("ToolCapability with pure=True cannot also declare path, URL, or shell guards.")
-        if not self.pure and not has_guards:
-            raise ValueError("ToolCapability must declare at least one argument guard or set pure=True.")
+        if not self.pure and not has_guards and not has_arg_rules:
+            raise ValueError(
+                "ToolCapability must declare at least one argument guard, argument rule, or set pure=True."
+            )
         if self.shell_argv_arg is not None and not self.shell_argv_arg.strip():
             raise ValueError("ToolCapability.shell_argv_arg must be a non-empty string.")
+        if self.allowed_arg_names is not None:
+            object.__setattr__(self, "allowed_arg_names", tuple(self.allowed_arg_names))
+        if not isinstance(self.arg_regex_rules, Mapping):
+            raise ValueError("ToolCapability.arg_regex_rules must be a mapping.")
+        if not isinstance(self.arg_deny_regex_rules, Mapping):
+            raise ValueError("ToolCapability.arg_deny_regex_rules must be a mapping.")
+        object.__setattr__(self, "arg_regex_rules", MappingProxyType(dict(self.arg_regex_rules)))
+        object.__setattr__(self, "arg_deny_regex_rules", MappingProxyType(dict(self.arg_deny_regex_rules)))
+        compiled = compile_arg_rules(
+            allowed_arg_names=self.allowed_arg_names,
+            arg_regex_rules=self.arg_regex_rules,
+            arg_deny_regex_rules=self.arg_deny_regex_rules,
+            max_arg_chars=self.max_arg_regex_chars,
+        )
+        object.__setattr__(self, "_compiled_arg_rules", compiled)
 
 
 # Argument names treated as paths on tools that have NO capability binding (unknown, HIGH-risk tools).
