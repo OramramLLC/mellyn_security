@@ -509,7 +509,14 @@ def _serialize_policy_section(lines: list[str], policy: Mapping[str, Any]) -> No
         for cap_key in sorted(capabilities):
             cap_val = capabilities[cap_key]
             if isinstance(cap_val, Mapping):
-                _emit_flat_table(lines, f"policy.tool_capabilities.{_toml_key(cap_key)}", cap_val)
+                cap_header = f"policy.tool_capabilities.{_toml_key(cap_key)}"
+                lines.append(f"[{cap_header}]")
+                _emit_ordered_kv(lines, cap_val, skip=("arg_regex_rules", "arg_deny_regex_rules"))
+                lines.append("")
+                for sub_key in ("arg_regex_rules", "arg_deny_regex_rules"):
+                    sub_val = cap_val.get(sub_key)
+                    if isinstance(sub_val, Mapping) and sub_val:
+                        _emit_flat_table(lines, f"{cap_header}.{sub_key}", sub_val)
 
     scoped_rules = policy.get("scoped_rules")
     if isinstance(scoped_rules, list):

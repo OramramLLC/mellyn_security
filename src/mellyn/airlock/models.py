@@ -27,6 +27,7 @@ from pydantic import (
     model_validator,
 )
 
+from mellyn.core.arg_rules import DEFAULT_MAX_ARG_REGEX_CHARS, CompiledArgRules, compile_arg_rules
 from mellyn.core.normalize import JsonObject, JsonValue
 from mellyn.core.schemas import check_finite_json, dump_json_object
 from mellyn.core.strict_input import strict_json_loads
@@ -430,6 +431,32 @@ class ToolPolicyRule(_StrictAirlockModel):
     block_guardrail_paths: bool = True
     arg_regex_rules: dict[str, str] = Field(default_factory=dict)
     arg_deny_regex_rules: dict[str, str] = Field(default_factory=dict)
+    max_arg_regex_chars: int = Field(default=DEFAULT_MAX_ARG_REGEX_CHARS, ge=1)
+    _compiled_arg_rules: CompiledArgRules | None = PrivateAttr(default=None)
+    _compiled_arg_rules_key: tuple[object, ...] | None = PrivateAttr(default=None)
+
+    def _rules_cache_key(self) -> tuple[object, ...]:
+        return (
+            tuple(self.allowed_arg_names) if self.allowed_arg_names is not None else None,
+            tuple(self.arg_regex_rules.items()),
+            tuple(self.arg_deny_regex_rules.items()),
+            self.max_arg_regex_chars,
+        )
+
+    @property
+    def compiled_arg_rules(self) -> CompiledArgRules:
+        """Compiled argument-name and regex rules, lazily rebuilt if copied via `model_copy`."""
+        key = self._rules_cache_key()
+        if self._compiled_arg_rules is None or self._compiled_arg_rules_key != key:
+            compiled = compile_arg_rules(
+                allowed_arg_names=self.allowed_arg_names,
+                arg_regex_rules=self.arg_regex_rules,
+                arg_deny_regex_rules=self.arg_deny_regex_rules,
+                max_arg_chars=self.max_arg_regex_chars,
+            )
+            self._compiled_arg_rules = compiled
+            self._compiled_arg_rules_key = key
+        return self._compiled_arg_rules
 
     @model_validator(mode="after")
     def _path_and_non_path_names_are_disjoint(self) -> ToolPolicyRule:
@@ -440,15 +467,14 @@ class ToolPolicyRule(_StrictAirlockModel):
 
     @model_validator(mode="after")
     def _compile_regexes(self) -> ToolPolicyRule:
-        for field_name, rules in (
-            ("arg_regex_rules", self.arg_regex_rules),
-            ("arg_deny_regex_rules", self.arg_deny_regex_rules),
-        ):
-            for arg_name, pattern in rules.items():
-                try:
-                    re.compile(pattern)
-                except re.error as exc:
-                    raise ValueError(f"Invalid {field_name} pattern for {arg_name!r}: {exc}") from exc
+        compiled = compile_arg_rules(
+            allowed_arg_names=self.allowed_arg_names,
+            arg_regex_rules=self.arg_regex_rules,
+            arg_deny_regex_rules=self.arg_deny_regex_rules,
+            max_arg_chars=self.max_arg_regex_chars,
+        )
+        self._compiled_arg_rules = compiled
+        self._compiled_arg_rules_key = self._rules_cache_key()
         return self
 
 

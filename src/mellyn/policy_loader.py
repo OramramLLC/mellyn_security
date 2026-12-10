@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from mellyn.core.arg_rules import DEFAULT_MAX_ARG_REGEX_CHARS
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.models import Decision, RiskTier, TaintLevel
 from mellyn.policy import (
@@ -68,6 +69,10 @@ _ALLOWED_CAPABILITY_KEYS: frozenset[str] = frozenset(
         "url_args",
         "shell_argv_arg",
         "pure",
+        "allowed_arg_names",
+        "arg_regex_rules",
+        "arg_deny_regex_rules",
+        "max_arg_regex_chars",
     }
 )
 
@@ -151,6 +156,33 @@ def _parse_tool_capabilities(raw: Any) -> dict[str, ToolCapability]:
         if not isinstance(pure, bool):
             raise PolicyLoadError(f"tool_capabilities['{tool_id}'].pure must be a boolean.")
 
+        allowed_arg_names = _require_str_list(entry, "allowed_arg_names") if "allowed_arg_names" in entry else None
+
+        def opt_regex_map(
+            field_name: str,
+            _entry: Mapping[str, Any] = entry,
+            _tool_id: str = tool_id,
+        ) -> dict[str, str]:
+            if field_name not in _entry:
+                return {}
+            raw_map = _entry[field_name]
+            if not isinstance(raw_map, Mapping):
+                raise PolicyLoadError(
+                    f"tool_capabilities['{_tool_id}'].{field_name} must map non-empty arg names to regex strings."
+                )
+            out: dict[str, str] = {}
+            for k, v in raw_map.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+                    raise PolicyLoadError(
+                        f"tool_capabilities['{_tool_id}'].{field_name} entries must map non-empty arg names to strings."
+                    )
+                out[k.strip()] = v
+            return out
+
+        max_arg_regex_chars = entry.get("max_arg_regex_chars", DEFAULT_MAX_ARG_REGEX_CHARS)
+        if isinstance(max_arg_regex_chars, bool) or not isinstance(max_arg_regex_chars, int) or max_arg_regex_chars < 1:
+            raise PolicyLoadError(f"tool_capabilities['{tool_id}'].max_arg_regex_chars must be a positive integer.")
+
         try:
             caps[tool_id.strip()] = ToolCapability(
                 path_read_args=opt_str_tuple("path_read_args"),
@@ -161,6 +193,10 @@ def _parse_tool_capabilities(raw: Any) -> dict[str, ToolCapability]:
                 url_args=opt_str_tuple("url_args"),
                 shell_argv_arg=shell_argv_arg.strip() if isinstance(shell_argv_arg, str) else None,
                 pure=pure,
+                allowed_arg_names=allowed_arg_names,
+                arg_regex_rules=opt_regex_map("arg_regex_rules"),
+                arg_deny_regex_rules=opt_regex_map("arg_deny_regex_rules"),
+                max_arg_regex_chars=max_arg_regex_chars,
             )
         except ValueError as exc:
             raise PolicyLoadError(f"tool_capabilities['{tool_id}']: {exc}") from exc

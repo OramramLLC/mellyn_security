@@ -93,6 +93,7 @@ module = [
     "mellyn.airlock.process",
     "mellyn.airlock.proxy",
     "mellyn.egress.guards",
+    "mellyn.core.arg_rules",
     "mellyn.core.normalize",
     "mellyn.credentials",
     "mellyn.egress_proxy",
