@@ -160,46 +160,45 @@ class WindowsJob:
 
 
 def _resume_win32_threads_fallback(pid: int) -> bool:
-    if sys.platform != "win32":
-        return False
-    th32cs_snapthread = 0x00000004
-    thread_suspend_resume = 0x0002
-    invalid_handle = ctypes.c_void_p(-1).value
-    snap = _kernel32.CreateToolhelp32Snapshot(th32cs_snapthread, 0)
-    if not snap or snap == invalid_handle:
-        return False
-    resumed = False
-    try:
-        entry = _ThreadEntry32()
-        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
-        if _kernel32.Thread32First(snap, ctypes.byref(entry)):
-            while True:
-                if entry.th32OwnerProcessID == pid:
-                    th = _kernel32.OpenThread(thread_suspend_resume, False, entry.th32ThreadID)
-                    if th:
-                        try:
-                            prev = _kernel32.ResumeThread(th)
-                            if prev != 0xFFFFFFFF:
-                                resumed = True
-                        finally:
-                            _kernel32.CloseHandle(th)
-                if not _kernel32.Thread32Next(snap, ctypes.byref(entry)):
-                    break
-    finally:
-        _kernel32.CloseHandle(snap)
-    return resumed
+    if sys.platform == "win32":
+        th32cs_snapthread = 0x00000004
+        thread_suspend_resume = 0x0002
+        invalid_handle = ctypes.c_void_p(-1).value
+        snap = _kernel32.CreateToolhelp32Snapshot(th32cs_snapthread, 0)
+        if not snap or snap == invalid_handle:
+            return False
+        resumed = False
+        try:
+            entry = _ThreadEntry32()
+            entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+            if _kernel32.Thread32First(snap, ctypes.byref(entry)):
+                while True:
+                    if entry.th32OwnerProcessID == pid:
+                        th = _kernel32.OpenThread(thread_suspend_resume, False, entry.th32ThreadID)
+                        if th:
+                            try:
+                                prev = _kernel32.ResumeThread(th)
+                                if prev != 0xFFFFFFFF:
+                                    resumed = True
+                            finally:
+                                _kernel32.CloseHandle(th)
+                    if not _kernel32.Thread32Next(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            _kernel32.CloseHandle(snap)
+        return resumed
+    return False
 
 
 def _resume_win32_process(proc_handle: int | None, pid: int) -> None:
-    if sys.platform != "win32":
-        return
-    if proc_handle is not None and proc_handle > 0:
-        status = _ntdll.NtResumeProcess(proc_handle)
-        if status == 0:
+    if sys.platform == "win32":
+        if proc_handle is not None and proc_handle > 0:
+            status = _ntdll.NtResumeProcess(proc_handle)
+            if status == 0:
+                return
+        if _resume_win32_threads_fallback(pid):
             return
-    if _resume_win32_threads_fallback(pid):
-        return
-    raise OSError(f"Failed to resume suspended Win32 child process {pid}.")
+        raise OSError(f"Failed to resume suspended Win32 child process {pid}.")
 
 
 def _extract_win32_popen_handle(proc: subprocess.Popen[bytes]) -> int | None:
