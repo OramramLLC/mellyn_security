@@ -107,6 +107,9 @@ from mellyn.core.scan_text import (
     SPLIT_COVERAGE_MIN_CANARY_CHARS as SPLIT_COVERAGE_MIN_CANARY_CHARS,
 )
 from mellyn.core.scan_text import (
+    inspect_base64_image as inspect_base64_image,
+)
+from mellyn.core.scan_text import (
     invisible_unicode_tools as invisible_unicode_tools,
 )
 from mellyn.core.scan_text import (
@@ -157,6 +160,7 @@ __all__ = [
     "canary_present_in_json",
     "canary_present_in_text",
     "extract_split_canary_views",
+    "inspect_base64_image",
     "invisible_unicode_tools",
     "normalize_scan_text",
     "redact_canaries_in_text",
@@ -170,6 +174,8 @@ __all__ = [
     "strip_invisible_unicode",
     "unescape_text",
 ]
+
+_DATA_URI_PREFIX_RE = re.compile(r"(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*;base64,$")
 
 
 def _scan_blocked_patterns(
@@ -223,6 +229,30 @@ def _scan_high_entropy(
 ) -> tuple[str, bool]:
     entropy_hit = False
 
+    def _scan_image_metadata(meta_texts: tuple[str, ...]) -> bool:
+        nonlocal entropy_hit
+        meta_hit = False
+        for meta_text in meta_texts:
+            if not meta_text:
+                continue
+            _, hit = _scan_high_entropy(
+                meta_text,
+                field_path=f"{field_path}#meta",
+                entropy_threshold=entropy_threshold,
+                min_entropy_length=min_entropy_length,
+                findings=findings,
+            )
+            if hit:
+                meta_hit = True
+                entropy_hit = True
+        return meta_hit
+
+    img_fmt, img_meta = inspect_base64_image(sanitized)
+    if img_fmt is not None:
+        if _scan_image_metadata(img_meta):
+            return "[REDACTED_HIGH_ENTROPY]", True
+        return sanitized, False
+
     def _record(rule_id: str, matched: str) -> str:
         nonlocal entropy_hit
         entropy_hit = True
@@ -260,6 +290,14 @@ def _scan_high_entropy(
 
     def _redact_standalone(m: re.Match[str]) -> str:
         candidate = m.group(1)
+        prefix_slice = sanitized[max(0, m.start(1) - 128) : m.start(1)]
+        prefix_match = _DATA_URI_PREFIX_RE.search(prefix_slice)
+        inspect_target = f"{prefix_match.group(0)}{candidate}" if prefix_match is not None else candidate
+        cand_fmt, cand_meta = inspect_base64_image(inspect_target)
+        if cand_fmt is not None:
+            if _scan_image_metadata(cand_meta):
+                return "[REDACTED_HIGH_ENTROPY]"
+            return candidate
         if _is_high_entropy_candidate(
             candidate, threshold=entropy_threshold, min_length=min_entropy_length, contextual=False
         ):

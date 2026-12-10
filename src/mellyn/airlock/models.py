@@ -459,6 +459,7 @@ class AirlockPolicy(_StrictAirlockModel):
     allowed_tools: list[str] = Field(default_factory=list)
     agbom_pins: dict[str, str] = Field(default_factory=dict)
     manifest_sha256: str | None = None
+    unpinned_tool_policy: Literal["aad_fire", "filter"] = "aad_fire"
     # Pin for the server's `initialize` `instructions` text (`engine.compute_instructions_pin`). Without a pin the
     # proxy strips `instructions` (unpinned text the model would read); a mismatch with a pin fires AAD.
     instructions_sha256: str | None = None

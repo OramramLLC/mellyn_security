@@ -33,6 +33,7 @@ from mellyn.airlock.models import (
     ToolDefinition,
     ToolPolicyRule,
 )
+from mellyn.core.agbom import compute_tool_definition_pin, evaluate_tools_list_pins
 from mellyn.core.normalize import (
     JsonObject,
     JsonValue,
@@ -90,7 +91,7 @@ def _uri_scheme(value: str) -> str | None:
 
 def compute_tool_pin(tool: ToolDefinition) -> str:
     """Compute the AgBOM SHA-256 digest of a single `ToolDefinition` over its exact wire form."""
-    return sha256_exact(tool.wire_dict())
+    return compute_tool_definition_pin(tool.wire_dict())
 
 
 def compute_manifest_pin(tools: Sequence[ToolDefinition]) -> str:
@@ -137,76 +138,59 @@ def _scan_with_policy(payload: JsonValue, policy: AirlockPolicy) -> EgressScanRe
     )
 
 
+def verify_and_filter_tools_list(
+    tools: Sequence[ToolDefinition], policy: AirlockPolicy
+) -> tuple[Verdict, list[ToolDefinition], tuple[str, ...]]:
+    """
+    Verify downstream MCP `tools/list` definitions against pinned SHA-256 AgBOM hashes, and optionally
+    strip unpinned additive tools when `policy.unpinned_tool_policy == "filter"`.
+
+    Fails closed (`verdict_allow=False`):
+      - Invisible Unicode, duplicate names, or canonicalization errors anywhere in manifest -> `AAD_FIRE`.
+      - Missing AgBOM pins (`agbom_pins` empty and `manifest_sha256 is None`) -> `BLOCK`.
+      - Per-tool AgBOM pin mismatch (even 1 byte) or manifest mismatch (under `"aad_fire"`) -> `AAD_FIRE`.
+      - Unpinned additive tools -> `AAD_FIRE` under `"aad_fire"`; stripped with `WARN` under `"filter"`.
+    """
+    raw_manifest: list[JsonObject] = [t.wire_dict() for t in tools]
+    pin_result = evaluate_tools_list_pins(
+        raw_manifest,
+        per_tool_pins=policy.agbom_pins,
+        manifest_sha256=policy.manifest_sha256,
+        unpinned_tool_policy=policy.unpinned_tool_policy,
+    )
+    if not pin_result.ok:
+        severity: Literal["BLOCK", "AAD_FIRE"] = "BLOCK" if pin_result.severity == "BLOCK" else "AAD_FIRE"
+        return (
+            _deny(
+                severity=severity,
+                rule_id=pin_result.rule_id,
+                reason=pin_result.reason,
+                artifact_sha256=pin_result.artifact_sha256,
+            ),
+            [],
+            (),
+        )
+    kept_tools = [tools[idx] for idx in pin_result.kept_indices]
+    kept_payload: list[JsonValue] = [t.wire_dict() for t in kept_tools]
+    verdict = Verdict(
+        verdict_allow=True,
+        severity=pin_result.severity,
+        rule_id=pin_result.rule_id,
+        reason=pin_result.reason,
+        artifact_sha256=pin_result.artifact_sha256,
+        redacted_payload=kept_payload,
+    )
+    return verdict, kept_tools, pin_result.stripped_names
+
+
 def verify_tools_list(tools: Sequence[ToolDefinition], policy: AirlockPolicy) -> Verdict:
     """
     Verify downstream MCP `tools/list` definitions against pinned SHA-256 AgBOM hashes.
 
-    Fails closed (`verdict_allow=False`):
-      - Invisible Unicode tag/zero-width/bidi characters anywhere in manifest -> `AAD_FIRE`.
-      - Missing AgBOM pins (`agbom_pins` empty and `manifest_sha256 is None`) -> `BLOCK`.
-      - Manifest hash mismatch, unpinned tool, or per-tool AgBOM pin mismatch -> `AAD_FIRE`.
+    Delegates to `verify_and_filter_tools_list` and returns its `Verdict`.
     """
-    raw_manifest: list[JsonValue] = [t.wire_dict() for t in tools]
-    try:
-        artifact_sha256 = sha256_exact(raw_manifest)
-    except (TypeError, ValueError) as exc:
-        return _deny(
-            severity="AAD_FIRE",
-            rule_id="airlock.manifest_canonicalization_error",
-            reason=f"Tool manifest is not strict JSON: {exc}",
-            artifact_sha256=_safe_artifact_sha256(raw_manifest),
-        )
-
-    if has_invisible_unicode(raw_manifest):
-        return _deny(
-            severity="AAD_FIRE",
-            rule_id="airlock.invisible_unicode_injection",
-            reason="Invisible Unicode format/tag characters detected in downstream tool definition.",
-            artifact_sha256=artifact_sha256,
-        )
-
-    if not policy.agbom_pins and policy.manifest_sha256 is None:
-        return _deny(
-            severity="BLOCK",
-            rule_id="airlock.missing_agbom_pin",
-            reason="AirlockPolicy does not pin any AgBOM tool or manifest digests (fail-closed).",
-            artifact_sha256=artifact_sha256,
-        )
-
-    if policy.manifest_sha256 is not None and artifact_sha256 != policy.manifest_sha256:
-        return _deny(
-            severity="AAD_FIRE",
-            rule_id="airlock.agbom_manifest_mismatch",
-            reason="Downstream tools/list manifest SHA-256 does not match pinned AgBOM digest.",
-            artifact_sha256=artifact_sha256,
-        )
-
-    if policy.agbom_pins:
-        for tool in tools:
-            pinned_hash = policy.agbom_pins.get(tool.name)
-            if pinned_hash is None:
-                return _deny(
-                    severity="AAD_FIRE",
-                    rule_id="airlock.agbom_unpinned_tool",
-                    reason=f"Downstream tool '{tool.name}' has no pinned AgBOM digest.",
-                    artifact_sha256=artifact_sha256,
-                )
-            if compute_tool_pin(tool) != pinned_hash:
-                return _deny(
-                    severity="AAD_FIRE",
-                    rule_id="airlock.agbom_pin_mismatch",
-                    reason=f"AgBOM SHA-256 mismatch for tool '{tool.name}' (possible rug pull).",
-                    artifact_sha256=artifact_sha256,
-                )
-
-    return Verdict(
-        verdict_allow=True,
-        severity="ALLOW",
-        rule_id="airlock.agbom_verified",
-        reason="Downstream tool manifest matches pinned AgBOM SHA-256 digests.",
-        artifact_sha256=artifact_sha256,
-        redacted_payload=raw_manifest,
-    )
+    verdict, _kept, _stripped = verify_and_filter_tools_list(tools, policy)
+    return verdict
 
 
 def _has_trailing_space_or_dot_segment(normalized_posix: str) -> bool:

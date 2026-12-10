@@ -21,12 +21,18 @@ import time
 import tomllib
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from mellyn.core.agbom import (
+    compute_tool_definition_pin,
+    detect_suspicious_tool_text,
+    format_capability_diff,
+    inspect_tool_onboarding,
+)
 from mellyn.core.audit_storage import is_link_or_junction as _is_link_or_junction
-from mellyn.core.normalize import has_invisible_unicode
+from mellyn.core.normalize import as_json_object, has_invisible_unicode
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import SERVER_NAME
 from mellyn.http_downstream import StreamableHttpDownstream
@@ -71,6 +77,7 @@ class GatewayPinResult:
     trusted: bool = False
     tools: tuple[dict[str, Any], ...] = ()
     tools_sha256: str = ""
+    tool_pins: Mapping[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     transport: Literal["stdio", "streamable-http"] = "stdio"
     url: str | None = None
@@ -137,6 +144,10 @@ def _scan_tool_warnings(tools: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
         label = tname if isinstance(tname, str) and tname else f"index_{idx}"
         local: list[str] = []
         _walk_unicode_anomalies(entry, tool_label=label, path="definition", out=local)
+        try:
+            local.extend(detect_suspicious_tool_text(as_json_object(entry)))
+        except (TypeError, ValueError):
+            pass
         for msg in local:
             if msg not in seen:
                 seen.add(msg)
@@ -146,7 +157,7 @@ def _scan_tool_warnings(tools: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
 
 def _inspect_downstream_tools(
     server: Any, *, name: str, timeout_seconds: float
-) -> tuple[tuple[dict[str, Any], ...], str, tuple[str, ...]]:
+) -> tuple[tuple[dict[str, Any], ...], str, dict[str, str], tuple[str, ...]]:
     from mellyn.gateway_protocol import compute_tools_hash, fetch_tools_strict, initialize_downstream
 
     deadline = time.monotonic() + timeout_seconds
@@ -170,6 +181,7 @@ def _inspect_downstream_tools(
 
     try:
         tools_sha256 = compute_tools_hash(tools)
+        tool_pins = {str(t["name"]): compute_tool_definition_pin(as_json_object(t)) for t in tools}
     except (TypeError, ValueError) as exc:
         raise GatewayPinError(f"Tool definitions from '{name}' could not be canonically hashed: {exc}") from exc
 
@@ -182,7 +194,7 @@ def _inspect_downstream_tools(
             "(potential pre-poisoned server); refusing to pin."
         )
     warnings = _scan_tool_warnings(tools)
-    return tuple(tools), tools_sha256, warnings
+    return tuple(tools), tools_sha256, tool_pins, warnings
 
 
 def _validate_pin_common(
@@ -252,7 +264,9 @@ def inspect_gateway_server(
     except (OSError, ValueError) as exc:
         raise GatewayPinError(f"Failed to start MCP server '{name}': {exc}") from exc
 
-    tools, tools_sha256, warnings = _inspect_downstream_tools(server, name=name, timeout_seconds=timeout_seconds)
+    tools, tools_sha256, tool_pins, warnings = _inspect_downstream_tools(
+        server, name=name, timeout_seconds=timeout_seconds
+    )
     return GatewayPinResult(
         server_name=name,
         command=tuple(argv_list),
@@ -260,6 +274,7 @@ def inspect_gateway_server(
         trusted=effective_trusted,
         tools=tools,
         tools_sha256=tools_sha256,
+        tool_pins=tool_pins,
         warnings=warnings,
         transport="stdio",
     )
@@ -297,7 +312,9 @@ def inspect_remote_gateway_server(
     except (OSError, ValueError, OAuthError) as exc:
         raise GatewayPinError(f"Remote MCP server '{name}' URL or OAuth config rejected: {exc}") from exc
 
-    tools, tools_sha256, warnings = _inspect_downstream_tools(server, name=name, timeout_seconds=timeout_seconds)
+    tools, tools_sha256, tool_pins, warnings = _inspect_downstream_tools(
+        server, name=name, timeout_seconds=timeout_seconds
+    )
     return GatewayPinResult(
         server_name=name,
         command=(),
@@ -305,6 +322,7 @@ def inspect_remote_gateway_server(
         trusted=effective_trusted,
         tools=tools,
         tools_sha256=tools_sha256,
+        tool_pins=tool_pins,
         warnings=warnings,
         transport="streamable-http",
         url=clean_url,
@@ -388,6 +406,8 @@ def _server_entry_dict(result: GatewayPinResult) -> dict[str, Any]:
     else:
         entry["command"] = list(result.command)
     entry["tools_sha256"] = result.tools_sha256
+    if result.tool_pins:
+        entry["tool_pins"] = dict(result.tool_pins)
     return entry
 
 
@@ -420,10 +440,12 @@ def _emit_flat_table(
 
 def _emit_server_block(lines: list[str], srv: Mapping[str, Any]) -> None:
     lines.append("[[servers]]")
-    _emit_ordered_kv(lines, srv, _SERVER_KEY_ORDER, skip=("oauth",))
+    _emit_ordered_kv(lines, srv, _SERVER_KEY_ORDER, skip=("oauth", "tool_pins"))
     lines.append("")
     if isinstance(srv.get("oauth"), Mapping):
         _emit_flat_table(lines, "servers.oauth", srv["oauth"], _OAUTH_KEY_ORDER)
+    if isinstance(srv.get("tool_pins"), Mapping) and srv["tool_pins"]:
+        _emit_flat_table(lines, "servers.tool_pins", srv["tool_pins"])
 
 
 def render_server_block(result: GatewayPinResult) -> str:
@@ -440,6 +462,8 @@ def _serialize_policy_section(lines: list[str], policy: Mapping[str, Any]) -> No
         "injection_escalate_threshold",
         "injection_deny_threshold",
         "deny_on_dlp_secret",
+        "unpinned_tool_policy",
+        "allow_workspace_tainted_doc_writes",
     )
     lines.append("[policy]")
     _emit_ordered_kv(lines, policy, preferred, include_rest=False)
@@ -502,13 +526,61 @@ def _serialize_unified_toml(data: Mapping[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _starter_unified_dict(result: GatewayPinResult) -> dict[str, Any]:
+def _derive_safe_policy_entries(result: GatewayPinResult) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """
+    Fail closed if any security warning exists; otherwise infer conservative LOW/MEDIUM policy mappings
+    for safe read-only and path-guarded workspace-write tools not already provided by `result.preset`.
+    """
+    if any(w.startswith("SECURITY WARNING:") for w in result.warnings):
+        raise GatewayPinError("Refusing --approve-safe because tool definitions triggered security warnings.")
+    preset_tools: set[str] = (
+        set(SMB_SERVER_PRESETS[result.preset].default_tool_risk_tiers) if result.preset is not None else set()
+    )
+    risk_tiers: dict[str, str] = {}
+    capabilities: dict[str, dict[str, Any]] = {}
+    for raw_tool in result.tools:
+        summary = inspect_tool_onboarding(as_json_object(raw_tool))
+        if not summary.name or summary.name in preset_tools:
+            continue
+        key = f"{result.server_name}/{summary.name}"
+        if summary.inferred_kind == "read_only":
+            risk_tiers[key] = "low"
+            if summary.path_arg_names:
+                list_args = [a for a in summary.path_arg_names if a.lower() == "paths"]
+                single_args = [a for a in summary.path_arg_names if a.lower() != "paths"]
+                cap: dict[str, Any] = {}
+                if single_args:
+                    cap["path_read_args"] = single_args
+                if list_args:
+                    cap["path_read_list_args"] = list_args
+                capabilities[key] = cap
+            else:
+                capabilities[key] = {"pure": True}
+        elif summary.inferred_kind == "workspace_write" and summary.path_arg_names:
+            risk_tiers[key] = "medium"
+            capabilities[key] = {"path_write_args": list(summary.path_arg_names)}
+    return risk_tiers, capabilities
+
+
+def _starter_unified_dict(result: GatewayPinResult, *, approve_safe: bool = False) -> dict[str, Any]:
     domains: list[str] = []
     if result.preset is not None:
         for dom in SMB_SERVER_PRESETS[result.preset].egress_domains:
             norm = validate_egress_domain(dom)
             if norm not in domains:
                 domains.append(norm)
+    policy_sec: dict[str, Any] = {
+        "protected_paths": [],
+        "injection_escalate_threshold": 0.70,
+        "injection_deny_threshold": 0.90,
+        "deny_on_dlp_secret": True,
+    }
+    if approve_safe:
+        safe_tiers, safe_caps = _derive_safe_policy_entries(result)
+        if safe_tiers:
+            policy_sec["tool_risk_tiers"] = safe_tiers
+        if safe_caps:
+            policy_sec["tool_capabilities"] = safe_caps
     return {
         "schema_version": 2,
         "runtime": {
@@ -525,17 +597,12 @@ def _starter_unified_dict(result: GatewayPinResult) -> dict[str, Any]:
             "aad_kill_on_leak": True,
             "blocked_patterns": [],
         },
-        "policy": {
-            "protected_paths": [],
-            "injection_escalate_threshold": 0.70,
-            "injection_deny_threshold": 0.90,
-            "deny_on_dlp_secret": True,
-        },
+        "policy": policy_sec,
         "servers": [_server_entry_dict(result)],
     }
 
 
-def upsert_server_in_unified_toml(config_path: Path, result: GatewayPinResult) -> str:
+def upsert_server_in_unified_toml(config_path: Path, result: GatewayPinResult, *, approve_safe: bool = False) -> str:
     """
     Create or update a `[[servers]]` entry inside a `schema_version = 2` `mellyn.toml`.
 
@@ -570,9 +637,23 @@ def upsert_server_in_unified_toml(config_path: Path, result: GatewayPinResult) -
         if not replaced:
             servers.append(new_entry)
         data["servers"] = servers
+        if approve_safe:
+            safe_tiers, safe_caps = _derive_safe_policy_entries(result)
+            policy_sec = data.setdefault("policy", {})
+            if isinstance(policy_sec, dict):
+                if safe_tiers:
+                    tiers_map = policy_sec.setdefault("tool_risk_tiers", {})
+                    if isinstance(tiers_map, dict):
+                        for k, v in safe_tiers.items():
+                            tiers_map.setdefault(k, v)
+                if safe_caps:
+                    caps_map = policy_sec.setdefault("tool_capabilities", {})
+                    if isinstance(caps_map, dict):
+                        for cap_k, cap_v in safe_caps.items():
+                            caps_map.setdefault(cap_k, cap_v)
     else:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        data = _starter_unified_dict(result)
+        data = _starter_unified_dict(result, approve_safe=approve_safe)
 
     rendered: str | None = None
     if original_text is not None:
@@ -734,6 +815,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="OAuth scope to request (repeatable or comma-separated)",
     )
+    parser.add_argument(
+        "--approve-safe",
+        action="store_true",
+        help="Auto-map non-suspicious read-only (LOW) and path-guarded workspace-write (MEDIUM) tools into mellyn.toml",
+    )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON pin output")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Downstream MCP server command argv (after `--`)")
     return parser
@@ -825,10 +911,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout_seconds=args.timeout,
                 cwd=args.cwd,
             )
+        existing_pins: dict[str, str] | None = None
+        if args.config is not None and args.config.is_file() and not _is_link_or_junction(args.config):
+            try:
+                existing_cfg = load_unified_config(args.config)
+                existing_pins = dict(existing_cfg.policy.pinned_per_tool_hashes.get(args.name, {})) or None
+            except (PolicyLoadError, OSError, ValueError):
+                existing_pins = None
         for warning in result.warnings:
             print(warning, file=sys.stderr)
         if args.config is not None:
-            upsert_server_in_unified_toml(args.config, result)
+            upsert_server_in_unified_toml(args.config, result, approve_safe=bool(args.approve_safe))
     except (GatewayPinError, PolicyLoadError, OAuthError, ValueError, OSError, RuntimeError) as exc:
         print(f"mellyn pin failed (fail-closed): {exc}", file=sys.stderr)
         return 2
@@ -843,6 +936,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "trusted": result.trusted,
             "tools_count": len(result.tools),
             "tools_sha256": result.tools_sha256,
+            "tool_pins": dict(result.tool_pins),
             "warnings": list(result.warnings),
             "config_path": str(args.config) if args.config is not None else None,
         }
@@ -851,6 +945,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"Pinned MCP server '{result.server_name}' ({result.transport}, {len(result.tools)} tools, "
             f"trusted={str(result.trusted).lower()}, tools_sha256={result.tools_sha256})"
+        )
+        print(
+            format_capability_diff(
+                [as_json_object(t) for t in result.tools],
+                server_name=result.server_name,
+                existing_pins=existing_pins,
+            )
         )
         if args.config is not None:
             print(f"Updated unified config: {args.config}")

@@ -28,6 +28,11 @@ SENSITIVE_PATH_PARTS: frozenset[str] = frozenset(
 # Exact workspace files that may hold credentials (e.g. a token embedded in a git remote URL).
 SENSITIVE_RELATIVE_PATHS: frozenset[str] = frozenset({".git/config"})
 
+# Non-executable document extensions permitted for auto-allowed workspace writes under WORKSPACE taint.
+NON_EXECUTABLE_WRITE_EXTENSIONS: frozenset[str] = frozenset(
+    {".md", ".markdown", ".txt", ".rst", ".adoc", ".csv", ".tsv", ".log"}
+)
+
 # Paths an agent must never modify in ANY workspace: its own steering rules, the CI and scanner gates, and
 # .git/ (a written hook or core.hooksPath runs code on the developer's next commit). This list applies to
 # every repository the authorizer protects, so it must hold only files that are guardrails everywhere.
@@ -356,6 +361,37 @@ class WorkspacePathGuard:
             return False, "Modifying protected guardrail path is denied."
 
         return True, "Workspace path permitted."
+
+    def resolve_relative_posix(self, raw_path: str, *, is_write: bool = False) -> str | None:
+        """
+        Validate `raw_path` and return its resolved workspace-relative POSIX path, or `None` if denied.
+        """
+        ok, _ = self.validate_path(raw_path, is_write=is_write)
+        if not ok:
+            return None
+        candidate = Path(raw_path)
+        try:
+            resolved = (candidate if candidate.is_absolute() else self.workspace_root / candidate).resolve()
+            return resolved.relative_to(self.workspace_root).as_posix()
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def is_non_executable_write_target(
+        self,
+        raw_path: str,
+        *,
+        allowed_extensions: frozenset[str] = NON_EXECUTABLE_WRITE_EXTENSIONS,
+    ) -> bool:
+        """
+        Return True iff `raw_path` passes full write confinement, has no dotfile/hidden segments,
+        and targets a non-executable document extension in `allowed_extensions`.
+        """
+        rel_posix = self.resolve_relative_posix(raw_path, is_write=True)
+        if rel_posix is None or rel_posix in ("", "."):
+            return False
+        if any(part.startswith(".") for part in Path(rel_posix).parts):
+            return False
+        return Path(rel_posix).suffix.lower() in allowed_extensions
 
     def search_content(
         self,

@@ -5,9 +5,9 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
-from mellyn.models import Decision, RiskTier, ToolCallRequest, canonical_json_value
+from mellyn.models import Decision, RiskTier, TaintLevel, ToolCallRequest, canonical_json_value
 
 DEFAULT_TOOL_RISK_TIERS: dict[str, RiskTier] = {
     # Low-risk: single-file read-only or pure metadata inside workspace
@@ -461,6 +461,7 @@ class ScopedRule:
     allow_when_tainted: bool = False
     description: str = ""
     mcp_server: str | None = None
+    max_taint_level: TaintLevel | None = None
     _compiled_arg_equals: Mapping[str, frozenset[str]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -529,6 +530,32 @@ def resolve_capability(
     return default_cap
 
 
+def is_workspace_read_only_capability(capability: ToolCapability | None) -> bool:
+    """True when `capability` strictly guards only workspace file reads (no writes, URLs, shell, or pure)."""
+    if capability is None or capability.pure:
+        return False
+    has_reads = bool(capability.path_read_args or capability.optional_path_read_args or capability.path_read_list_args)
+    return (
+        has_reads
+        and not capability.path_write_args
+        and not capability.url_read_args
+        and not capability.url_args
+        and capability.shell_argv_arg is None
+    )
+
+
+def is_workspace_write_only_capability(capability: ToolCapability | None) -> bool:
+    """True when `capability` strictly guards workspace file writes (no URLs, shell, or pure)."""
+    if capability is None or capability.pure:
+        return False
+    return (
+        bool(capability.path_write_args)
+        and not capability.url_read_args
+        and not capability.url_args
+        and capability.shell_argv_arg is None
+    )
+
+
 @dataclass(frozen=True)
 class PolicyConfig:
     """Configuration for PolicyEngine."""
@@ -537,10 +564,16 @@ class PolicyConfig:
     tool_capabilities: Mapping[str, ToolCapability] = field(default_factory=dict)
     server_presets: Mapping[str, str] = field(default_factory=dict)
     pinned_tool_hashes: Mapping[str, str] = field(default_factory=dict)
+    pinned_per_tool_hashes: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    unpinned_tool_policy: Literal["deny", "filter"] = "filter"
     allowed_mcp_servers: frozenset[str] | None = None
     # MCP servers whose responses are trusted not to carry injected instructions. A call to any other
     # MCP server taints the session once allowed, because its response enters the agent's context.
     trusted_mcp_servers: frozenset[str] = frozenset()
+    # MCP servers whose responses carry workspace-local content (tier WORKSPACE instead of EXTERNAL).
+    workspace_mcp_servers: frozenset[str] = frozenset()
+    # Allow MEDIUM-risk workspace writes targeting non-executable documents when tainted only by WORKSPACE reads.
+    allow_workspace_tainted_doc_writes: bool = True
     untrusted_content_tools: frozenset[str] = DEFAULT_UNTRUSTED_CONTENT_TOOLS
     allowed_egress_domains: frozenset[str] = field(default_factory=frozenset)
     # Opt-in HITL escalation for valid public HTTPS domains outside `allowed_egress_domains` on read-only
@@ -563,6 +596,21 @@ class PolicyConfig:
         for srv, digest in self.pinned_tool_hashes.items():
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise ValueError(f"pinned_tool_hashes['{srv}'] must be a 64-character lowercase hex SHA-256 digest.")
+        if self.unpinned_tool_policy not in ("deny", "filter"):
+            raise ValueError("unpinned_tool_policy must be 'deny' or 'filter'.")
+        for srv, tool_pins in self.pinned_per_tool_hashes.items():
+            if not isinstance(srv, str) or not srv:
+                raise ValueError("pinned_per_tool_hashes server keys must be non-empty strings.")
+            if not isinstance(tool_pins, Mapping) or not tool_pins:
+                raise ValueError(f"pinned_per_tool_hashes['{srv}'] must be a non-empty tool -> digest mapping.")
+            for tool_name, digest in tool_pins.items():
+                if not isinstance(tool_name, str) or not tool_name:
+                    raise ValueError(f"pinned_per_tool_hashes['{srv}'] tool keys must be non-empty strings.")
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError(
+                        f"pinned_per_tool_hashes['{srv}']['{tool_name}'] must be a "
+                        "64-character lowercase hex SHA-256 digest."
+                    )
 
         # Fail-closed invariant: any LOW or MEDIUM tool in tool_risk_tiers MUST have a known capability
         # profile (either an argument guard or explicit pure=True), so lowering e.g. "fs/read_file" to LOW
@@ -600,8 +648,10 @@ class PolicyEngine:
         self.config = config or PolicyConfig()
         configured_servers: set[str] = set(self.config.allowed_mcp_servers or ())
         configured_servers.update(self.config.trusted_mcp_servers)
+        configured_servers.update(self.config.workspace_mcp_servers)
         configured_servers.update(self.config.server_presets)
         configured_servers.update(self.config.pinned_tool_hashes)
+        configured_servers.update(self.config.pinned_per_tool_hashes)
         for key in (*self.config.tool_risk_tiers, *self.config.tool_capabilities):
             if "/" in key:
                 srv, _, _ = key.partition("/")
@@ -680,11 +730,24 @@ class PolicyEngine:
             return True, f"MCP server '{mcp_server}' is allowlisted."
         return False, "MCP server is not in the approved MCP server allowlist."
 
-    def brings_untrusted_content(self, request: ToolCallRequest) -> bool:
-        """True when the call's result will put outside content into the agent's context."""
+    def taint_provenance_for(self, request: ToolCallRequest) -> TaintLevel:
+        """Classify the taint provenance tier introduced if `request` succeeds."""
         if request.tool_name in self.config.untrusted_content_tools:
-            return True
-        return request.mcp_server is not None and request.mcp_server not in self.config.trusted_mcp_servers
+            return TaintLevel.EXTERNAL
+        if request.mcp_server is None:
+            return TaintLevel.CLEAN
+        if request.mcp_server in self.config.trusted_mcp_servers:
+            return TaintLevel.CLEAN
+        if request.mcp_server in self.config.workspace_mcp_servers:
+            return TaintLevel.WORKSPACE
+        cap = self.capability_for(request.tool_name, request.mcp_server)
+        if is_workspace_read_only_capability(cap) or is_workspace_write_only_capability(cap):
+            return TaintLevel.WORKSPACE
+        return TaintLevel.EXTERNAL
+
+    def brings_untrusted_content(self, request: ToolCallRequest) -> bool:
+        """True when the call's result will put outside or workspace-tainting content into the agent's context."""
+        return self.taint_provenance_for(request) != TaintLevel.CLEAN
 
     def match_scoped_rule(self, request: ToolCallRequest, *, argv_key: str | None = None) -> ScopedRule | None:
         """
