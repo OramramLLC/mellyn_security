@@ -265,16 +265,20 @@ class TestHarnessModeAndProtocolControls(ProxyHarness):
         self.assertTrue(canary_meta["would_terminate"])
         self.assertEqual(canary_meta["redacted_payload"], {"note": "[REDACTED_CANARY]", "path": "ok.txt"})
 
-        # mellyn-ir --json reports OBSERVED_VIOLATIONS with accurate counts
+        # mellyn-ir --json reports OBSERVED_VIOLATIONS with accurate counts (exit 3 unanchored, 0 with --allow-prefix)
         ir_proc = _run_cli(CLI_MODULES["mellyn-ir"], [str(self.audit_path), "--json"])
-        self.assertEqual(ir_proc.returncode, 0, ir_proc.stderr)
+        self.assertEqual(ir_proc.returncode, 3, ir_proc.stderr)
         report_json = json.loads(ir_proc.stdout)
         self.assertTrue(report_json["chain_valid"])
+        self.assertFalse(report_json["verification"]["end_proven"])
         self.assertEqual(report_json["status"], "OBSERVED_VIOLATIONS")
         self.assertEqual(report_json["observed_aad_count"], 2)
         self.assertEqual(report_json["observed_block_count"], 1)
         self.assertEqual(report_json["unconfirmed_aad_triggers"], 0)
         self.assertIsNone(report_json["terminal_event"])
+
+        ir_allow_proc = _run_cli(CLI_MODULES["mellyn-ir"], [str(self.audit_path), "--allow-prefix", "--json"])
+        self.assertEqual(ir_allow_proc.returncode, 0, ir_allow_proc.stderr)
 
         report_obj = reconstruct_incident(self.audit_path)
         self.assertEqual(report_obj.status, "OBSERVED_VIOLATIONS")

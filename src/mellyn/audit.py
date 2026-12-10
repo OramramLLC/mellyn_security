@@ -31,11 +31,17 @@ from mellyn.core.audit import (
 from mellyn.core.audit import (
     split_audit_lines as split_audit_lines,
 )
+from mellyn.core.audit_signing import (
+    CheckpointStore,
+    LedgerCheckpoint,
+    LedgerSigningKey,
+    LedgerVerifier,
+)
 from mellyn.core.scan_secrets import (
     SECRET_REDACTION_PATTERNS as SECRET_REDACTION_PATTERNS,
 )
 from mellyn.core.scan_secrets import redact_core_secrets
-from mellyn.egress.guards import LEDGER_FILE_SUFFIXES, OwnedFile
+from mellyn.egress.guards import OwnedFile
 from mellyn.models import Decision, RiskTier, TaintSource, canonical_json, canonical_json_value, utc_now
 
 GENESIS_PREV_HASH = _CORE_GENESIS_PREV_HASH
@@ -60,6 +66,12 @@ class ChainVerificationResult:
     reason: str | None
     ledger_format: str | None = None
     segment_count: int = 1
+    end_proven: bool = False
+    end_proof: str = "none"
+    signed: bool = False
+    signature_verified: bool = False
+    sealed: bool = False
+    key_id: str | None = None
 
 
 def redact_text(value: str) -> str:
@@ -125,21 +137,55 @@ def _to_chain_result(res: CoreLedgerVerification) -> ChainVerificationResult:
         reason=res.reason,
         ledger_format=res.ledger_format,
         segment_count=res.segment_count,
+        end_proven=res.end_proven,
+        end_proof=res.end_proof,
+        signed=res.signed,
+        signature_verified=res.signature_verified,
+        sealed=res.sealed,
+        key_id=res.key_id,
     )
 
 
-def verify_gateway_audit_lines(lines: Sequence[str], *, anchor: LedgerAnchor | None = None) -> ChainVerificationResult:
+def verify_gateway_audit_lines(
+    lines: Sequence[str],
+    *,
+    anchor: LedgerAnchor | None = None,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+) -> ChainVerificationResult:
     """Verify hash-chain links across JSONL lines via the single `mellyn.core.audit` verifier."""
-    return _to_chain_result(verify_ledger_lines_core(lines, anchor=anchor))
+    return _to_chain_result(
+        verify_ledger_lines_core(
+            lines,
+            anchor=anchor,
+            verifier=verifier,
+            checkpoint=checkpoint,
+            require_signed=require_signed,
+        )
+    )
 
 
-def verify_gateway_audit_file(path: Path, *, anchor: LedgerAnchor | None = None) -> ChainVerificationResult:
+def verify_gateway_audit_file(
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None = None,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+) -> ChainVerificationResult:
     """Verify hash-chain integrity on a ledger file on disk (fails closed on symlink/unreadable/missing files)."""
     if path.is_symlink() or path.parent.is_symlink():
         raise AuditChainError(f"Refusing symlink audit log path '{path}'.")
     if not path.is_file():
         raise AuditChainError(f"Audit log file does not exist: '{path}'.")
-    res = verify_ledger_file_core(path, anchor=anchor)
+    res = verify_ledger_file_core(
+        path,
+        anchor=anchor,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+    )
     if not res.valid and res.reason and res.reason.startswith("Could not read audit ledger:"):
         raise AuditChainError(res.reason)
     return _to_chain_result(res)
@@ -317,6 +363,8 @@ class AuditLogger:
             self._record_core_entry(self._core.rotation_entry)
         if self._core.segment_rotation_entry is not None:
             self._record_core_entry(self._core.segment_rotation_entry)
+        if self._core.recovery_entry is not None:
+            self._record_core_entry(self._core.recovery_entry)
 
     @classmethod
     def open_chained(
@@ -330,6 +378,10 @@ class AuditLogger:
         exclusive_writer: bool = False,
         max_segment_bytes: int | None = None,
         max_segment_entries: int | None = None,
+        signer: LedgerSigningKey | None = None,
+        checkpoint_store: CheckpointStore | None = None,
+        seal_on_close: bool = False,
+        record_recovery: bool = False,
     ) -> tuple[AuditLogger, LedgerHandle]:
         """
         Verify any existing ledger at `path` fail-closed (rotating unchained or v1 logs aside), then open for
@@ -401,6 +453,73 @@ class AuditLogger:
                 },
             }
 
+        def _seal_event(
+            sealed_entry_count: int,
+            sealed_last_seq: int,
+            sealed_last_hash: str,
+            segment_index: int,
+            reason: str,
+        ) -> dict[str, Any]:
+            return {
+                "audit_id": f"aud_{secrets.token_hex(12)}",
+                "timestamp": utc_now().isoformat(),
+                "session_id": "system",
+                "tool_name": "audit/ledger",
+                "mcp_server": None,
+                "decision": "ledger_sealed",
+                "risk_tier": RiskTier.LOW.value,
+                "tainted": False,
+                "taint_sources": [],
+                "args_sha256": sealed_last_hash,
+                "reasons": [reason],
+                "policy_id": "audit.seal",
+                "grant_id": None,
+                "event_type": "ledger_sealed",
+                "taint_count": 0,
+                "enforcement_mode": enforcement_mode,
+                "metadata": {
+                    "event_type": "ledger_sealed",
+                    "sealed_entry_count": sealed_entry_count,
+                    "sealed_last_seq": sealed_last_seq,
+                    "sealed_last_hash": sealed_last_hash,
+                    "segment_index": segment_index,
+                },
+            }
+
+        def _recovery_event(
+            recovered_from_seq: int,
+            recovered_from_hash: str,
+            segment_index: int,
+        ) -> dict[str, Any]:
+            return {
+                "audit_id": f"aud_{secrets.token_hex(12)}",
+                "timestamp": utc_now().isoformat(),
+                "session_id": "system",
+                "tool_name": "audit/ledger",
+                "mcp_server": None,
+                "decision": "ledger_recovery",
+                "risk_tier": RiskTier.LOW.value,
+                "tainted": False,
+                "taint_sources": [],
+                "args_sha256": recovered_from_hash,
+                "reasons": [
+                    f"Reopened unsealed audit ledger from seq {recovered_from_seq} "
+                    "(prior process exited without a shutdown seal)."
+                ],
+                "policy_id": "audit.recovery",
+                "grant_id": None,
+                "event_type": "ledger_recovery",
+                "taint_count": 0,
+                "enforcement_mode": enforcement_mode,
+                "metadata": {
+                    "event_type": "ledger_recovery",
+                    "recovered_from_seq": recovered_from_seq,
+                    "recovered_from_hash": recovered_from_hash,
+                    "segment_index": segment_index,
+                    "prior_end_unsealed": True,
+                },
+            }
+
         try:
             core = CoreAuditLedger(
                 path,
@@ -415,6 +534,12 @@ class AuditLogger:
                 max_segment_bytes=max_segment_bytes,
                 max_segment_entries=max_segment_entries,
                 segment_rotation_event_factory=_segment_rotation_event,
+                signer=signer,
+                checkpoint_store=checkpoint_store,
+                seal_on_close=seal_on_close,
+                record_recovery=record_recovery,
+                seal_event_factory=_seal_event,
+                recovery_event_factory=_recovery_event,
             )
         except (LedgerIntegrityError, OSError) as exc:
             raise AuditChainError(str(exc)) from exc
@@ -447,14 +572,35 @@ class AuditLogger:
     def rotation_deferrals(self) -> int:
         return self._core.rotation_deferrals
 
+    @property
+    def is_durable(self) -> bool:
+        return self._core.path is not None
+
+    @property
+    def is_signed(self) -> bool:
+        return self._core.is_signed
+
+    @property
+    def has_checkpoint(self) -> bool:
+        return self._core.has_checkpoint
+
+    def seal(self, *, reason: str = "Clean ledger shutdown.") -> AuditEvent | None:
+        """Append a `ledger_sealed` shutdown record and record any sealed checkpoint."""
+        try:
+            core_entry = self._core.seal(reason=reason)
+        except (LedgerIntegrityError, OSError) as exc:
+            raise AuditChainError(str(exc)) from exc
+        if core_entry is None:
+            return None
+        return self._record_core_entry(core_entry)
+
     def set_append_observer(self, callback: Callable[[float], None] | None) -> None:
         """Register an optional observer notified with append persistence duration in milliseconds."""
         self._core.set_append_observer(callback)
 
     def owned_files(self) -> tuple[OwnedFile, ...]:
-        """The ledger file, its lock and moved-aside siblings, for the path guard to protect (none in memory)."""
-        path = self._core.path
-        return ((path, LEDGER_FILE_SUFFIXES),) if path is not None else ()
+        """The ledger file, its lock/siblings, and any checkpoint file for the path guard to protect."""
+        return self._core.owned_files()
 
     def scrub_text(self, text: str) -> str:
         """Redact known secret patterns and configured canary tokens from `text`."""
@@ -471,18 +617,17 @@ class AuditLogger:
             ev=entry.event,
         )
         self._events.append(final)
-        self._lines.append(
-            encode_ledger_line(
-                {
-                    "schema_version": entry.schema_version,
-                    "seq": entry.seq,
-                    "prev_hash": entry.prev_hash,
-                    "entry_hash": entry.entry_hash,
-                    "source": entry.source,
-                    "event": entry.event,
-                }
-            ).decode("utf-8")
-        )
+        envelope: dict[str, Any] = {
+            "schema_version": entry.schema_version,
+            "seq": entry.seq,
+            "prev_hash": entry.prev_hash,
+            "entry_hash": entry.entry_hash,
+            "source": entry.source,
+            "event": entry.event,
+        }
+        if entry.sig is not None:
+            envelope["sig"] = entry.sig
+        self._lines.append(encode_ledger_line(envelope).decode("utf-8"))
         return final
 
     def _emit(self, event: AuditEvent) -> AuditEvent:

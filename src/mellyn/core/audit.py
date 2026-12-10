@@ -32,6 +32,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
+from mellyn.core.audit_signing import (
+    CheckpointStore,
+    LedgerCheckpoint,
+    LedgerSigningKey,
+    build_checkpoint,
+    sign_entry,
+    verify_checkpoint_signature,
+)
 from mellyn.core.audit_storage import (
     _LINE_BREAK_ESCAPES as _LINE_BREAK_ESCAPES,
 )
@@ -487,6 +495,69 @@ def _default_segment_rotation_event(
     }
 
 
+def _default_seal_event(
+    sealed_entry_count: int,
+    sealed_last_seq: int,
+    sealed_last_hash: str,
+    segment_index: int,
+    reason: str,
+) -> JsonObject:
+    ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return {
+        "event_id": f"evt_seal_{secrets.token_hex(8)}",
+        "timestamp_utc": ts,
+        "zone": "core",
+        "action": "audit/ledger_sealed",
+        "verdict_allow": True,
+        "severity": "INFO",
+        "rule_id": "core.ledger_sealed",
+        "reason": reason,
+        "artifact_sha256": sealed_last_hash,
+        "tool_name": "audit/ledger",
+        "request_id": None,
+        "redactions": [],
+        "metadata": {
+            "event_type": "ledger_sealed",
+            "sealed_entry_count": sealed_entry_count,
+            "sealed_last_seq": sealed_last_seq,
+            "sealed_last_hash": sealed_last_hash,
+            "segment_index": segment_index,
+        },
+    }
+
+
+def _default_recovery_event(
+    recovered_from_seq: int,
+    recovered_from_hash: str,
+    segment_index: int,
+) -> JsonObject:
+    ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    return {
+        "event_id": f"evt_rec_{secrets.token_hex(8)}",
+        "timestamp_utc": ts,
+        "zone": "core",
+        "action": "audit/ledger_recovery",
+        "verdict_allow": True,
+        "severity": "WARN",
+        "rule_id": "core.ledger_recovery",
+        "reason": (
+            f"Reopened unsealed audit ledger from seq {recovered_from_seq} "
+            "(prior process exited without a shutdown seal)."
+        ),
+        "artifact_sha256": recovered_from_hash,
+        "tool_name": "audit/ledger",
+        "request_id": None,
+        "redactions": [],
+        "metadata": {
+            "event_type": "ledger_recovery",
+            "recovered_from_seq": recovered_from_seq,
+            "recovered_from_hash": recovered_from_hash,
+            "segment_index": segment_index,
+            "prior_end_unsealed": True,
+        },
+    }
+
+
 _ROTATION_RETRY_BACKOFF_SECONDS = 1.0
 
 
@@ -529,6 +600,12 @@ class CoreAuditLedger:
         max_segment_bytes: int | None = None,
         max_segment_entries: int | None = None,
         segment_rotation_event_factory: Callable[[Path, int, int, int, str, str], JsonObject] | None = None,
+        signer: LedgerSigningKey | None = None,
+        checkpoint_store: CheckpointStore | None = None,
+        seal_on_close: bool = False,
+        record_recovery: bool = False,
+        seal_event_factory: Callable[[int, int, str, int, str], JsonObject] | None = None,
+        recovery_event_factory: Callable[[int, str, int], JsonObject] | None = None,
     ) -> None:
         """
         `keep_open=True` holds the ledger and lock file descriptors open between appends (see `_HeldFile`); the
@@ -562,6 +639,7 @@ class CoreAuditLedger:
         self.rotated_legacy_format: str | None = None
         self.rotation_entry: CoreLedgerEntry | None = None
         self.segment_rotation_entry: CoreLedgerEntry | None = None
+        self.recovery_entry: CoreLedgerEntry | None = None
         self._last_rotation_entry: CoreLedgerEntry | None = None
         self._held_ledger: _HeldFile | None = None
         self._held_lock: _HeldFile | None = None
@@ -577,6 +655,13 @@ class CoreAuditLedger:
         self._rotation_incomplete = False
         self._on_append_ms: Callable[[float], None] | None = None
         self._rotated_segments: list[Path] = []
+        self._signer = signer
+        self._checkpoint_store = checkpoint_store
+        self._seal_on_close = seal_on_close
+        self._record_recovery = record_recovery
+        self._seal_event_factory = seal_event_factory
+        self._recovery_event_factory = recovery_event_factory
+        self._sealed = False
 
         if self.path is None:
             self._lock_path: Path | None = None
@@ -596,12 +681,27 @@ class CoreAuditLedger:
                 self._writer_lease = _WriterLease.acquire(self.path)
 
             with _exclusive_lock(self._lock_path):
+                stored_cp: LedgerCheckpoint | None = None
+                if self._checkpoint_store is not None:
+                    stored_cp = self._checkpoint_store.load()
+                    if stored_cp is not None:
+                        cp_err = verify_checkpoint_signature(stored_cp, self._signer)
+                        if cp_err is not None:
+                            raise LedgerIntegrityError(cp_err)
+
                 archived = discover_ledger_segments(self.path)
                 hardlink_leftover = self._drop_hardlinked_active_locked(archived)
                 marker = read_rotation_marker(self.path)
                 raw = read_regular_file_nofollow(self.path) if self.path.exists() else b""
+                need_recovery = False
                 if archived and raw:
-                    check = verify_ledger_chain_core(self.path, anchor=anchor, settle=False)
+                    check = verify_ledger_chain_core(
+                        self.path,
+                        anchor=anchor,
+                        settle=False,
+                        verifier=self._signer,
+                        checkpoint=stored_cp,
+                    )
                     if not check.valid or check.last_hash is None:
                         raise LedgerIntegrityError(
                             f"Refusing to append to tampered segmented audit ledger '{self.path}': {check.reason}"
@@ -613,8 +713,15 @@ class CoreAuditLedger:
                     self._known_size = len(raw)
                     self._known_tail = raw[raw.rfind(b"\n", 0, len(raw) - 1) + 1 :]
                     self._rotated_segments = list(archived)
+                    self._sealed = check.sealed
+                    need_recovery = self._record_recovery and not check.sealed
                 elif archived:
-                    check, _, last_seg_sha = verify_archived_segments_core(archived, anchor=anchor)
+                    check, _, last_seg_sha = verify_archived_segments_core(
+                        archived,
+                        anchor=anchor,
+                        verifier=self._signer,
+                        checkpoint=stored_cp,
+                    )
                     if not check.valid or check.last_seq is None or check.last_hash is None or last_seg_sha is None:
                         raise LedgerIntegrityError(
                             f"Refusing to recover tampered segmented audit ledger '{self.path}': {check.reason}"
@@ -658,35 +765,61 @@ class CoreAuditLedger:
                         allow_rotate=False,
                     )
                 elif raw:
-                    check = verify_ledger_bytes_core(raw, anchor=anchor)
+                    check = verify_ledger_bytes_core(
+                        raw,
+                        anchor=anchor,
+                        verifier=self._signer,
+                        checkpoint=stored_cp,
+                    )
                     if check.valid and check.ledger_format == "v2":
                         self._next_seq = check.entry_count
                         self._prev_hash = check.last_hash if check.last_hash is not None else GENESIS_PREV_HASH
                         self._segment_entry_count = check.entry_count
                         self._known_size = len(raw)
                         self._known_tail = raw[raw.rfind(b"\n", 0, len(raw) - 1) + 1 :]
-                    elif check.valid and check.ledger_format in ("v1_airlock", "v1_gateway"):
-                        self._rotate_legacy_locked(
-                            raw=raw,
-                            tag="v1",
-                            rotated_format=check.ledger_format,
-                            rotation_event_factory=rotation_event_factory,
-                        )
-                    elif not check.valid and anchor is None and is_legacy_unchained_bytes(raw):
-                        self._rotate_legacy_locked(
-                            raw=raw,
-                            tag="pre-chain",
-                            rotated_format="pre_chain",
-                            rotation_event_factory=rotation_event_factory,
-                        )
+                        self._sealed = check.sealed
+                        need_recovery = self._record_recovery and not check.sealed
                     else:
-                        raise LedgerIntegrityError(
-                            f"Refusing to append to tampered audit ledger '{self.path}': {check.reason}"
+                        legacy_check = (
+                            verify_ledger_bytes_core(raw, anchor=anchor)
+                            if (stored_cp is None and anchor is None)
+                            else None
                         )
+                        if (
+                            legacy_check is not None
+                            and legacy_check.valid
+                            and legacy_check.ledger_format
+                            in (
+                                "v1_airlock",
+                                "v1_gateway",
+                            )
+                        ):
+                            self._rotate_legacy_locked(
+                                raw=raw,
+                                tag="v1",
+                                rotated_format=legacy_check.ledger_format,
+                                rotation_event_factory=rotation_event_factory,
+                            )
+                        elif stored_cp is None and anchor is None and is_legacy_unchained_bytes(raw):
+                            self._rotate_legacy_locked(
+                                raw=raw,
+                                tag="pre-chain",
+                                rotated_format="pre_chain",
+                                rotation_event_factory=rotation_event_factory,
+                            )
+                        else:
+                            raise LedgerIntegrityError(
+                                f"Refusing to append to tampered audit ledger '{self.path}': {check.reason}"
+                            )
                 else:
                     if anchor is not None:
                         raise LedgerIntegrityError(
                             f"Refusing empty/missing audit ledger '{self.path}': anchor expects seq {anchor[0]}."
+                        )
+                    if stored_cp is not None:
+                        raise LedgerIntegrityError(
+                            f"Refusing empty/missing audit ledger '{self.path}': "
+                            f"checkpoint expects seq {stored_cp.seq}."
                         )
                     if create_empty:
                         fd = _open_private_fd(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
@@ -694,6 +827,15 @@ class CoreAuditLedger:
                 # Any marker is now spent: the rotation either never moved the file, already wrote its
                 # continuation record, or was completed above. A stale one must not vouch for a later truncation.
                 remove_rotation_marker(self.path)
+
+                if need_recovery and self._next_seq > 0:
+                    rec_factory = self._recovery_event_factory or _default_recovery_event
+                    self.recovery_entry = self._append_locked(
+                        rec_factory(self._next_seq - 1, self._prev_hash, self._segment_index),
+                        source=self.source,
+                        pre_sanitized=False,
+                        allow_rotate=False,
+                    )
 
             if keep_open:
                 self._held_ledger = _HeldFile(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
@@ -739,6 +881,31 @@ class CoreAuditLedger:
     def rotated_segments(self) -> tuple[Path, ...]:
         return tuple(self._rotated_segments)
 
+    @property
+    def is_signed(self) -> bool:
+        return self._signer is not None
+
+    @property
+    def has_checkpoint(self) -> bool:
+        return self._checkpoint_store is not None
+
+    @property
+    def is_sealed(self) -> bool:
+        return self._sealed
+
+    @property
+    def checkpoint_store(self) -> CheckpointStore | None:
+        return self._checkpoint_store
+
+    def owned_files(self) -> tuple[tuple[Path, tuple[str, ...]], ...]:
+        """Files owned by this ledger (its JSONL/lock/siblings plus any checkpoint file)."""
+        files: list[tuple[Path, tuple[str, ...]]] = []
+        if self.path is not None:
+            files.append((self.path, ("", ".*")))
+        if self._checkpoint_store is not None:
+            files.extend(self._checkpoint_store.owned_files())
+        return tuple(files)
+
     def set_append_observer(self, callback: Callable[[float], None] | None) -> None:
         """Register an optional stdlib observer called with `append()` duration in milliseconds."""
         self._on_append_ms = callback
@@ -749,9 +916,52 @@ class CoreAuditLedger:
         self._last_rotation_entry = None
         return entry
 
+    def _run_with_os_lock[T](self, fn: Callable[[], T]) -> T:
+        if self._held_lock is not None:
+            with _locked_fd(self._held_lock.get()):
+                return fn()
+        if self._lock_path is not None:
+            with _exclusive_lock(self._lock_path):
+                return fn()
+        return fn()
+
+    def _seal_locked(self, *, reason: str) -> CoreLedgerEntry | None:
+        if self._next_seq < 1 or self._sealed:
+            return None
+        factory = self._seal_event_factory or _default_seal_event
+        seal_event = factory(
+            self._next_seq,
+            self._next_seq - 1,
+            self._prev_hash,
+            self._segment_index,
+            reason,
+        )
+        return self._append_locked(
+            seal_event,
+            source=self.source,
+            pre_sanitized=False,
+            allow_rotate=False,
+            is_seal=True,
+        )
+
+    def seal(self, *, reason: str = "Clean ledger shutdown.") -> CoreLedgerEntry | None:
+        """Append a `ledger_sealed` shutdown record and update any checkpoint store (`sealed=True`)."""
+        if self._closed:
+            raise LedgerIntegrityError("Audit ledger handle is closed.")
+        with self._thread_lock:
+            if self._next_seq < 1 or self._sealed:
+                return None
+            return self._run_with_os_lock(lambda: self._seal_locked(reason=reason))
+
     def close(self) -> None:
         with self._thread_lock:
+            seal_exc: BaseException | None = None
             try:
+                if self._seal_on_close and not self._closed and self._next_seq > 0 and not self._sealed:
+                    try:
+                        self._run_with_os_lock(lambda: self._seal_locked(reason="Clean ledger shutdown."))
+                    except BaseException as exc:
+                        seal_exc = exc
                 if self._sink is not None and not self._closed:
                     close_fn = getattr(self._sink, "close", None)
                     if callable(close_fn):
@@ -763,6 +973,8 @@ class CoreAuditLedger:
                 if self._writer_lease is not None:
                     self._writer_lease.release()
                 self._closed = True
+            if seal_exc is not None:
+                raise seal_exc
 
     def flush(self) -> None:
         with self._thread_lock:
@@ -889,7 +1101,18 @@ class CoreAuditLedger:
         if self.path is None:
             return
         _reject_symlink_path(self.path)
-        check = verify_ledger_chain_core(self.path, anchor=anchor, settle=False)
+        stored_cp = self._checkpoint_store.load() if self._checkpoint_store is not None else None
+        if stored_cp is not None:
+            cp_err = verify_checkpoint_signature(stored_cp, self._signer)
+            if cp_err is not None:
+                raise LedgerIntegrityError(cp_err)
+        check = verify_ledger_chain_core(
+            self.path,
+            anchor=anchor,
+            settle=False,
+            verifier=self._signer,
+            checkpoint=stored_cp,
+        )
         if not check.valid or (check.entry_count > 0 and check.ledger_format != "v2"):
             raise LedgerIntegrityError(
                 f"Refusing to append to tampered audit ledger '{self.path}': "
@@ -901,6 +1124,7 @@ class CoreAuditLedger:
         self._rotated_segments = discover_ledger_segments(self.path)
         raw_active = read_regular_file_nofollow(self.path) if self.path.exists() else b""
         self._segment_entry_count = len(raw_active[:-1].split(b"\n")) if raw_active.endswith(b"\n") else 0
+        self._sealed = check.sealed
 
     def _append_locked(
         self,
@@ -909,6 +1133,7 @@ class CoreAuditLedger:
         source: str,
         pre_sanitized: bool,
         allow_rotate: bool = True,
+        is_seal: bool = False,
     ) -> CoreLedgerEntry:
         safe_event = (
             event_dict
@@ -922,7 +1147,7 @@ class CoreAuditLedger:
         canonical_event = as_json_object(json.loads(canonical_json_bytes(safe_event).decode("utf-8")))
 
         if self.path is None:
-            return self._write_entry(canonical_event, source=source, fd=None, size_before=0)
+            return self._write_entry(canonical_event, source=source, fd=None, size_before=0, is_seal=is_seal)
 
         if self._writer_lease is not None:
             self._writer_lease.ensure_held()
@@ -969,7 +1194,7 @@ class CoreAuditLedger:
                     _reject_symlink_path(self.path)
                     fd = _open_private_fd(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
                 size_before = os.fstat(fd).st_size
-            return self._write_entry(canonical_event, source=source, fd=fd, size_before=size_before)
+            return self._write_entry(canonical_event, source=source, fd=fd, size_before=size_before, is_seal=is_seal)
         finally:
             if self._held_ledger is None and fd >= 0:
                 os.close(fd)
@@ -981,6 +1206,7 @@ class CoreAuditLedger:
         source: str,
         fd: int | None,
         size_before: int,
+        is_seal: bool = False,
     ) -> CoreLedgerEntry:
         seq = self._next_seq
         prev_hash = self._prev_hash
@@ -1001,6 +1227,17 @@ class CoreAuditLedger:
             "source": source,
             "event": canonical_event,
         }
+        sig_obj: JsonObject | None = None
+        if self._signer is not None:
+            sig_obj = sign_entry(
+                self._signer,
+                schema_version=LEDGER_SCHEMA_VERSION,
+                seq=seq,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
+                source=source,
+            ).to_json_object()
+            entry_obj["sig"] = sig_obj
         line_bytes = encode_ledger_line(entry_obj)
         line_text = line_bytes.decode("utf-8")
 
@@ -1028,6 +1265,21 @@ class CoreAuditLedger:
 
         self._next_seq = seq + 1
         self._prev_hash = entry_hash
+        self._sealed = is_seal
+
+        if self._checkpoint_store is not None:
+            ts_utc = self._now_fn().astimezone(UTC).isoformat().replace("+00:00", "Z")
+            cp = build_checkpoint(
+                seq=seq,
+                entry_hash=entry_hash,
+                entry_count=seq + 1,
+                segment_count=self._segment_index,
+                sealed=is_seal,
+                updated_at_utc=ts_utc,
+                signer=self._signer,
+            )
+            self._checkpoint_store.save(cp)
+
         return CoreLedgerEntry(
             schema_version=LEDGER_SCHEMA_VERSION,
             seq=seq,
@@ -1035,6 +1287,7 @@ class CoreAuditLedger:
             entry_hash=entry_hash,
             source=source,
             event=canonical_event,
+            sig=sig_obj,
         )
 
     def append(
@@ -1054,14 +1307,9 @@ class CoreAuditLedger:
         observer = self._on_append_ms
         t0 = time.perf_counter() if observer is not None else 0.0
         with self._thread_lock:
-            if self._held_lock is not None:
-                with _locked_fd(self._held_lock.get()):
-                    entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
-            elif self._lock_path is not None:
-                with _exclusive_lock(self._lock_path):
-                    entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
-            else:
-                entry = self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
+            entry = self._run_with_os_lock(
+                lambda: self._append_locked(event_dict, source=eff_source, pre_sanitized=pre_sanitized)
+            )
         if observer is not None:
             # The entry is already durable. A failing metrics hook must not turn a committed audit write into an
             # error: callers would treat the audited action as failed (refunding grants, retrying, returning 500).
@@ -1087,6 +1335,10 @@ class AuditLedger:
         exclusive_writer: bool = False,
         max_segment_bytes: int | None = None,
         max_segment_entries: int | None = None,
+        signer: LedgerSigningKey | None = None,
+        checkpoint_store: CheckpointStore | None = None,
+        seal_on_close: bool = False,
+        record_recovery: bool = False,
     ) -> None:
         self._core = CoreAuditLedger(
             path,
@@ -1098,6 +1350,10 @@ class AuditLedger:
             exclusive_writer=exclusive_writer,
             max_segment_bytes=max_segment_bytes,
             max_segment_entries=max_segment_entries,
+            signer=signer,
+            checkpoint_store=checkpoint_store,
+            seal_on_close=seal_on_close,
+            record_recovery=record_recovery,
         )
         self.path = path
         self.canary_tokens = self._core.canary_tokens
@@ -1123,6 +1379,30 @@ class AuditLedger:
     def rotated_segments(self) -> tuple[Path, ...]:
         return self._core.rotated_segments
 
+    @property
+    def is_signed(self) -> bool:
+        return self._core.is_signed
+
+    @property
+    def has_checkpoint(self) -> bool:
+        return self._core.has_checkpoint
+
+    def seal(self, *, reason: str = "Clean ledger shutdown.") -> AuditLedgerEntry | None:
+        from mellyn.core.schemas import AuditLedgerEntry, LedgerSignature, ZoneEvent
+
+        entry = self._core.seal(reason=reason)
+        if entry is None:
+            return None
+        return AuditLedgerEntry(
+            schema_version=LEDGER_SCHEMA_VERSION,
+            seq=entry.seq,
+            prev_hash=entry.prev_hash,
+            entry_hash=entry.entry_hash,
+            source="airlock",
+            event=ZoneEvent.model_validate(entry.event),
+            sig=LedgerSignature.model_validate(entry.sig) if entry.sig is not None else None,
+        )
+
     def close(self) -> None:
         self._core.close()
 
@@ -1144,7 +1424,7 @@ class AuditLedger:
         Compute `artifact_sha256` from `raw_artifact` (if supplied), redact all secrets and
         canaries in `event`, hash-chain, verify zero canary leakage, append to disk, and flush+fsync.
         """
-        from mellyn.core.schemas import AuditLedgerEntry, ZoneEvent
+        from mellyn.core.schemas import AuditLedgerEntry, LedgerSignature, ZoneEvent
 
         if raw_artifact is None:
             computed_artifact_sha = event.artifact_sha256
@@ -1175,4 +1455,5 @@ class AuditLedger:
             entry_hash=entry.entry_hash,
             source="airlock",
             event=canonical_event,
+            sig=LedgerSignature.model_validate(entry.sig) if entry.sig is not None else None,
         )

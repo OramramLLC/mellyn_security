@@ -283,11 +283,14 @@ class TestGatewayHashChainedAudit(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = cli_main(["verify", str(gw_path), "--json"])
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 3)
             report = json.loads(buf.getvalue())
             self.assertEqual(report["ledger_type"], "gateway")
             self.assertTrue(report["valid"])
+            self.assertFalse(report["end_proven"])
             self.assertEqual(report["entry_count"], 2)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["verify", str(gw_path), "--allow-prefix", "--json"]), 0)
 
             tampered = root / "gateway-bad.jsonl"
             tampered.write_text(gw_path.read_text(encoding="utf-8") + "{bad json\n", encoding="utf-8")

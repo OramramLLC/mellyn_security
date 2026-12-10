@@ -71,6 +71,7 @@ class CoreLedgerEntry:
     entry_hash: str
     source: str
     event: JsonObject
+    sig: JsonObject | None = None
 
 
 def split_audit_lines(text: str) -> list[str]:

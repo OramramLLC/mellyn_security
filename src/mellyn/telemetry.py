@@ -80,6 +80,9 @@ class TelemetrySnapshot:
     authorize_duration_ms: HistogramSnapshot
     ledger_append_ms: HistogramSnapshot
     ledger_rotation_deferrals: int = 0
+    durable_audit: bool = False
+    audit_signed: bool = False
+    audit_checkpointed: bool = False
 
 
 class _FixedHistogram:
@@ -178,6 +181,9 @@ class AuthorizerTelemetry:
         ledger_segment_index: int,
         ledger_rotations: int,
         ledger_rotation_deferrals: int = 0,
+        durable_audit: bool = False,
+        audit_signed: bool = False,
+        audit_checkpointed: bool = False,
     ) -> TelemetrySnapshot:
         with self._lock:
             uptime = max(0.0, time.monotonic() - self._started_monotonic)
@@ -206,6 +212,9 @@ class AuthorizerTelemetry:
                 authorize_duration_ms=self._authorize_duration_ms.snapshot(),
                 ledger_append_ms=self._ledger_append_ms.snapshot(),
                 ledger_rotation_deferrals=ledger_rotation_deferrals,
+                durable_audit=durable_audit,
+                audit_signed=audit_signed,
+                audit_checkpointed=audit_checkpointed,
             )
 
 
@@ -234,6 +243,9 @@ def snapshot_to_json(snapshot: TelemetrySnapshot) -> dict[str, object]:
             "active_sessions": snapshot.active_sessions,
             "max_sessions": snapshot.max_sessions,
             "ledger_segment_index": snapshot.ledger_segment_index,
+            "durable_audit": snapshot.durable_audit,
+            "audit_signed": snapshot.audit_signed,
+            "audit_checkpointed": snapshot.audit_checkpointed,
         },
         "counters": {
             "decisions": decision_tree,
@@ -299,6 +311,15 @@ def render_prometheus(snapshot: TelemetrySnapshot) -> str:
             "in use (Windows).",
             "# TYPE mellyn_ledger_rotation_deferrals_total counter",
             f"mellyn_ledger_rotation_deferrals_total {snapshot.ledger_rotation_deferrals}",
+            "# HELP mellyn_audit_durable Whether the authorizer writes audit records to a durable file ledger (1/0).",
+            "# TYPE mellyn_audit_durable gauge",
+            f"mellyn_audit_durable {1 if snapshot.durable_audit else 0}",
+            "# HELP mellyn_audit_signed Whether the authorizer audit ledger signs entries with HMAC-SHA256 (1/0).",
+            "# TYPE mellyn_audit_signed gauge",
+            f"mellyn_audit_signed {1 if snapshot.audit_signed else 0}",
+            "# HELP mellyn_audit_checkpointed Whether the authorizer writes monotonic out-of-ledger checkpoints (1/0).",
+            "# TYPE mellyn_audit_checkpointed gauge",
+            f"mellyn_audit_checkpointed {1 if snapshot.audit_checkpointed else 0}",
             "# HELP mellyn_authorize_decisions_total Tool call authorization decisions by verdict and risk tier.",
             "# TYPE mellyn_authorize_decisions_total counter",
         ]

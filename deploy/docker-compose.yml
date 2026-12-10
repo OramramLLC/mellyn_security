@@ -50,6 +50,7 @@ services:
       MELLYN_WORKSPACE_ROOT: /workspace
       MELLYN_REQUIRE_WORKSPACE_MOUNT: "1"
       MELLYN_AUDIT_LOG_PATH: /var/log/mellyn/audit.jsonl
+      MELLYN_AUDIT_CHECKPOINT_PATH: /var/lib/mellyn/audit-checkpoint.json
       MELLYN_STATE_DB_PATH: /var/lib/mellyn/state.db
     ports:
       # Loopback only; put an internal TLS reverse proxy in front if other hosts must reach it.

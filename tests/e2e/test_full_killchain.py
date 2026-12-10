@@ -185,9 +185,10 @@ class TestFullKillChainLifecycle(unittest.TestCase):
             self.assertEqual(confirm_rows[0]["event"]["metadata"].get("session_id"), "sess-killchain-01")
 
             ir_json_res = _run_cli(CLI_MODULES["mellyn-ir"], ["--json", str(audit_path)])
-            self.assertEqual(ir_json_res.returncode, 0, ir_json_res.stderr)
+            self.assertEqual(ir_json_res.returncode, 3, ir_json_res.stderr)
             report = json.loads(ir_json_res.stdout)
             self.assertTrue(report["chain_valid"])
+            self.assertFalse(report["verification"]["end_proven"])
             self.assertEqual(report["status"], "AAD_CONTAINED")
             self.assertEqual(report["unconfirmed_aad_triggers"], 0)
             self.assertIsNotNone(report["terminal_event"])
@@ -199,8 +200,11 @@ class TestFullKillChainLifecycle(unittest.TestCase):
             self.assertEqual(len(report["sessions"]), 1)
             self.assertEqual(len(report["sessions"][0]["block_precursors"]), 1)
 
+            ir_allow_res = _run_cli(CLI_MODULES["mellyn-ir"], ["--allow-prefix", "--json", str(audit_path)])
+            self.assertEqual(ir_allow_res.returncode, 0, ir_allow_res.stderr)
+
             ir_md_res = _run_cli(CLI_MODULES["mellyn-ir"], [str(audit_path)])
-            self.assertEqual(ir_md_res.returncode, 0, ir_md_res.stderr)
+            self.assertEqual(ir_md_res.returncode, 3, ir_md_res.stderr)
             self.assertIn("AAD_CONTAINED", ir_md_res.stdout)
             self.assertIn("AGBOM_HASH_MISMATCH", ir_md_res.stdout)
 

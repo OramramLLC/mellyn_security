@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import secrets
 import threading
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -109,6 +110,7 @@ class Authorizer:
         max_taint_sample: int = DEFAULT_MAX_TAINT_SAMPLE,
         state_store: AuthorizerStateStore | None = None,
         owned_files: Sequence[OwnedFile] = (),
+        allow_ephemeral_audit: bool = False,
     ) -> None:
         """
         `owned_files` names the entry point's own files (its config and policy), which the agent must not edit.
@@ -124,7 +126,18 @@ class Authorizer:
             raise ValueError("max_taint_sample must be positive.")
         self.policy = PolicyEngine(policy_config)
         self.egress = EgressValidator(self.policy.config.allowed_egress_domains)
-        self.audit = audit_logger or AuditLogger()
+        if audit_logger is None:
+            if not allow_ephemeral_audit:
+                warnings.warn(
+                    "Authorizer initialized without a durable audit_logger; audit events are kept in memory only "
+                    "and will vanish on exit. Pass AuditLogger.open_chained(...) or allow_ephemeral_audit=True "
+                    "to acknowledge.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            self.audit = AuditLogger()
+        else:
+            self.audit = audit_logger
         self.session_ttl_seconds = session_ttl_seconds
         self.max_sessions = max_sessions
         self.max_taint_sample = max_taint_sample
@@ -143,6 +156,11 @@ class Authorizer:
     @property
     def _grants(self) -> dict[str, ApprovalGrant]:
         return self._state.active_grants_snapshot()
+
+    @property
+    def durable_audit(self) -> bool:
+        """True when the authorizer's audit logger is backed by a durable file ledger."""
+        return self.audit.is_durable
 
     @property
     def cached_session_count(self) -> int | None:

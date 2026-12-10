@@ -217,11 +217,17 @@ class TestUnifiedV2LedgerStdlib(unittest.TestCase):
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            self.assertEqual(cli_main(["verify", str(v1_gw), "--json"]), 0)
+            self.assertEqual(cli_main(["verify", str(v1_gw), "--json"]), 3)
         cli_report = json.loads(buf.getvalue())
         self.assertEqual(cli_report["ledger_type"], "gateway")
         self.assertEqual(cli_report["ledger_format"], "v1_gateway")
         self.assertTrue(cli_report["valid"])
+        self.assertFalse(cli_report["end_proven"])
+
+        allow_buf = io.StringIO()
+        with contextlib.redirect_stdout(allow_buf):
+            self.assertEqual(cli_main(["verify", str(v1_gw), "--allow-prefix", "--json"]), 0)
+        self.assertFalse(json.loads(allow_buf.getvalue())["end_proven"])
 
         res_pre = verify_ledger_file_core(pre_chain)
         self.assertFalse(res_pre.valid)
@@ -425,11 +431,15 @@ class TestUnifiedV2LedgerStdlib(unittest.TestCase):
             with self.subTest(bad_args=bad_args), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(cli_main(bad_args), 2)
 
-        # Tail truncation caught ONLY with external anchor
+        # Tail truncation: unanchored returns exit 3 (END UNPROVEN), anchored returns exit 2 (INVALID)
         lines = gw_path.read_bytes().splitlines(keepends=True)
         gw_path.write_bytes(b"".join(lines[:2]))
+        unanchored_trunc_out = io.StringIO()
+        with contextlib.redirect_stdout(unanchored_trunc_out):
+            self.assertEqual(cli_main(["verify", str(gw_path), "--json"]), 3)
+        self.assertFalse(json.loads(unanchored_trunc_out.getvalue())["end_proven"])
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli_main(["verify", str(gw_path), "--json"]), 0)
+            self.assertEqual(cli_main(["verify", str(gw_path), "--allow-prefix", "--json"]), 0)
         trunc_out = io.StringIO()
         with contextlib.redirect_stdout(trunc_out):
             rc_trunc = cli_main(
@@ -634,14 +644,17 @@ class TestUnifiedV2AirlockAndIR(unittest.TestCase):
         rows = [ln for ln in md.splitlines() if ln.startswith("| ") and not ln.startswith("| Seq") and "---" not in ln]
         self.assertEqual(len(rows), 4)
 
-        # CLI `mellyn-ir --json` works on gateway ledger
+        # CLI `mellyn-ir --json` returns exit 3 when unanchored, 0 with --allow-prefix
         ir_out = io.StringIO()
         with contextlib.redirect_stdout(ir_out):
             rc = ir_main([str(gw_path), "--json"])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 3)
         parsed = json.loads(ir_out.getvalue())
         self.assertEqual(parsed["status"], "BLOCKED_ACTIVITY")
         self.assertEqual(parsed["verification"]["ledger_format"], "v2")
+        self.assertFalse(parsed["verification"]["end_proven"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ir_main([str(gw_path), "--allow-prefix", "--json"]), 0)
 
         # Observe-mode gateway ledger + aad_fire trigger
         obs_path = self.root / "gateway_obs.jsonl"

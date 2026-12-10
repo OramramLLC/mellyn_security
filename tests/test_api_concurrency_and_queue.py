@@ -126,7 +126,12 @@ class TestApiSinglePassAndQueueIsolation(unittest.TestCase):
 
         async def _scenario() -> None:
             with tempfile.TemporaryDirectory() as tmp:
-                app = create_app(Path(tmp), credentials=creds, state_store=_BlockingCreateStore())
+                app = create_app(
+                    Path(tmp),
+                    credentials=creds,
+                    state_store=_BlockingCreateStore(),
+                    allow_ephemeral_audit=True,
+                )
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                     pending = asyncio.create_task(client.post("/v1/sessions", headers=agent_hdr))
@@ -138,7 +143,7 @@ class TestApiSinglePassAndQueueIsolation(unittest.TestCase):
 
                     health = await asyncio.wait_for(client.get("/healthz"), timeout=1.0)
                     self.assertEqual(health.status_code, 200)
-                    self.assertEqual(health.json(), {"status": "ok"})
+                    self.assertEqual(health.json(), {"status": "ok", "durable_audit": False})
 
                     release.set()
                     created = await asyncio.wait_for(pending, timeout=2.0)

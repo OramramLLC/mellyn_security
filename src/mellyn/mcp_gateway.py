@@ -22,6 +22,12 @@ from typing import IO, Any, BinaryIO, Literal, TextIO
 from mellyn.approvals import ApprovalHTTPServer, PendingApprovals
 from mellyn.audit import AuditChainError, AuditLogger, LedgerHandle
 from mellyn.authorizer import Authorizer as Authorizer
+from mellyn.core.audit_signing import (
+    AUDIT_CHECKPOINT_PATH_ENV,
+    AUDIT_SEAL_ON_CLOSE_ENV,
+    FileCheckpointStore,
+    load_hmac_signer_from_env,
+)
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
 from mellyn.egress import WorkspaceConfigError, check_workspace_root
@@ -283,6 +289,12 @@ def _build_gateway_parser() -> argparse.ArgumentParser:
         help="Append-only hash-chained JSONL audit file (optional if runtime.audit_log is set in mellyn.toml)",
     )
     parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Optional monotonic audit checkpoint JSON file (defaults to MELLYN_AUDIT_CHECKPOINT_PATH if set).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("enforce", "observe"),
         default=None,
@@ -449,11 +461,25 @@ def main(argv: list[str] | None = None) -> int:
                     on_notification=on_notification,
                 )
 
+        raw_cp = args.checkpoint
+        if raw_cp is None:
+            cp_env = os.environ.get(AUDIT_CHECKPOINT_PATH_ENV, "").strip()
+            raw_cp = Path(cp_env) if cp_env else None
+        signer = load_hmac_signer_from_env()
+        checkpoint_store = FileCheckpointStore(raw_cp.resolve()) if raw_cp is not None else None
+        seal_env = os.environ.get(AUDIT_SEAL_ON_CLOSE_ENV, "").strip()
+        if seal_env not in ("", "0", "1"):
+            raise ValueError(f"{AUDIT_SEAL_ON_CLOSE_ENV} must be '0' or '1', got {seal_env!r}.")
+        seal_on_close = (seal_env == "1") or (seal_env == "" and signer is not None)
         audit_logger, audit_file = AuditLogger.open_chained(
             audit_log_path,
             canary_tokens=unified.scanner.canary_tokens,
             enforcement_mode=effective_mode,
             source="gateway",
+            signer=signer,
+            checkpoint_store=checkpoint_store,
+            seal_on_close=seal_on_close,
+            record_recovery=seal_on_close,
         )
         if audit_logger.rotated_legacy_path is not None:
             kind_label = "unchained pre-1.1" if audit_logger.rotated_legacy_format == "pre_chain" else "v1"

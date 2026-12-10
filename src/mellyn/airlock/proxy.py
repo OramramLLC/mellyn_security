@@ -113,6 +113,12 @@ from mellyn.airlock.process import (
     spawn_contained_subprocess as spawn_contained_subprocess,
 )
 from mellyn.core.audit import AuditLedger, redact_core_secrets
+from mellyn.core.audit_signing import (
+    AUDIT_CHECKPOINT_PATH_ENV,
+    AUDIT_SEAL_ON_CLOSE_ENV,
+    FileCheckpointStore,
+    load_hmac_signer_from_env,
+)
 from mellyn.core.normalize import (
     JsonObject,
     JsonValue,
@@ -2040,6 +2046,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Path to append-only hash-chained audit.jsonl ledger.",
     )
     parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Optional monotonic audit checkpoint JSON file (defaults to MELLYN_AUDIT_CHECKPOINT_PATH if set).",
+    )
+    parser.add_argument(
         "--allow-env",
         default=None,
         help="Comma-separated environment variable names additionally permitted inside the downstream subprocess.",
@@ -2117,13 +2129,33 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        ledger = AuditLedger(args.audit_log, canary_tokens=tuple(policy.canary_tokens))
+        raw_cp = args.checkpoint
+        if raw_cp is None:
+            cp_env = os.environ.get(AUDIT_CHECKPOINT_PATH_ENV, "").strip()
+            raw_cp = Path(cp_env) if cp_env else None
+        signer = load_hmac_signer_from_env()
+        checkpoint_store = FileCheckpointStore(raw_cp.resolve()) if raw_cp is not None else None
+        seal_env = os.environ.get(AUDIT_SEAL_ON_CLOSE_ENV, "").strip()
+        if seal_env not in ("", "0", "1"):
+            raise ValueError(f"{AUDIT_SEAL_ON_CLOSE_ENV} must be '0' or '1', got {seal_env!r}.")
+        seal_on_close = (seal_env == "1") or (seal_env == "" and signer is not None)
+        ledger = AuditLedger(
+            args.audit_log,
+            canary_tokens=tuple(policy.canary_tokens),
+            signer=signer,
+            checkpoint_store=checkpoint_store,
+            seal_on_close=seal_on_close,
+            record_recovery=seal_on_close,
+        )
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"mellyn-airlock: failed to open audit ledger '{args.audit_log}': {exc}\n")
         return 2
     # A tool call must never rewrite the policy the proxy enforces or the ledger recording it (with the ledger's
     # lock and moved-aside siblings), even when they sit inside a workspace root.
-    policy = policy.with_owned_files(((args.policy, ("",)), (args.audit_log, LEDGER_FILE_SUFFIXES)))
+    owned_entries = [(args.policy, ("",)), (args.audit_log, LEDGER_FILE_SUFFIXES)]
+    if checkpoint_store is not None:
+        owned_entries.extend(checkpoint_store.owned_files())
+    policy = policy.with_owned_files(tuple(owned_entries))
 
     enf_mode: EnforcementMode = "observe" if args.mode == "observe" else "enforce"
     try:
@@ -2147,6 +2179,13 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # fail closed; never write tracebacks to stdout
         sys.stderr.write(f"mellyn-airlock: fatal error ({type(exc).__name__}): {exc}\n")
         return INTERNAL_FAULT_EXIT_CODE
+    finally:
+        try:
+            ledger.close()
+        except Exception as close_exc:
+            sys.stderr.write(
+                f"mellyn-airlock: failed to close/seal audit ledger ({type(close_exc).__name__}): {close_exc}\n"
+            )
 
 
 __all__ = [

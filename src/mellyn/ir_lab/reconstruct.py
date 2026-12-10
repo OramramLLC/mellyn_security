@@ -17,7 +17,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from mellyn.core.audit_storage import EMPTY_JSON_OBJECT_SHA256, LedgerAnchor
+from mellyn.core.audit_signing import (
+    LedgerCheckpoint,
+    LedgerVerifier,
+    load_hmac_verifier_from_options,
+    read_checkpoint_file,
+)
+from mellyn.core.audit_storage import EMPTY_JSON_OBJECT_SHA256, LedgerAnchor, LedgerIntegrityError
 from mellyn.core.normalize import is_invisible_codepoint
 from mellyn.core.scan_secrets import redact_core_secrets
 from mellyn.core.schemas import (
@@ -196,7 +202,12 @@ def _parse_airlock_record(seq: int, ev_raw: dict[str, Any]) -> _ParsedRecord:
     raw_sid = ev.metadata.get("session_id")
     if isinstance(raw_sid, str) and raw_sid:
         sid = raw_sid
-    elif ev.rule_id in ("core.ledger_rotated", "core.ledger_segment_rotated"):
+    elif ev.rule_id in (
+        "core.ledger_rotated",
+        "core.ledger_segment_rotated",
+        "core.ledger_sealed",
+        "core.ledger_recovery",
+    ):
         sid = "system"
     else:
         sid = "default"
@@ -231,6 +242,8 @@ _GATEWAY_DECISION_MAP: dict[str, tuple[Severity, bool, bool]] = {
     "legacy_log_rotated": ("INFO", True, False),
     "v1_log_rotated": ("INFO", True, False),
     "segment_rotated": ("INFO", True, False),
+    "ledger_sealed": ("INFO", True, False),
+    "ledger_recovery": ("WARN", True, False),
     "require_approval": ("WARN", False, False),
     "deny": ("BLOCK", False, False),
     "blocked_egress": ("BLOCK", False, False),
@@ -269,7 +282,7 @@ def _parse_gateway_record(seq: int, source: LedgerSource, ev_raw: dict[str, Any]
     severity, verdict_allow, is_observed = _gateway_decision_mapping(decision, enf_mode)
 
     zone: Zone
-    if event_type in ("ledger_rotated", "ledger_segment_rotated"):
+    if event_type in ("ledger_rotated", "ledger_segment_rotated", "ledger_sealed", "ledger_recovery"):
         zone = "core"
     elif event_type == "containment" and policy_id == "scanner.egress":
         zone = "egress"
@@ -454,14 +467,27 @@ def _build_session_timeline(
     return timeline, aad_triggers, saw_enforced_block, observed_aad_count, observed_block_count
 
 
-def reconstruct_incident(path: Path, *, anchor: LedgerAnchor | None = None) -> IncidentReport:
+def reconstruct_incident(
+    path: Path,
+    *,
+    anchor: LedgerAnchor | None = None,
+    verifier: LedgerVerifier | None = None,
+    checkpoint: LedgerCheckpoint | None = None,
+    require_signed: bool = False,
+) -> IncidentReport:
     """
     Step 1: Verify the `audit.jsonl` hash chain fail-closed (v2, v1 Airlock, or v1 Gateway). If compromised,
     abort reconstruction and return `status="INTEGRITY_COMPROMISED"`.
     Step 2: Group verified events by `session_id`, recording zone transitions, `BLOCK` precursors, and
     `AAD_FIRE` containment state.
     """
-    verification, raw_bytes = read_and_verify_chain(path, anchor=anchor)
+    verification, raw_bytes = read_and_verify_chain(
+        path,
+        anchor=anchor,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=require_signed,
+    )
     records: list[_ParsedRecord] = []
     if verification.valid and raw_bytes is not None:
         try:
@@ -557,18 +583,35 @@ def render_markdown(report: IncidentReport) -> str:
         ]
         return "\n".join(lines)
 
-    tail_note = (
-        "checked against the supplied anchor"
-        if v.anchored
-        else "NOT checked (no anchor supplied: entries deleted from the end would not be detected)"
-    )
+    if v.end_proven:
+        chain_label = f"VALID (end proven via `{v.end_proof}`)"
+        tail_note = (
+            "checked against the supplied checkpoint"
+            if v.end_proof == "checkpoint"
+            else "checked against the supplied anchor"
+            if v.end_proof == "anchor"
+            else "proven by trailing signed shutdown seal"
+        )
+    else:
+        chain_label = "VALID PREFIX, END UNPROVEN"
+        tail_note = (
+            "NOT checked / unproven at tail (supply --checkpoint, --anchor-seq/--anchor-hash, "
+            "or verify a signed sealed ledger)"
+        )
+    if v.signature_verified:
+        sig_note = f"verified (`kid={v.key_id}`)"
+    elif v.signed:
+        sig_note = f"signed (unverified, `kid={v.key_id}`)"
+    else:
+        sig_note = "unsigned"
     seg_note = f" across {v.segment_count} segments" if v.segment_count > 1 else ""
+    tail_ref = f"{_code(f'seq={v.last_seq}')}, {_code(f'hash={v.last_hash}')}"
     lines = [
         f"# Mellyn Incident Reconstruction ({report.status})",
         "",
-        f"- **Chain Integrity**: VALID (`{v.entry_count}` entries{seg_note}, tail {_code(f'seq={v.last_seq}')}, "
-        f"{_code(f'hash={v.last_hash}')})",
-        f"- **Tail truncation**: {tail_note}",
+        f"- **Chain Integrity**: {chain_label} (`{v.entry_count}` entries{seg_note}, tail {tail_ref})",
+        f"- **Tail completeness**: {tail_note}",
+        f"- **Signature**: {sig_note}",
         f"- **Sessions**: `{report.session_count}`",
     ]
     if report.status == "AAD_TRIGGERED_UNCONFIRMED":
@@ -632,6 +675,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Emit deterministic machine-readable JSON report.")
     parser.add_argument("--anchor-seq", type=int, default=None, help="Optional external anchor seq number.")
     parser.add_argument("--anchor-hash", default=None, help="Optional external anchor SHA-256 hex digest.")
+    parser.add_argument("--checkpoint", type=Path, default=None, help="Optional monotonic checkpoint JSON file.")
+    parser.add_argument("--hmac-key-file", type=Path, default=None, help="Path to HMAC-SHA256 verification key file.")
+    parser.add_argument(
+        "--hmac-key-env",
+        default=None,
+        help="Environment variable name holding the HMAC-SHA256 verification key.",
+    )
+    parser.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail closed unless every ledger entry is cryptographically signed and verified.",
+    )
+    parser.add_argument(
+        "--allow-prefix",
+        action="store_true",
+        help="Exit 0 instead of 3 when the prefix chain is valid but tail completeness is unproven.",
+    )
     return parser
 
 
@@ -647,14 +707,34 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         anchor = (args.anchor_seq, args.anchor_hash)
 
-    report = reconstruct_incident(args.ledger, anchor=anchor)
+    try:
+        verifier = load_hmac_verifier_from_options(
+            key_file=args.hmac_key_file,
+            key_env=args.hmac_key_env,
+        )
+        checkpoint = read_checkpoint_file(args.checkpoint) if args.checkpoint is not None else None
+    except (ValueError, LedgerIntegrityError, OSError) as exc:
+        sys.stderr.write(f"mellyn-ir: {exc}\n")
+        return 2
+
+    report = reconstruct_incident(
+        args.ledger,
+        anchor=anchor,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        require_signed=bool(args.require_signed),
+    )
     if args.json:
         sys.stdout.write(
             json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         )
     else:
         sys.stdout.write(render_markdown(report) + "\n")
-    return 0 if report.chain_valid else 2
+    if not report.chain_valid:
+        return 2
+    if not report.verification.end_proven and not args.allow_prefix:
+        return 3
+    return 0
 
 
 __all__ = [

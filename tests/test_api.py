@@ -211,12 +211,14 @@ class TestCreateAppFromEnv(unittest.TestCase):
             workspace.mkdir()
             (workspace / "note.txt").write_text("hi\n", encoding="utf-8")
             state_db = Path(tmp) / "state" / "authorizer.db"
+            audit_file = Path(tmp) / "logs" / "audit.jsonl"
             pepper = secrets.token_urlsafe(32)
             agent_key = secrets.token_urlsafe(32)
             approver_key = secrets.token_urlsafe(32)
             env = {
                 "MELLYN_WORKSPACE_ROOT": str(workspace),
                 "MELLYN_REQUIRE_WORKSPACE_MOUNT": "0",
+                "MELLYN_AUDIT_LOG_PATH": str(audit_file),
                 "MELLYN_STATE_DB_PATH": str(state_db),
                 "MELLYN_API_KEY_PEPPER": pepper,
                 "MELLYN_AGENT_KEY_DIGEST": key_digest(agent_key, pepper),

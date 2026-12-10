@@ -28,8 +28,15 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from mellyn.audit import AuditLogger, LedgerHandle
+from mellyn.audit import AuditChainError, AuditLogger, LedgerHandle
 from mellyn.authorizer import MAX_GRANT_TTL_SECONDS, MAX_GRANT_USES, Authorizer, SessionLimitError
+from mellyn.core.audit_signing import (
+    ALLOW_EPHEMERAL_AUDIT_ENV,
+    AUDIT_CHECKPOINT_PATH_ENV,
+    AUDIT_SEAL_ON_CLOSE_ENV,
+    FileCheckpointStore,
+    load_hmac_signer_from_env,
+)
 from mellyn.core.strict_input import StrictJsonError, parse_content_length, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
 from mellyn.egress import check_workspace_root
@@ -441,6 +448,7 @@ def create_app(
     max_agent_in_flight: int = DEFAULT_MAX_AGENT_IN_FLIGHT,
     max_approver_in_flight: int = DEFAULT_MAX_APPROVER_IN_FLIGHT,
     queue_timeout_seconds: float = DEFAULT_QUEUE_TIMEOUT_SECONDS,
+    allow_ephemeral_audit: bool = False,
     _owned_sink: IO[str] | LedgerHandle | None = None,
     _owned_state_store: AuthorizerStateStore | None = None,
 ) -> FastAPI:
@@ -492,6 +500,7 @@ def create_app(
         audit_logger=audit_logger,
         state_store=state_store,
         owned_files=owned_files,
+        allow_ephemeral_audit=allow_ephemeral_audit,
     )
     authorizer.audit.set_append_observer(telemetry.observe_ledger_append_ms)
 
@@ -535,9 +544,9 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown session.")
 
     @app.get("/healthz")
-    async def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, Any]:
         """Public health check (the only unauthenticated route; never touches the worker queue)."""
-        return {"status": "ok"}
+        return {"status": "ok", "durable_audit": authorizer.audit.is_durable}
 
     @app.get("/v1/metrics", dependencies=approver_only)
     async def metrics(request: Request, format: Literal["json", "prometheus"] | None = None) -> Response:
@@ -552,6 +561,9 @@ def create_app(
             ledger_segment_index=authorizer.audit.segment_index,
             ledger_rotations=authorizer.audit.rotation_count,
             ledger_rotation_deferrals=authorizer.audit.rotation_deferrals,
+            durable_audit=authorizer.audit.is_durable,
+            audit_signed=authorizer.audit.is_signed,
+            audit_checkpointed=authorizer.audit.has_checkpoint,
         )
         use_prometheus = format == "prometheus"
         if format is None:
@@ -672,15 +684,21 @@ def create_app_from_env() -> FastAPI:
     Uvicorn ASGI factory for self-hosted container deployments.
 
     Reads:
-      MELLYN_POLICY_PATH         optional path to a .toml/.json policy file (fails closed on error)
-      MELLYN_WORKSPACE_ROOT      optional workspace root directory (defaults to cwd); must be an existing directory
+      MELLYN_POLICY_PATH            optional path to a .toml/.json policy file (fails closed on error)
+      MELLYN_WORKSPACE_ROOT         optional workspace root directory (defaults to cwd); must be an existing directory
       MELLYN_REQUIRE_WORKSPACE_MOUNT  "1" = refuse to start unless the workspace root is a mount point. Set in
-                                the container image: without the agent's real workspace mounted, the path guard
-                                resolves links against an empty directory and cannot see where they lead.
-      MELLYN_AUDIT_LOG_PATH      optional append-only JSONL file path for redacted audit events (single-writer locked)
-      MELLYN_AUDIT_MAX_BYTES     optional positive byte threshold to rotate MELLYN_AUDIT_LOG_PATH into chained segments
-      MELLYN_AUDIT_MAX_ENTRIES   optional positive entry cap to rotate MELLYN_AUDIT_LOG_PATH into chained segments
-      MELLYN_STATE_DB_PATH       optional SQLite file path for persistent sessions, taint, and single-use grants
+                                    the container image: without the agent's real workspace mounted, the path guard
+                                    resolves links against an empty directory and cannot see where they lead.
+      MELLYN_AUDIT_LOG_PATH         append-only JSONL file path for redacted audit events (required unless
+                                    MELLYN_ALLOW_EPHEMERAL_AUDIT=1; single-writer locked)
+      MELLYN_ALLOW_EPHEMERAL_AUDIT  "1" = acknowledge in-memory-only audit when MELLYN_AUDIT_LOG_PATH is unset
+      MELLYN_AUDIT_HMAC_KEY         optional >=32-byte HMAC-SHA256 key to sign audit entries and checkpoints
+      MELLYN_AUDIT_HMAC_KEY_FILE    optional file holding >=32-byte HMAC-SHA256 key (mutually exclusive with env key)
+      MELLYN_AUDIT_CHECKPOINT_PATH  optional monotonic checkpoint JSON path outside the audit log domain
+      MELLYN_AUDIT_SEAL_ON_CLOSE    "1"/"0" override for writing a shutdown seal on clean close (auto-enabled if signed)
+      MELLYN_AUDIT_MAX_BYTES        optional positive byte cap to rotate MELLYN_AUDIT_LOG_PATH into chained segments
+      MELLYN_AUDIT_MAX_ENTRIES      optional positive entry cap to rotate MELLYN_AUDIT_LOG_PATH into chained segments
+      MELLYN_STATE_DB_PATH          optional SQLite file path for persistent sessions, taint, and single-use grants
     """
     check_no_legacy_env()  # a half-migrated deployment must not start with its old settings silently ignored
     policy_path_raw = os.environ.get("MELLYN_POLICY_PATH", "").strip()
@@ -696,11 +714,23 @@ def create_app_from_env() -> FastAPI:
 
     max_audit_bytes = _parse_optional_positive_int_env("MELLYN_AUDIT_MAX_BYTES")
     max_audit_entries = _parse_optional_positive_int_env("MELLYN_AUDIT_MAX_ENTRIES")
+    allow_ephemeral_raw = os.environ.get(ALLOW_EPHEMERAL_AUDIT_ENV, "").strip()
+    if allow_ephemeral_raw not in ("", "0", "1"):
+        raise ValueError(f"{ALLOW_EPHEMERAL_AUDIT_ENV} must be '0' or '1', got {allow_ephemeral_raw!r}.")
+    seal_env = os.environ.get(AUDIT_SEAL_ON_CLOSE_ENV, "").strip()
+    if seal_env not in ("", "0", "1"):
+        raise ValueError(f"{AUDIT_SEAL_ON_CLOSE_ENV} must be '0' or '1', got {seal_env!r}.")
+
     audit_path_raw = os.environ.get("MELLYN_AUDIT_LOG_PATH", "").strip()
     audit_logger: AuditLogger | None = None
     sink: IO[str] | LedgerHandle | None = None
     state_store: SqliteStateStore | None = None
+    allow_ephemeral_audit = False
     if audit_path_raw:
+        signer = load_hmac_signer_from_env()
+        cp_raw = os.environ.get(AUDIT_CHECKPOINT_PATH_ENV, "").strip()
+        checkpoint_store = FileCheckpointStore(Path(cp_raw)) if cp_raw else None
+        seal_on_close = (seal_env == "1") or (seal_env == "" and signer is not None)
         audit_logger, sink = AuditLogger.open_chained(
             Path(audit_path_raw),
             canary_tokens=canary_tokens,
@@ -708,6 +738,10 @@ def create_app_from_env() -> FastAPI:
             exclusive_writer=True,
             max_segment_bytes=max_audit_bytes,
             max_segment_entries=max_audit_entries,
+            signer=signer,
+            checkpoint_store=checkpoint_store,
+            seal_on_close=seal_on_close,
+            record_recovery=seal_on_close,
         )
         if audit_logger.rotated_legacy_path is not None:
             kind_label = "unchained pre-1.1" if audit_logger.rotated_legacy_format == "pre_chain" else "v1"
@@ -716,6 +750,19 @@ def create_app_from_env() -> FastAPI:
                 "and started a new hash-chained log.",
                 file=sys.stderr,
             )
+    elif allow_ephemeral_raw == "1":
+        allow_ephemeral_audit = True
+        print(
+            f"WARNING: mellyn-authorizer running without MELLYN_AUDIT_LOG_PATH ({ALLOW_EPHEMERAL_AUDIT_ENV}=1): "
+            "audit events are kept in memory only and will vanish on restart.",
+            file=sys.stderr,
+        )
+    else:
+        raise AuditChainError(
+            "MELLYN_AUDIT_LOG_PATH is required for durable audit logging (fail-closed). "
+            "Set MELLYN_AUDIT_LOG_PATH to a writable JSONL path, or set "
+            f"{ALLOW_EPHEMERAL_AUDIT_ENV}=1 to explicitly acknowledge ephemeral in-memory audit mode."
+        )
 
     try:
         state_db_raw = os.environ.get("MELLYN_STATE_DB_PATH", "").strip()
@@ -729,6 +776,7 @@ def create_app_from_env() -> FastAPI:
             # The agent must not edit the policy it runs under. The Authorizer adds the ledger and state database;
             # before this the service protected none of its own files.
             owned_files=((Path(policy_path_raw), ("",)),) if policy_path_raw else (),
+            allow_ephemeral_audit=allow_ephemeral_audit,
             _owned_sink=sink,
             _owned_state_store=state_store,
         )
