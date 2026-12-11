@@ -28,6 +28,7 @@ from pydantic import (
 )
 
 from mellyn.core.arg_rules import DEFAULT_MAX_ARG_REGEX_CHARS, CompiledArgRules, compile_arg_rules
+from mellyn.core.budgets import CallBudgetConfig
 from mellyn.core.normalize import JsonObject, JsonValue
 from mellyn.core.schemas import check_finite_json, dump_json_object
 from mellyn.core.strict_input import strict_json_loads
@@ -419,6 +420,7 @@ class ToolPolicyRule(_StrictAirlockModel):
 
     name: str = Field(min_length=1)
     allowed: bool = True
+    max_calls: int | None = Field(default=None, ge=1)
     max_payload_bytes: int | None = Field(default=None, ge=1)
     # When set, any top-level argument not listed here (or in `path_arg_names`) is denied.
     allowed_arg_names: list[str] | None = None
@@ -500,9 +502,55 @@ class AirlockPolicy(_StrictAirlockModel):
     # `--mode observe` forwards every policy violation (it only records them), so the reviewed policy must opt in
     # as well as the launch arguments: editing an MCP client's launch command alone cannot switch enforcement off.
     allow_observe_mode: bool = False
+    max_tool_calls_per_session: int | None = Field(default=None, ge=1)
+    max_calls_per_tool: dict[str, int] = Field(default_factory=dict)
+    burst_window_seconds: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    max_calls_per_burst_window: int | None = Field(default=None, ge=1)
+    _compiled_budget: CallBudgetConfig | None = PrivateAttr(default=None)
+    _compiled_budget_key: tuple[object, ...] | None = PrivateAttr(default=None)
     # Set at startup by `with_owned_files`, never read from the TOML: the policy file and audit ledger the proxy
     # runs with, as `(path, suffixes)` pairs for `mellyn.egress.guards.owned_file_entries`.
     _owned_files: tuple[tuple[Path, tuple[str, ...]], ...] = PrivateAttr(default=())
+
+    def _build_budget_config(self) -> CallBudgetConfig:
+        merged_per_tool: dict[str, int] = dict(self.max_calls_per_tool)
+        for tname, rule in self.tool_rules.items():
+            if rule.max_calls is None:
+                continue
+            existing = merged_per_tool.get(tname)
+            if existing is not None and existing != rule.max_calls:
+                raise ValueError(f"Conflicting max_calls for tool '{tname}' between max_calls_per_tool and tool_rules.")
+            merged_per_tool[tname] = rule.max_calls
+        return CallBudgetConfig(
+            max_tool_calls_per_session=self.max_tool_calls_per_session,
+            max_calls_per_tool=merged_per_tool,
+            burst_window_seconds=self.burst_window_seconds,
+            max_calls_per_burst_window=self.max_calls_per_burst_window,
+        )
+
+    def _budget_cache_key(self) -> tuple[object, ...]:
+        return (
+            self.max_tool_calls_per_session,
+            tuple(sorted(self.max_calls_per_tool.items())),
+            self.burst_window_seconds,
+            self.max_calls_per_burst_window,
+            tuple(sorted((k, v.max_calls) for k, v in self.tool_rules.items())),
+        )
+
+    @property
+    def call_budget_config(self) -> CallBudgetConfig:
+        """Compiled call budget configuration for this policy."""
+        key = self._budget_cache_key()
+        if self._compiled_budget is None or self._compiled_budget_key != key:
+            self._compiled_budget = self._build_budget_config()
+            self._compiled_budget_key = key
+        return self._compiled_budget
+
+    @model_validator(mode="after")
+    def _validate_budgets(self) -> AirlockPolicy:
+        self._compiled_budget = self._build_budget_config()
+        self._compiled_budget_key = self._budget_cache_key()
+        return self
 
     @property
     def owned_files(self) -> tuple[tuple[Path, tuple[str, ...]], ...]:

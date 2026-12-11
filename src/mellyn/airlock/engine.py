@@ -33,6 +33,7 @@ from mellyn.airlock.models import (
     ToolDefinition,
     ToolPolicyRule,
 )
+from mellyn.core.agbom import compute_instructions_pin as compute_instructions_pin
 from mellyn.core.agbom import compute_tool_definition_pin, evaluate_tools_list_pins
 from mellyn.core.arg_rules import evaluate_arg_names, evaluate_regex_rules
 from mellyn.core.normalize import (
@@ -436,11 +437,6 @@ def rpc_id_problem(rpc_id: int | str | None) -> str | None:
 
 
 MAX_OPAQUE_TOKEN_CHARS = 1024
-
-
-def compute_instructions_pin(instructions: str) -> str:
-    """SHA-256 of a server's `initialize` `instructions` text, exactly as sent (UTF-8, no normalization)."""
-    return hashlib.sha256(instructions.encode("utf-8")).hexdigest()
 
 
 def scan_opaque_token(value: str, policy: AirlockPolicy, *, field_path: str) -> EgressScanResult:

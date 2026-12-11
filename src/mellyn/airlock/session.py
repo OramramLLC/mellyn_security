@@ -15,8 +15,9 @@ import math
 import re
 import secrets
 import sys
+import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from mellyn.airlock.framing import (
 from mellyn.airlock.models import AirlockPolicy
 from mellyn.airlock.process import _hard_kill_subprocess, _WindowsJob
 from mellyn.core.audit import AuditLedger, redact_core_secrets
+from mellyn.core.budgets import InMemoryBudgetTracker
 from mellyn.core.normalize import JsonObject, JsonValue, exact_json_bytes, strip_invisible
 from mellyn.core.schemas import (
     AAD_CONTAINMENT_CONFIRMED_RULE_ID,
@@ -103,6 +105,7 @@ class AirlockSession:
         mode: EnforcementMode = "enforce",
         record_redacted_payloads: bool = False,
         opaque_policy_errors: bool = False,
+        clock_ns: Callable[[], int] | None = None,
     ) -> None:
         if not command:
             raise ValueError("AirlockProxy requires a non-empty command.")
@@ -174,6 +177,10 @@ class AirlockSession:
         self._issued_cursors: OrderedDict[str, None] = OrderedDict()
         # Tool names from tools/list responses that passed AgBOM verification; None until the first one does.
         self._verified_tool_names: set[str] | None = None
+        self._clock_ns: Callable[[], int] = time.time_ns if clock_ns is None else clock_ns
+        # In-memory call budgets reset when the proxy process restarts unless backed by a durable state store.
+        self._budget_tracker = InMemoryBudgetTracker()
+        self._budget_config = policy.call_budget_config
 
     @property
     def downstream_pid(self) -> int | None:

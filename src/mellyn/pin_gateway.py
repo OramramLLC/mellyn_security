@@ -79,6 +79,7 @@ class GatewayPinResult:
     tools: tuple[dict[str, Any], ...] = ()
     tools_sha256: str = ""
     tool_pins: Mapping[str, str] = field(default_factory=dict)
+    instructions_sha256: str | None = None
     warnings: tuple[str, ...] = ()
     transport: Literal["stdio", "streamable-http"] = "stdio"
     url: str | None = None
@@ -384,7 +385,16 @@ def _toml_value(val: Any) -> str:
     raise GatewayPinError(f"Unsupported TOML value type: {type(val).__name__}")
 
 
-_SERVER_KEY_ORDER: tuple[str, ...] = ("name", "transport", "preset", "trusted", "command", "url", "tools_sha256")
+_SERVER_KEY_ORDER: tuple[str, ...] = (
+    "name",
+    "transport",
+    "preset",
+    "trusted",
+    "command",
+    "url",
+    "tools_sha256",
+    "instructions_sha256",
+)
 _OAUTH_KEY_ORDER: tuple[str, ...] = (
     "flow",
     "allowed_authorization_servers",
@@ -440,6 +450,8 @@ def _server_entry_dict(result: GatewayPinResult) -> dict[str, Any]:
     else:
         entry["command"] = list(result.command)
     entry["tools_sha256"] = result.tools_sha256
+    if result.instructions_sha256:
+        entry["instructions_sha256"] = result.instructions_sha256
     if result.tool_pins:
         entry["tool_pins"] = dict(result.tool_pins)
     return entry
@@ -498,10 +510,17 @@ def _serialize_policy_section(lines: list[str], policy: Mapping[str, Any]) -> No
         "deny_on_dlp_secret",
         "unpinned_tool_policy",
         "allow_workspace_tainted_doc_writes",
+        "max_tool_calls_per_session",
+        "burst_window_seconds",
+        "max_calls_per_burst_window",
     )
     lines.append("[policy]")
     _emit_ordered_kv(lines, policy, preferred, include_rest=False)
     lines.append("")
+
+    max_calls_per_tool = policy.get("max_calls_per_tool")
+    if isinstance(max_calls_per_tool, Mapping) and max_calls_per_tool:
+        _emit_flat_table(lines, "policy.max_calls_per_tool", max_calls_per_tool)
 
     risk_tiers = policy.get("tool_risk_tiers")
     if isinstance(risk_tiers, Mapping) and risk_tiers:
@@ -545,7 +564,12 @@ def _serialize_unified_toml(data: Mapping[str, Any]) -> str:
     ]
 
     if "runtime" in data and isinstance(data["runtime"], Mapping):
-        _emit_flat_table(lines, "runtime", data["runtime"], ("mode", "allow_observe_mode", "state_db", "audit_log"))
+        _emit_flat_table(
+            lines,
+            "runtime",
+            data["runtime"],
+            ("mode", "allow_observe_mode", "state_db", "audit_log", "session_id", "max_payload_bytes"),
+        )
     if "egress" in data and isinstance(data["egress"], Mapping):
         _emit_flat_table(lines, "egress", data["egress"], ("allowed_domains", "auto_sync_squid"))
     if "scanner" in data and isinstance(data["scanner"], Mapping):

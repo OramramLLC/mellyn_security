@@ -13,6 +13,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from mellyn.core.budgets import (
+    BudgetCheckResult,
+    BudgetExceededKind,
+    CallBudgetConfig,
+    InMemoryBudgetTracker,
+    validate_operator_session_id,
+)
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.egress.guards import SQLITE_FILE_SUFFIXES, OwnedFile
 from mellyn.models import (
@@ -23,7 +30,7 @@ from mellyn.models import (
     max_taint_level,
 )
 
-STATE_SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 3
 _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 _V1_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
@@ -46,7 +53,7 @@ _V1_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
     ),
 }
 
-_REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
+_V2_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
     "schema_meta": frozenset({"key", "value"}),
     "sessions": frozenset({"session_id", "created_at_us", "last_seen_at_us", "tainted", "taint_count", "taint_level"}),
     "session_taints": frozenset(
@@ -68,6 +75,13 @@ _REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
             "max_taint_level",
         }
     ),
+}
+
+_REQUIRED_SCHEMA_COLUMNS: dict[str, frozenset[str]] = {
+    **_V2_SCHEMA_COLUMNS,
+    "session_call_budgets": frozenset({"session_id", "total_calls"}),
+    "session_tool_budgets": frozenset({"session_id", "tool_key", "call_count"}),
+    "session_burst_calls": frozenset({"id", "session_id", "called_at_us"}),
 }
 
 _SQL_CREATE_SCHEMA_META = """
@@ -127,6 +141,41 @@ CREATE INDEX IF NOT EXISTS idx_grants_session_id
 ON grants (session_id)
 """
 
+_SQL_CREATE_SESSION_CALL_BUDGETS = """
+CREATE TABLE IF NOT EXISTS session_call_budgets (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    total_calls INTEGER NOT NULL CHECK (total_calls >= 0)
+)
+"""
+
+_SQL_CREATE_SESSION_TOOL_BUDGETS = """
+CREATE TABLE IF NOT EXISTS session_tool_budgets (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    tool_key TEXT NOT NULL,
+    call_count INTEGER NOT NULL CHECK (call_count >= 0),
+    PRIMARY KEY (session_id, tool_key)
+)
+"""
+
+_SQL_CREATE_SESSION_BURST_CALLS = """
+CREATE TABLE IF NOT EXISTS session_burst_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    called_at_us INTEGER NOT NULL
+)
+"""
+
+_SQL_CREATE_SESSION_BURST_CALLS_IDX = """
+CREATE INDEX IF NOT EXISTS idx_session_burst_calls_session_time
+ON session_burst_calls (session_id, called_at_us)
+"""
+
+_V3_BUDGET_DDL: tuple[str, ...] = (
+    _SQL_CREATE_SESSION_CALL_BUDGETS,
+    _SQL_CREATE_SESSION_TOOL_BUDGETS,
+    _SQL_CREATE_SESSION_BURST_CALLS,
+    _SQL_CREATE_SESSION_BURST_CALLS_IDX,
+)
 
 _SCHEMA_DDL: tuple[str, ...] = (
     _SQL_CREATE_SCHEMA_META,
@@ -135,12 +184,19 @@ _SCHEMA_DDL: tuple[str, ...] = (
     _SQL_CREATE_SESSION_TAINTS_IDX,
     _SQL_CREATE_GRANTS,
     _SQL_CREATE_GRANTS_IDX,
+    *_V3_BUDGET_DDL,
 )
 
 
 # Indexes this module creates, by name. SQLite's own `sqlite_autoindex_*` (for TEXT primary keys) and the
 # `sqlite_sequence` table (for AUTOINCREMENT) are also expected; nothing else is.
-_EXPECTED_INDEXES: frozenset[str] = frozenset({"idx_session_taints_session_id", "idx_grants_session_id"})
+_EXPECTED_INDEXES: frozenset[str] = frozenset(
+    {
+        "idx_session_taints_session_id",
+        "idx_grants_session_id",
+        "idx_session_burst_calls_session_time",
+    }
+)
 
 
 def _is_expected_object(kind: str, name: str, table: str) -> bool:
@@ -159,6 +215,14 @@ class StateStoreError(RuntimeError):
 
 class SessionLimitError(RuntimeError):
     """The authorizer already holds max_sessions active sessions. Existing sessions are not evicted."""
+
+
+class _BudgetExceededRollback(Exception):
+    """Internal rollback sentinel raised inside `_write_tx` when an atomic SQLite budget check fails."""
+
+    def __init__(self, result: BudgetCheckResult) -> None:
+        super().__init__(result.reason)
+        self.result = result
 
 
 @dataclass(frozen=True)
@@ -197,6 +261,17 @@ class AuthorizerStateStore(Protocol):
         session_ttl_seconds: int | None,
         max_sessions: int,
     ) -> None: ...
+
+    def ensure_session(
+        self,
+        session_id: str,
+        *,
+        now: datetime,
+        session_ttl_seconds: int | None,
+        max_sessions: int,
+    ) -> bool:
+        """Create `session_id` if absent (returning True) or touch and resume it if present (returning False)."""
+        ...
 
     def has_session(
         self,
@@ -262,6 +337,17 @@ class AuthorizerStateStore(Protocol):
 
     def active_grants_snapshot(self) -> dict[str, ApprovalGrant]: ...
 
+    def reserve_call_budget(
+        self,
+        session_id: str,
+        *,
+        budget: CallBudgetConfig,
+        tool_key: str,
+        fallback_tool_name: str | None = None,
+        now: datetime,
+        observe_only: bool = False,
+    ) -> BudgetCheckResult: ...
+
     def close(self) -> None: ...
 
 
@@ -284,9 +370,11 @@ class InMemoryStateStore:
         self._sessions: dict[str, _InMemorySessionRecord] = {}
         self._grants: dict[str, ApprovalGrant] = {}
         self._grant_uses: dict[str, int] = {}
+        self._budgets = InMemoryBudgetTracker()
 
     def _evict_session_locked(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
+        self._budgets.evict_session(session_id)
         stale_grants = [gid for gid, grant in self._grants.items() if grant.session_id == session_id]
         for gid in stale_grants:
             del self._grants[gid]
@@ -332,6 +420,26 @@ class InMemoryStateStore:
             if len(self._sessions) >= max_sessions:
                 raise SessionLimitError(f"Session limit ({max_sessions}) reached; try again later.")
             self._sessions[session_id] = _InMemorySessionRecord(created_at=now, last_seen_at=now)
+
+    def ensure_session(
+        self,
+        session_id: str,
+        *,
+        now: datetime,
+        session_ttl_seconds: int | None,
+        max_sessions: int,
+    ) -> bool:
+        validate_operator_session_id(session_id)
+        with self._lock:
+            self._prune_sessions_locked(now, session_ttl_seconds)
+            existing = self._sessions.get(session_id)
+            if existing is not None:
+                existing.last_seen_at = now
+                return False
+            if len(self._sessions) >= max_sessions:
+                raise SessionLimitError(f"Session limit ({max_sessions}) reached; try again later.")
+            self._sessions[session_id] = _InMemorySessionRecord(created_at=now, last_seen_at=now)
+            return True
 
     def has_session(
         self,
@@ -466,6 +574,29 @@ class InMemoryStateStore:
     def active_grants_snapshot(self) -> dict[str, ApprovalGrant]:
         with self._lock:
             return dict(self._grants)
+
+    def reserve_call_budget(
+        self,
+        session_id: str,
+        *,
+        budget: CallBudgetConfig,
+        tool_key: str,
+        fallback_tool_name: str | None = None,
+        now: datetime,
+        observe_only: bool = False,
+    ) -> BudgetCheckResult:
+        now_us = _dt_to_us(now)
+        with self._lock:
+            if session_id not in self._sessions:
+                return BudgetCheckResult(allowed=False, reason=f"Unknown session '{session_id}'.")
+            return self._budgets.reserve(
+                session_id,
+                budget=budget,
+                tool_key=tool_key,
+                fallback_tool_name=fallback_tool_name,
+                now_us=now_us,
+                observe_only=observe_only,
+            )
 
     def close(self) -> None:
         return None
@@ -628,8 +759,8 @@ class SqliteStateStore:
             )
 
         tables = {name for kind, name, _table in objects if kind == "table" and not name.startswith("sqlite_")}
-        expected_tables = set(_REQUIRED_SCHEMA_COLUMNS)
-        if tables != expected_tables:
+        if "schema_meta" not in tables:
+            expected_tables = set(_REQUIRED_SCHEMA_COLUMNS)
             raise StateStoreError(
                 f"State database '{self._db_path}' has unexpected tables {sorted(tables)}; "
                 f"expected {sorted(expected_tables)}."
@@ -640,6 +771,12 @@ class SqliteStateStore:
             raise StateStoreError(f"Unsupported state schema_version None; expected '{STATE_SCHEMA_VERSION}'.")
         found_version = version_row[0]
         if found_version == "1":
+            expected_v1 = set(_V1_SCHEMA_COLUMNS)
+            if tables != expected_v1:
+                raise StateStoreError(
+                    f"State database '{self._db_path}' has unexpected tables {sorted(tables)}; "
+                    f"expected {sorted(expected_v1)}."
+                )
             self._verify_table_columns(conn, expected_columns=_V1_SCHEMA_COLUMNS)
             conn.execute(
                 "ALTER TABLE sessions ADD COLUMN taint_level TEXT NOT NULL DEFAULT 'clean' "
@@ -655,11 +792,34 @@ class SqliteStateStore:
                 "ALTER TABLE grants ADD COLUMN max_taint_level TEXT "
                 "CHECK (max_taint_level IS NULL OR max_taint_level IN ('clean', 'workspace', 'external'))"
             )
+            for ddl in _V3_BUDGET_DDL:
+                conn.execute(ddl)
             conn.execute(
                 "UPDATE schema_meta SET value = ? WHERE key = ?",
                 (str(STATE_SCHEMA_VERSION), "schema_version"),
             )
-        elif found_version != str(STATE_SCHEMA_VERSION):
+        elif found_version == "2":
+            expected_v2 = set(_V2_SCHEMA_COLUMNS)
+            if tables != expected_v2:
+                raise StateStoreError(
+                    f"State database '{self._db_path}' has unexpected tables {sorted(tables)}; "
+                    f"expected {sorted(expected_v2)}."
+                )
+            self._verify_table_columns(conn, expected_columns=_V2_SCHEMA_COLUMNS)
+            for ddl in _V3_BUDGET_DDL:
+                conn.execute(ddl)
+            conn.execute(
+                "UPDATE schema_meta SET value = ? WHERE key = ?",
+                (str(STATE_SCHEMA_VERSION), "schema_version"),
+            )
+        elif found_version == str(STATE_SCHEMA_VERSION):
+            expected_tables = set(_REQUIRED_SCHEMA_COLUMNS)
+            if tables != expected_tables:
+                raise StateStoreError(
+                    f"State database '{self._db_path}' has unexpected tables {sorted(tables)}; "
+                    f"expected {sorted(expected_tables)}."
+                )
+        else:
             raise StateStoreError(
                 f"Unsupported state schema_version {found_version!r}; expected '{STATE_SCHEMA_VERSION}'."
             )
@@ -678,8 +838,13 @@ class SqliteStateStore:
             ("sessions", "PRAGMA table_info(sessions)"),
             ("session_taints", "PRAGMA table_info(session_taints)"),
             ("grants", "PRAGMA table_info(grants)"),
+            ("session_call_budgets", "PRAGMA table_info(session_call_budgets)"),
+            ("session_tool_budgets", "PRAGMA table_info(session_tool_budgets)"),
+            ("session_burst_calls", "PRAGMA table_info(session_burst_calls)"),
         )
         for table_name, pragma_sql in pragma_queries:
+            if table_name not in expected_columns:
+                continue
             cols = {row[1] for row in conn.execute(pragma_sql).fetchall()}
             expected = expected_columns[table_name]
             if not expected <= cols:
@@ -706,7 +871,7 @@ class SqliteStateStore:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.execute("COMMIT")
-        except (StateStoreError, KeyError, SessionLimitError):
+        except (StateStoreError, KeyError, SessionLimitError, _BudgetExceededRollback):
             self._rollback_quietly(conn)
             raise
         except (sqlite3.Error, OSError) as exc:
@@ -780,6 +945,42 @@ class SqliteStateStore:
                     (session_id, now_us, now_us),
                 )
             self._cached_session_count = active + 1
+
+    def ensure_session(
+        self,
+        session_id: str,
+        *,
+        now: datetime,
+        session_ttl_seconds: int | None,
+        max_sessions: int,
+    ) -> bool:
+        validate_operator_session_id(session_id)
+        now_us = _dt_to_us(now)
+        with self._lock:
+            with self._write_tx() as conn:
+                self._prune_sessions_conn(conn, now, session_ttl_seconds)
+                existing = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                count_row = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+                active = int(count_row[0]) if count_row is not None else 0
+                if existing is not None:
+                    conn.execute(
+                        "UPDATE sessions SET last_seen_at_us = ? WHERE session_id = ?",
+                        (now_us, session_id),
+                    )
+                    created = False
+                else:
+                    if active >= max_sessions:
+                        raise SessionLimitError(f"Session limit ({max_sessions}) reached; try again later.")
+                    conn.execute(
+                        "INSERT INTO sessions "
+                        "(session_id, created_at_us, last_seen_at_us, tainted, taint_count, taint_level) "
+                        "VALUES (?, ?, ?, 0, 0, 'clean')",
+                        (session_id, now_us, now_us),
+                    )
+                    active += 1
+                    created = True
+            self._cached_session_count = active
+            return created
 
     def has_session(
         self,
@@ -1051,6 +1252,243 @@ class SqliteStateStore:
                 "FROM grants ORDER BY rowid ASC"
             ).fetchall()
             return {grant.grant_id: grant for grant in (self._row_to_grant(row) for row in rows)}
+
+    def reserve_call_budget(
+        self,
+        session_id: str,
+        *,
+        budget: CallBudgetConfig,
+        tool_key: str,
+        fallback_tool_name: str | None = None,
+        now: datetime,
+        observe_only: bool = False,
+    ) -> BudgetCheckResult:
+        if not budget.is_active:
+            return BudgetCheckResult(allowed=True)
+        now_us = _dt_to_us(now)
+        matched_tool_key, tool_limit = budget.resolve_tool_limit(tool_key, fallback_tool_name=fallback_tool_name)
+        burst_window_us = budget.burst_window_us
+
+        with self._lock:
+            try:
+                with self._write_tx() as conn:
+                    exists = conn.execute(
+                        "SELECT 1 FROM sessions WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    if exists is None:
+                        return BudgetCheckResult(allowed=False, reason=f"Unknown session '{session_id}'.")
+
+                    if not observe_only:
+                        total_calls = 0
+                        tool_calls = 0
+                        burst_calls = 0
+                        if budget.max_tool_calls_per_session is not None:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO session_call_budgets (session_id, total_calls) VALUES (?, 0)",
+                                (session_id,),
+                            )
+                            cur = conn.execute(
+                                "UPDATE session_call_budgets SET total_calls = total_calls + 1 "
+                                "WHERE session_id = ? AND total_calls < ?",
+                                (session_id, budget.max_tool_calls_per_session),
+                            )
+                            row = conn.execute(
+                                "SELECT total_calls FROM session_call_budgets WHERE session_id = ?",
+                                (session_id,),
+                            ).fetchone()
+                            total_calls = int(row[0]) if row is not None else 0
+                            if cur.rowcount != 1:
+                                raise _BudgetExceededRollback(
+                                    BudgetCheckResult(
+                                        allowed=False,
+                                        exceeded_kind="session_total",
+                                        rule_id="budget.session_total_exceeded",
+                                        reason=(
+                                            f"Session call budget exceeded "
+                                            f"({total_calls}/{budget.max_tool_calls_per_session} total calls used)."
+                                        ),
+                                        session_calls=total_calls,
+                                        limit=budget.max_tool_calls_per_session,
+                                    )
+                                )
+
+                        if matched_tool_key is not None and tool_limit is not None:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO session_tool_budgets "
+                                "(session_id, tool_key, call_count) VALUES (?, ?, 0)",
+                                (session_id, matched_tool_key),
+                            )
+                            cur = conn.execute(
+                                "UPDATE session_tool_budgets SET call_count = call_count + 1 "
+                                "WHERE session_id = ? AND tool_key = ? AND call_count < ?",
+                                (session_id, matched_tool_key, tool_limit),
+                            )
+                            row = conn.execute(
+                                "SELECT call_count FROM session_tool_budgets WHERE session_id = ? AND tool_key = ?",
+                                (session_id, matched_tool_key),
+                            ).fetchone()
+                            tool_calls = int(row[0]) if row is not None else 0
+                            if cur.rowcount != 1:
+                                raise _BudgetExceededRollback(
+                                    BudgetCheckResult(
+                                        allowed=False,
+                                        exceeded_kind="per_tool",
+                                        rule_id="budget.tool_limit_exceeded",
+                                        reason=(
+                                            f"Per-tool call budget exceeded for '{matched_tool_key}' "
+                                            f"({tool_calls}/{tool_limit} calls used)."
+                                        ),
+                                        session_calls=total_calls,
+                                        tool_calls=tool_calls,
+                                        limit=tool_limit,
+                                        tool_key=matched_tool_key,
+                                    )
+                                )
+
+                        if burst_window_us is not None and budget.max_calls_per_burst_window is not None:
+                            cutoff_us = now_us - burst_window_us
+                            conn.execute(
+                                "DELETE FROM session_burst_calls WHERE session_id = ? AND called_at_us <= ?",
+                                (session_id, cutoff_us),
+                            )
+                            burst_row = conn.execute(
+                                "SELECT COUNT(*) FROM session_burst_calls WHERE session_id = ?",
+                                (session_id,),
+                            ).fetchone()
+                            burst_calls = int(burst_row[0]) if burst_row is not None else 0
+                            if burst_calls >= budget.max_calls_per_burst_window:
+                                raise _BudgetExceededRollback(
+                                    BudgetCheckResult(
+                                        allowed=False,
+                                        exceeded_kind="burst_window",
+                                        rule_id="budget.burst_limit_exceeded",
+                                        reason=(
+                                            f"Call burst limit exceeded "
+                                            f"({burst_calls}/{budget.max_calls_per_burst_window} calls within "
+                                            f"{budget.burst_window_seconds}s window)."
+                                        ),
+                                        session_calls=total_calls,
+                                        tool_calls=tool_calls,
+                                        burst_calls=burst_calls,
+                                        limit=budget.max_calls_per_burst_window,
+                                    )
+                                )
+                            conn.execute(
+                                "INSERT INTO session_burst_calls (session_id, called_at_us) VALUES (?, ?)",
+                                (session_id, now_us),
+                            )
+                            burst_calls += 1
+
+                        return BudgetCheckResult(
+                            allowed=True,
+                            session_calls=total_calls,
+                            tool_calls=tool_calls,
+                            burst_calls=burst_calls,
+                            tool_key=matched_tool_key,
+                        )
+
+                    # Observe mode: inspect current counters BEFORE incrementing, then increment unconditionally.
+                    exceeded_kind: BudgetExceededKind | None = None
+                    rule_id: str | None = None
+                    reason = ""
+                    exceeded_limit: int | None = None
+
+                    current_total = 0
+                    if budget.max_tool_calls_per_session is not None:
+                        trow = conn.execute(
+                            "SELECT total_calls FROM session_call_budgets WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchone()
+                        current_total = int(trow[0]) if trow is not None else 0
+                        if current_total >= budget.max_tool_calls_per_session:
+                            exceeded_kind = "session_total"
+                            rule_id = "budget.session_total_exceeded"
+                            exceeded_limit = budget.max_tool_calls_per_session
+                            reason = (
+                                f"Session call budget exceeded ({current_total}/{exceeded_limit} total calls used)."
+                            )
+
+                    current_tool = 0
+                    if matched_tool_key is not None and tool_limit is not None:
+                        prow = conn.execute(
+                            "SELECT call_count FROM session_tool_budgets WHERE session_id = ? AND tool_key = ?",
+                            (session_id, matched_tool_key),
+                        ).fetchone()
+                        current_tool = int(prow[0]) if prow is not None else 0
+                        if exceeded_kind is None and current_tool >= tool_limit:
+                            exceeded_kind = "per_tool"
+                            rule_id = "budget.tool_limit_exceeded"
+                            exceeded_limit = tool_limit
+                            reason = (
+                                f"Per-tool call budget exceeded for '{matched_tool_key}' "
+                                f"({current_tool}/{tool_limit} calls used)."
+                            )
+
+                    current_burst = 0
+                    if burst_window_us is not None and budget.max_calls_per_burst_window is not None:
+                        cutoff_us = now_us - burst_window_us
+                        conn.execute(
+                            "DELETE FROM session_burst_calls WHERE session_id = ? AND called_at_us <= ?",
+                            (session_id, cutoff_us),
+                        )
+                        brow = conn.execute(
+                            "SELECT COUNT(*) FROM session_burst_calls WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchone()
+                        current_burst = int(brow[0]) if brow is not None else 0
+                        if exceeded_kind is None and current_burst >= budget.max_calls_per_burst_window:
+                            exceeded_kind = "burst_window"
+                            rule_id = "budget.burst_limit_exceeded"
+                            exceeded_limit = budget.max_calls_per_burst_window
+                            reason = (
+                                f"Call burst limit exceeded "
+                                f"({current_burst}/{exceeded_limit} calls within "
+                                f"{budget.burst_window_seconds}s window)."
+                            )
+
+                    if budget.max_tool_calls_per_session is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO session_call_budgets (session_id, total_calls) VALUES (?, 0)",
+                            (session_id,),
+                        )
+                        conn.execute(
+                            "UPDATE session_call_budgets SET total_calls = total_calls + 1 WHERE session_id = ?",
+                            (session_id,),
+                        )
+                        current_total += 1
+                    if matched_tool_key is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO session_tool_budgets "
+                            "(session_id, tool_key, call_count) VALUES (?, ?, 0)",
+                            (session_id, matched_tool_key),
+                        )
+                        conn.execute(
+                            "UPDATE session_tool_budgets SET call_count = call_count + 1 "
+                            "WHERE session_id = ? AND tool_key = ?",
+                            (session_id, matched_tool_key),
+                        )
+                        current_tool += 1
+                    if burst_window_us is not None:
+                        conn.execute(
+                            "INSERT INTO session_burst_calls (session_id, called_at_us) VALUES (?, ?)",
+                            (session_id, now_us),
+                        )
+                        current_burst += 1
+
+                    return BudgetCheckResult(
+                        allowed=(exceeded_kind is None),
+                        exceeded_kind=exceeded_kind,
+                        rule_id=rule_id,
+                        reason=reason,
+                        session_calls=current_total,
+                        tool_calls=current_tool,
+                        burst_calls=current_burst,
+                        limit=exceeded_limit,
+                        tool_key=matched_tool_key,
+                    )
+            except _BudgetExceededRollback as rolled_back:
+                return rolled_back.result
 
     def owned_files(self) -> tuple[OwnedFile, ...]:
         """The database and the journal files SQLite keeps beside it, for the path guard to protect."""

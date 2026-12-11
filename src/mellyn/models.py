@@ -327,6 +327,8 @@ class AuthorizationResult:
     policy_id: str | None = None
     grant_id: str | None = None
     taint_level: TaintLevel = TaintLevel.CLEAN
+    budget_exceeded_reason: str | None = None
+    budget_rule_id: str | None = None
 
 
 MAX_LINE_BYTES = 4 * 1024 * 1024

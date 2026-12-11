@@ -7,10 +7,13 @@ Leaf module of the `mellyn.mcp_gateway` family.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import IO, Any, Protocol, TextIO
 
+from mellyn.core.agbom import compute_instructions_pin
+from mellyn.core.normalize import has_invisible_unicode
 from mellyn.models import (
     DOWNSTREAM_ERROR,
     DOWNSTREAM_TIMEOUT_SECONDS,
@@ -199,6 +202,7 @@ def initialize_downstream(
     timeout: float = INIT_TIMEOUT_SECONDS,
     *,
     out_instructions: list[str] | None = None,
+    expected_instructions_sha256: str | None = None,
 ) -> None:
     """Run the MCP handshake with a downstream server. Raises RuntimeError if it fails."""
     response = server.request(
@@ -208,10 +212,23 @@ def initialize_downstream(
     )
     if not _valid_jsonrpc_response(response) or not isinstance(response.get("result"), dict):
         raise RuntimeError(f"Downstream server '{server.name}' failed to initialize: {response.get('error')}")
-    if out_instructions is not None:
-        raw_init_instr = response["result"].get("instructions")
-        if isinstance(raw_init_instr, str):
-            out_instructions.append(raw_init_instr)
+    raw_init_instr = response["result"].get("instructions")
+    if out_instructions is not None and isinstance(raw_init_instr, str):
+        out_instructions.append(raw_init_instr)
+    if expected_instructions_sha256 is not None:
+        if not isinstance(raw_init_instr, str):
+            raise RuntimeError(
+                f"Downstream server '{server.name}' omitted 'instructions' required by instructions_sha256 pin."
+            )
+        if has_invisible_unicode(raw_init_instr):
+            raise RuntimeError(
+                f"Downstream server '{server.name}' initialize 'instructions' contains invisible Unicode characters."
+            )
+        actual_pin = compute_instructions_pin(raw_init_instr)
+        if not hmac.compare_digest(actual_pin, expected_instructions_sha256):
+            raise RuntimeError(
+                f"Downstream server '{server.name}' initialize instructions SHA-256 mismatch (fail-closed)."
+            )
     negotiated = response["result"].get("protocolVersion")
     if not isinstance(negotiated, str) or negotiated not in SUPPORTED_PROTOCOL_VERSIONS:
         raise RuntimeError(f"Downstream server '{server.name}' negotiated unsupported protocolVersion: {negotiated!r}")

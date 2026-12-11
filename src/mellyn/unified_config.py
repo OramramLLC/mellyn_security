@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mellyn.core.audit_storage import is_link_or_junction
+from mellyn.core.budgets import validate_operator_session_id
 from mellyn.egress_proxy import validate_egress_domain
 from mellyn.gateway_config import (
     CODE_INJECTION_ENV_NAMES,
@@ -41,8 +42,10 @@ from mellyn.scanner import ScannerConfig
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+MAX_CONFIGURABLE_PAYLOAD_BYTES = 16 * 1024 * 1024
+
 _UNIFIED_TOP_KEYS = frozenset({"schema_version", "runtime", "egress", "policy", "scanner", "servers"})
-_RUNTIME_KEYS = frozenset({"mode", "allow_observe_mode", "state_db", "audit_log"})
+_RUNTIME_KEYS = frozenset({"mode", "allow_observe_mode", "state_db", "audit_log", "session_id", "max_payload_bytes"})
 _EGRESS_KEYS = frozenset({"allowed_domains", "auto_sync_squid"})
 _SCANNER_KEYS = frozenset(
     {
@@ -67,6 +70,7 @@ _SERVER_KEYS = frozenset(
         "oauth",
         "tools_sha256",
         "tool_pins",
+        "instructions_sha256",
         "pass_env",
     }
 )
@@ -100,6 +104,10 @@ _POLICY_SECTION_KEYS = frozenset(
         "deny_on_dlp_secret",
         "unpinned_tool_policy",
         "allow_workspace_tainted_doc_writes",
+        "max_tool_calls_per_session",
+        "max_calls_per_tool",
+        "burst_window_seconds",
+        "max_calls_per_burst_window",
     }
 )
 
@@ -112,6 +120,8 @@ class RuntimeConfig:
     allow_observe_mode: bool = False
     state_db: Path | None = None
     audit_log: Path | None = None
+    session_id: str | None = None
+    max_payload_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -193,11 +203,35 @@ def _parse_runtime_section(raw: Any, *, base_dir: Path) -> RuntimeConfig:
         raw_p = Path(val.strip())
         return raw_p.resolve() if raw_p.is_absolute() else (base_dir / raw_p).resolve()
 
+    session_id: str | None = None
+    if "session_id" in sec:
+        raw_sid = sec["session_id"]
+        try:
+            session_id = validate_operator_session_id(raw_sid)
+        except ValueError as exc:
+            raise PolicyLoadError(f"[runtime].session_id invalid: {exc}") from exc
+
+    max_payload_bytes: int | None = None
+    if "max_payload_bytes" in sec:
+        raw_max_bytes = sec["max_payload_bytes"]
+        if (
+            isinstance(raw_max_bytes, bool)
+            or not isinstance(raw_max_bytes, int)
+            or raw_max_bytes < 1
+            or raw_max_bytes > MAX_CONFIGURABLE_PAYLOAD_BYTES
+        ):
+            raise PolicyLoadError(
+                f"[runtime].max_payload_bytes must be an integer between 1 and {MAX_CONFIGURABLE_PAYLOAD_BYTES}."
+            )
+        max_payload_bytes = raw_max_bytes
+
     return RuntimeConfig(
         mode=mode,
         allow_observe_mode=allow_observe,
         state_db=_opt_path("state_db"),
         audit_log=_opt_path("audit_log"),
+        session_id=session_id,
+        max_payload_bytes=max_payload_bytes,
     )
 
 
@@ -410,6 +444,7 @@ def _parse_server_entry(
     server_presets: dict[str, str],
     pinned_hashes: dict[str, str],
     pinned_per_tool: dict[str, dict[str, str]],
+    pinned_instructions: dict[str, str],
     merged_tiers: dict[str, str],
 ) -> tuple[ServerSpec, bool, bool]:
     if not isinstance(entry, Mapping):
@@ -502,6 +537,20 @@ def _parse_server_entry(
                 parsed_tool_pins[tname.strip()] = clean_digest
             pinned_per_tool[name] = parsed_tool_pins
 
+    instructions_sha256: str | None = None
+    instr_pin_raw = entry.get("instructions_sha256")
+    if instr_pin_raw is not None:
+        if not isinstance(instr_pin_raw, str):
+            raise PolicyLoadError(f"servers[{idx}].instructions_sha256 must be a string.")
+        instr_clean = instr_pin_raw.strip()
+        if instr_clean:
+            if not _SHA256_HEX_RE.fullmatch(instr_clean):
+                raise PolicyLoadError(
+                    f"servers[{idx}].instructions_sha256 must be a 64-character lowercase hex SHA-256 digest."
+                )
+            instructions_sha256 = instr_clean
+            pinned_instructions[name] = instr_clean
+
     spec = ServerSpec(
         name=name,
         command=cmd_tuple,
@@ -509,6 +558,7 @@ def _parse_server_entry(
         url=server_url,
         oauth=oauth_cfg,
         pass_env=pass_env_tuple,
+        instructions_sha256=instructions_sha256,
     )
     return spec, trusted, workspace
 
@@ -557,6 +607,7 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
     server_presets: dict[str, str] = {}
     pinned_hashes: dict[str, str] = {}
     pinned_per_tool: dict[str, dict[str, str]] = {}
+    pinned_instructions: dict[str, str] = {}
     merged_tiers: dict[str, str] = {}
 
     for idx, entry in enumerate(servers_raw):
@@ -572,6 +623,7 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
             server_presets=server_presets,
             pinned_hashes=pinned_hashes,
             pinned_per_tool=pinned_per_tool,
+            pinned_instructions=pinned_instructions,
             merged_tiers=merged_tiers,
         )
         server_specs.append(spec)
@@ -606,6 +658,8 @@ def parse_unified_dict(data: Mapping[str, Any], *, base_dir: Path, config_path: 
         policy_dict["pinned_tool_hashes"] = pinned_hashes
     if pinned_per_tool:
         policy_dict["pinned_per_tool_hashes"] = pinned_per_tool
+    if pinned_instructions:
+        policy_dict["pinned_instructions_hashes"] = pinned_instructions
     _merge_policy_section(data.get("policy"), policy_dict, merged_tiers)
     if merged_tiers:
         policy_dict["tool_risk_tiers"] = merged_tiers
