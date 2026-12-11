@@ -1377,7 +1377,8 @@ def normalize_egress_domain_for_onboarding(domain: str) -> str:
 def describe_configured_servers(config_path: Path) -> JsonObject:
     """
     Summarize configured servers and pins from `config_path` for `mellyn ui` without exposing `env`, `oauth` secrets,
-    `command` argv, or host filesystem paths.
+    `command` argv, or host filesystem paths in the returned summary (only `config_path.name`). Raised
+    `OnboardingError` messages may include the operator-supplied `config_path`.
     """
     try:
         if is_link_or_junction(config_path) or is_link_or_junction(config_path.parent):

@@ -2,7 +2,8 @@
 Loopback-only embedded HTTP server and CLI (`mellyn ui`) for Mellyn Security.
 
 Security properties:
-- Binds strictly to `127.0.0.1` (no remote bind option).
+- Binds strictly to `127.0.0.1` (no remote bind option), exclusively: a port already in use is refused
+  (`SO_EXCLUSIVEADDRUSE` on Windows, no `SO_REUSEPORT` anywhere).
 - Enforces exact `Host` header (`127.0.0.1:<port>` or `localhost:<port>`) against DNS rebinding.
 - Rejects query-string credentials (`?code=`, `?token=`, etc.).
 - Exchanges a one-time `#code=...` bootstrap fragment via `POST /api/v1/session` into an
@@ -243,7 +244,12 @@ class MellynUiServer(ThreadingHTTPServer):
     """Bounded, loopback-only threading HTTP server for `mellyn ui`."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows `SO_REUSEADDR` lets a second socket bind a port that is already listening, so a
+    # second `mellyn ui` (or another local process) could silently share the port and receive the
+    # bootstrap `POST`. Windows binds exclusively instead (see `server_bind`); POSIX `SO_REUSEADDR`
+    # only permits rebinding over `TIME_WAIT` and never a second listener.
+    allow_reuse_address = sys.platform != "win32"
+    allow_reuse_port = False
 
     def __init__(
         self,
@@ -282,6 +288,11 @@ class MellynUiServer(ThreadingHTTPServer):
         self.extra_api_handler = extra_api_handler
         self.has_onboarding = bool(has_onboarding or extra_api_handler is not None)
         super().__init__((host, port), _MellynUiRequestHandler)
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     @property
     def actual_port(self) -> int:

@@ -201,6 +201,24 @@ class TestUiAuditExplorer(unittest.TestCase):
         with self.assertRaises(ValueError):
             MellynUiServer(registry=reg, host="0.0.0.0", port=0)  # noqa: S104 - tests non-loopback refusal
 
+    def test_refuses_to_share_a_port_that_is_already_listening(self) -> None:
+        reg = LedgerRegistry(audit_dirs=(self.audit_dir,))
+        srv = self._start_server(reg)
+        port = srv.actual_port
+
+        with self.assertRaises(OSError):
+            MellynUiServer(registry=reg, port=port)
+
+        # A foreign socket opting into SO_REUSEADDR must not be able to take over the port either.
+        hijacker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            hijacker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                hijacker.bind((LOOPBACK_HOST, port))
+                hijacker.listen()
+        finally:
+            hijacker.close()
+
     def test_host_header_origin_csrf_query_param_and_security_headers(self) -> None:
         ledger_path = self.audit_dir / "audit.jsonl"
         led = CoreAuditLedger(ledger_path, source="airlock")
