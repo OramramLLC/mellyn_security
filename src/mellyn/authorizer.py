@@ -492,12 +492,49 @@ class Authorizer:
             max_taint_level=max_taint_level,
         )
         with self._lock:
+            snap = self._state.get_session_snapshot(session_id)
+            if snap is None or not self._state.has_session(
+                session_id,
+                now=issued_at,
+                session_ttl_seconds=self.session_ttl_seconds,
+            ):
+                raise KeyError(f"Unknown or expired session '{session_id}'.")
+            risk_tier = self.policy.classify_risk(tool_name, mcp_server)
+            audit_reason = (
+                f"Human approver '{approved_by}' issued scoped lease {grant.grant_id} "
+                f"for {list(clean_globs)} (max_taint={max_taint_level.value}, "
+                f"max_uses={max_uses}, expires={grant.expires_at.isoformat()})."
+            )
+            # Audit BEFORE persisting to state so AuditChainError fails closed with zero unaudited lease.
+            self.record_approval_decision(
+                session_id=session_id,
+                tool_name=tool_name,
+                mcp_server=mcp_server,
+                arguments={
+                    "scope_path_globs": list(clean_globs),
+                    "max_taint_level": max_taint_level.value,
+                    "max_uses": max_uses,
+                    "expires_at": grant.expires_at.isoformat(),
+                },
+                decision="lease_granted",
+                risk_tier=risk_tier.value,
+                tainted=snap.tainted,
+                taint_sources=snap.taint_entries,
+                reasons=(audit_reason,),
+                grant_id=grant.grant_id,
+                policy_id="approvals.lease",
+            )
             self._state.issue_grants(
                 (grant,),
                 now=issued_at,
                 session_ttl_seconds=self.session_ttl_seconds,
             )
         return grant
+
+    def resolve_lease_paths(self, request: ToolCallRequest) -> tuple[str, ...] | None:
+        """Return validated workspace-relative paths for a path-bounded tool request, if lease-eligible."""
+        cap = self.policy.capability_for(request.tool_name, request.mcp_server)
+        return self._resolved_paths_for_capability(cap, request.arguments)
 
     def record_approval_decision(
         self,

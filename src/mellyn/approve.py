@@ -16,15 +16,31 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.request
-from typing import Any
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, TextIO
 from urllib.parse import urlparse
 
-from mellyn.approvals import API_KEY_HEADER, ApprovalRedirectError, build_approval_opener, find_unseen_targets
+from mellyn.approvals import (
+    API_KEY_HEADER,
+    DEFAULT_LEASE_MAX_USES,
+    DEFAULT_LEASE_TTL_SECONDS,
+    MAX_LEASE_TTL_SECONDS,
+    MAX_LEASE_USES,
+    ApprovalRedirectError,
+    build_approval_opener,
+    find_unseen_targets,
+)
+from mellyn.core.audit_signing import load_hmac_verifier_from_options, read_checkpoint_file
+from mellyn.core.audit_storage import LedgerIntegrityError
+from mellyn.core.audit_verify import read_and_verify_ledger_chain_core
 from mellyn.core.strict_input import strict_json_loads
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -140,11 +156,17 @@ def terminal_safe(value: Any) -> str:
 
 
 def format_pending_item(item: dict[str, Any], *, index: int | None = None, goal: str = "") -> list[str]:
-    """Render a held tool call with risk, taint provenance, sensitive targets, and digest."""
+    """Render a held tool call with risk, taint provenance, sensitive targets, lease options, and digest."""
     safe = terminal_safe
     risk = safe(str(item.get("risk_tier") or "medium").upper())
     tainted = bool(item.get("tainted", False))
-    badge = f"[risk={risk} | TAINTED]" if tainted else f"[risk={risk}]"
+    base_badge = f"[risk={risk} | TAINTED]" if tainted else f"[risk={risk}]"
+    raw_level = item.get("taint_level")
+    if isinstance(raw_level, str) and raw_level:
+        taint_label = safe(raw_level.upper())
+        badge = f"{base_badge} [taint={taint_label}]"
+    else:
+        badge = base_badge
     prefix = f"[{index}] " if index is not None else ""
     lines = [
         f"{prefix}{safe(item['approval_id'])}  {safe(item.get('mcp_server'))}/{safe(item['tool_name'])}  "
@@ -165,9 +187,233 @@ def format_pending_item(item: dict[str, Any], *, index: int | None = None, goal:
         lines.append(f"    sha256: {sha[:16]}")
     # ensure_ascii escapes every control and non-ASCII character, so this line needs no further escaping.
     lines.append(f"    arguments: {json.dumps(item['arguments'], sort_keys=True)}")
+    for offer in item.get("lease_options") or ():
+        if not isinstance(offer, dict):
+            continue
+        lid = safe(offer.get("lease_option_id", ""))
+        globs = ", ".join(safe(g) for g in offer.get("path_globs") or ())
+        d_uses = safe(offer.get("default_max_uses", DEFAULT_LEASE_MAX_USES))
+        d_ttl = safe(offer.get("default_ttl_seconds", DEFAULT_LEASE_TTL_SECONDS))
+        max_lvl = safe(str(offer.get("max_taint_level", "workspace")).upper())
+        lines.append(
+            f"    lease [{lid}]: globs=[{globs}] (max_taint={max_lvl}, default={d_uses} uses/{d_ttl}s; "
+            "stops if EXTERNAL content enters session)"
+        )
     for reason in item.get("reasons", ()):
         lines.append(f"    - {safe(reason)}")
     return lines
+
+
+def run_watch_loop(
+    *,
+    actor: str,
+    fetch_fn: Callable[[], list[dict[str, Any]]],
+    decide_fn: Callable[[str, str, dict[str, Any]], dict[str, Any] | None],
+    goal: str = "",
+    session_filter: str | None = None,
+    poll_seconds: float = 1.0,
+    max_uses: int = 1,
+    ttl_seconds: int = 900,
+    lease_uses: int = DEFAULT_LEASE_MAX_USES,
+    lease_ttl: int = DEFAULT_LEASE_TTL_SECONDS,
+    input_fn: Callable[[str], str] = input,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    out_stream: TextIO | None = None,
+    max_polls: int | None = None,
+) -> int:
+    """Interactively watch pending approvals with single-keystroke approve, bounded lease, reject, and skip."""
+    out = sys.stdout if out_stream is None else out_stream
+    skipped_ids: set[str] = set()
+    polls = 0
+    announced_waiting = False
+
+    while max_polls is None or polls < max_polls:
+        polls += 1
+        pending = fetch_fn()
+        visible = [
+            item
+            for item in pending
+            if item.get("approval_id") not in skipped_ids
+            and (session_filter is None or item.get("session_id") == session_filter)
+        ]
+        if not visible:
+            if not announced_waiting:
+                print("Waiting for pending approvals (Ctrl+C or [q] to quit)...", file=out, flush=True)
+                announced_waiting = True
+            if max_polls is not None and polls >= max_polls:
+                break
+            sleep_fn(poll_seconds)
+            continue
+
+        announced_waiting = False
+        item = visible[0]
+        aid = str(item["approval_id"])
+        sha = str(item.get("arguments_sha256") or "")
+        lease_options = [opt for opt in (item.get("lease_options") or ()) if isinstance(opt, dict)]
+
+        print("", file=out)
+        for line in format_pending_item(item, goal=goal):
+            print(line, file=out)
+        prompt = (
+            "[a]pprove once, [l]ease, [r]eject, [s]kip, [q]uit > "
+            if lease_options
+            else "[a]pprove once, [r]eject, [s]kip, [q]uit > "
+        )
+        try:
+            choice = input_fn(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nWatcher stopped.", file=out, flush=True)
+            return 0
+
+        if choice in ("q", "quit"):
+            print("Watcher stopped.", file=out, flush=True)
+            return 0
+        if choice in ("s", "skip"):
+            skipped_ids.add(aid)
+            print(f"Skipped {aid} for this watcher session.", file=out, flush=True)
+            continue
+        if choice in ("r", "reject"):
+            if decide_fn(aid, "reject", {"rejected_by": actor}) is not None:
+                print(f"Rejected {aid}.", file=out, flush=True)
+            continue
+        if choice in ("a", "approve"):
+            payload: dict[str, Any] = {
+                "approved_by": actor,
+                "ttl_seconds": ttl_seconds,
+                "max_uses": max_uses,
+            }
+            if sha:
+                payload["arguments_sha256"] = sha
+            res = decide_fn(aid, "approve", payload)
+            if res is not None:
+                print(
+                    f"Approved {aid}: grant {res.get('grant_id')}, expires {res.get('expires_at')}.",
+                    file=out,
+                    flush=True,
+                )
+            continue
+        if choice in ("l", "lease"):
+            if not lease_options:
+                print(
+                    "No scoped lease option available for this call (exact-call approval only).", file=out, flush=True
+                )
+                continue
+            offer = lease_options[0]
+            globs = [terminal_safe(g) for g in offer.get("path_globs") or ()]
+            print(
+                f"Scoped lease preview: globs={globs}, max_uses={lease_uses}, ttl={lease_ttl}s, "
+                f"max_taint=WORKSPACE (stops automatically on EXTERNAL taint), sha256={sha[:12]}",
+                file=out,
+                flush=True,
+            )
+            try:
+                confirm = input_fn("Confirm bounded lease? [y/N] > ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\nWatcher stopped.", file=out, flush=True)
+                return 0
+            if confirm not in ("y", "yes"):
+                print("Lease cancelled; call remains pending.", file=out, flush=True)
+                continue
+            res = decide_fn(
+                aid,
+                "approve",
+                {
+                    "approved_by": actor,
+                    "lease_option_id": str(offer["lease_option_id"]),
+                    "arguments_sha256": sha,
+                    "ttl_seconds": lease_ttl,
+                    "max_uses": lease_uses,
+                },
+            )
+            if res is not None:
+                print(
+                    f"Issued scoped lease {res.get('grant_id')} for {res.get('scope_path_globs')} "
+                    f"(max_uses={res.get('max_uses')}, expires={res.get('expires_at')}).",
+                    file=out,
+                    flush=True,
+                )
+            continue
+
+        print(f"Unknown option {choice!r}; choose a, r, s, q" + (", or l." if lease_options else "."), file=out)
+    return 0
+
+
+def compute_approval_stats(
+    audit_path: Path,
+    *,
+    checkpoint_path: Path | None = None,
+    hmac_key_file: Path | None = None,
+) -> dict[str, Any]:
+    """Verify an audit ledger fail-closed and summarize held calls and approval/lease decisions."""
+    verifier = load_hmac_verifier_from_options(key_file=hmac_key_file) if hmac_key_file is not None else None
+    checkpoint = read_checkpoint_file(checkpoint_path) if checkpoint_path is not None else None
+    res, raw_bytes = read_and_verify_ledger_chain_core(
+        audit_path,
+        verifier=verifier,
+        checkpoint=checkpoint,
+        allow_unverified_signatures=False,
+    )
+    if not res.valid or raw_bytes is None:
+        raise LedgerIntegrityError(res.reason or "Audit ledger integrity check failed.")
+
+    banner = "EMPTY" if res.entry_count == 0 else ("VALID" if res.end_proven else "VALID PREFIX, END UNPROVEN")
+    totals = {
+        "require_approval": 0,
+        "approval_granted": 0,
+        "lease_granted": 0,
+        "approval_rejected": 0,
+    }
+    by_tool: dict[str, dict[str, int]] = {}
+    by_taint: dict[str, int] = {"tainted": 0, "clean": 0}
+    by_risk: dict[str, int] = {}
+
+    for line in raw_bytes.split(b"\n"):
+        if not line:
+            continue
+        parse_bytes = line[:-1] if line.endswith(b"\r") else line
+        parsed = strict_json_loads(parse_bytes.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            continue
+        payload = (
+            parsed.get("event")
+            if parsed.get("schema_version") == 2 and isinstance(parsed.get("event"), dict)
+            else parsed
+        )
+        if not isinstance(payload, dict):
+            continue
+        decision = payload.get("decision")
+        if decision not in totals:
+            continue
+        totals[str(decision)] += 1
+        tool = str(payload.get("tool_name") or "<unknown>")
+        srv = payload.get("mcp_server")
+        full_tool = f"{srv}/{tool}" if isinstance(srv, str) and srv else tool
+        bucket = by_tool.setdefault(full_tool, {k: 0 for k in totals})
+        bucket[str(decision)] += 1
+
+        if decision in ("require_approval", "lease_granted", "approval_granted"):
+            taint_key = "tainted" if bool(payload.get("tainted", False)) else "clean"
+            by_taint[taint_key] += 1
+            risk_key = str(payload.get("risk_tier") or "unknown").lower()
+            by_risk[risk_key] = by_risk.get(risk_key, 0) + 1
+
+    return {
+        "verification": {
+            "valid": True,
+            "banner_status": banner,
+            "entry_count": res.entry_count,
+            "segment_count": res.segment_count,
+            "end_proven": res.end_proven,
+            "end_proof": res.end_proof,
+            "signed": res.signed,
+            "signature_verified": res.signature_verified,
+            "sealed": res.sealed,
+        },
+        "totals": totals,
+        "by_tool": {k: by_tool[k] for k in sorted(by_tool)},
+        "by_taint": by_taint,
+        "by_risk": {k: by_risk[k] for k in sorted(by_risk)},
+    }
 
 
 def parse_index_selection(raw: str, *, max_index: int, remaining: set[int] | None = None) -> set[int]:
@@ -322,11 +568,13 @@ def main(argv: list[str] | None = None) -> int:
     list_p = sub.add_parser("list", help="Show calls waiting for approval")
     list_p.add_argument("--goal", default="", help="Optional original user goal to flag unseen target arguments")
 
-    approve = sub.add_parser("approve", help="Approve one exact call")
+    approve = sub.add_parser("approve", help="Approve one exact call or a server-derived scoped lease")
     approve.add_argument("approval_id")
     approve.add_argument("--by", required=True, help="Who is approving (recorded in the audit log)")
-    approve.add_argument("--max-uses", type=int, default=1)
-    approve.add_argument("--ttl", type=int, default=900, help="Seconds the approval stays valid")
+    approve.add_argument("--max-uses", type=int, default=None)
+    approve.add_argument("--ttl", type=int, default=None, help="Seconds the approval stays valid")
+    approve.add_argument("--lease", default=None, metavar="LEASE_ID", help="Issue server-offered lease option ID")
+    approve.add_argument("--sha256", default=None, help="Expected arguments_sha256 hex digest (required for --lease)")
 
     reject = sub.add_parser("reject", help="Discard a pending call")
     reject.add_argument("approval_id")
@@ -340,7 +588,59 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--max-uses", type=int, default=1)
     batch.add_argument("--ttl", type=int, default=900, help="Seconds each grant stays valid")
 
+    watch = sub.add_parser("watch", help="Interactively watch and decide held calls from a terminal")
+    watch.add_argument("--by", required=True, help="Who is approving (recorded in the audit log)")
+    watch.add_argument("--goal", default="", help="Optional original user goal to flag unseen target arguments")
+    watch.add_argument("--session", default=None, help="Filter interactive view to one session ID")
+    watch.add_argument("--poll", type=float, default=1.0, help="Poll interval in seconds (minimum 0.05)")
+    watch.add_argument("--max-uses", type=int, default=1)
+    watch.add_argument("--ttl", type=int, default=900, help="Seconds exact-call grants stay valid")
+    watch.add_argument("--lease-uses", type=int, default=DEFAULT_LEASE_MAX_USES, help="Max uses per scoped lease")
+    watch.add_argument(
+        "--lease-ttl",
+        type=int,
+        default=DEFAULT_LEASE_TTL_SECONDS,
+        help=f"Seconds scoped leases stay valid (max {MAX_LEASE_TTL_SECONDS})",
+    )
+
+    stats = sub.add_parser("stats", help="Verify an audit ledger offline and summarize held-call counts")
+    stats.add_argument("--audit-log", type=Path, required=True, help="Path to audit JSONL ledger")
+    stats.add_argument("--checkpoint", type=Path, default=None, help="Optional checkpoint JSON file")
+    stats.add_argument("--hmac-key-file", type=Path, default=None, help="Optional HMAC verification key file")
+    stats.add_argument("--json", action="store_true", help="Emit machine-readable JSON stats")
+
     args = parser.parse_args(argv)
+
+    if args.command == "stats":
+        try:
+            report = compute_approval_stats(
+                args.audit_log,
+                checkpoint_path=args.checkpoint,
+                hmac_key_file=args.hmac_key_file,
+            )
+        except (LedgerIntegrityError, OSError, ValueError) as exc:
+            print(f"mellyn approve stats failed: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            ver = report["verification"]
+            tot = report["totals"]
+            print(f"Ledger: {ver['banner_status']} ({ver['entry_count']} entries, {ver['segment_count']} segment(s))")
+            print(
+                f"Approvals: held={tot['require_approval']}, approved={tot['approval_granted']}, "
+                f"leases={tot['lease_granted']}, rejected={tot['approval_rejected']}"
+            )
+            print(f"Taint: tainted={report['by_taint']['tainted']}, clean={report['by_taint']['clean']}")
+            if report["by_tool"]:
+                print("By tool:")
+                for tool_key, counts in report["by_tool"].items():
+                    print(
+                        f"  - {terminal_safe(tool_key)}: held={counts['require_approval']}, "
+                        f"approved={counts['approval_granted']}, leases={counts['lease_granted']}, "
+                        f"rejected={counts['approval_rejected']}"
+                    )
+        return 0
 
     try:
         base_url = validate_approval_url(args.url)
@@ -361,11 +661,75 @@ def main(argv: list[str] | None = None) -> int:
             for line in format_pending_item(item, goal=args.goal):
                 print(line)
     elif args.command == "approve":
-        body = {"approved_by": args.by, "max_uses": args.max_uses, "ttl_seconds": args.ttl}
-        result = _call(base_url, key, "POST", f"/v1/pending/{args.approval_id}/approve", body)
-        print(f"Approved {args.approval_id}: grant {result['grant_id']}, expires {result['expires_at']}.")
+        if args.lease is not None:
+            if not args.sha256:
+                print("--sha256 is required when issuing a --lease.", file=sys.stderr)
+                return 2
+            eff_uses = DEFAULT_LEASE_MAX_USES if args.max_uses is None else args.max_uses
+            eff_ttl = DEFAULT_LEASE_TTL_SECONDS if args.ttl is None else args.ttl
+            if not 0 < eff_uses <= MAX_LEASE_USES or not 0 < eff_ttl <= MAX_LEASE_TTL_SECONDS:
+                print(
+                    f"Lease bounds must satisfy 1 <= max_uses <= {MAX_LEASE_USES} "
+                    f"and 1 <= ttl <= {MAX_LEASE_TTL_SECONDS}.",
+                    file=sys.stderr,
+                )
+                return 2
+            body: dict[str, Any] = {
+                "approved_by": args.by,
+                "lease_option_id": args.lease,
+                "arguments_sha256": args.sha256,
+                "max_uses": eff_uses,
+                "ttl_seconds": eff_ttl,
+            }
+            result = _call(base_url, key, "POST", f"/v1/pending/{args.approval_id}/approve", body)
+            print(
+                f"Issued scoped lease for {args.approval_id}: grant {result['grant_id']}, "
+                f"globs={result.get('scope_path_globs')}, expires {result['expires_at']}."
+            )
+        else:
+            eff_uses = 1 if args.max_uses is None else args.max_uses
+            eff_ttl = 900 if args.ttl is None else args.ttl
+            body = {"approved_by": args.by, "max_uses": eff_uses, "ttl_seconds": eff_ttl}
+            if args.sha256 is not None:
+                body["arguments_sha256"] = args.sha256
+            result = _call(base_url, key, "POST", f"/v1/pending/{args.approval_id}/approve", body)
+            print(f"Approved {args.approval_id}: grant {result['grant_id']}, expires {result['expires_at']}.")
     elif args.command == "batch":
         return _run_batch_command(base_url, key, args)
+    elif args.command == "watch":
+        if not math.isfinite(args.poll) or args.poll < 0.05:
+            print("--poll must be a finite number >= 0.05 seconds.", file=sys.stderr)
+            return 2
+        if not args.by.strip():
+            print("--by must be a non-empty approver identity.", file=sys.stderr)
+            return 2
+        if not 0 < args.lease_uses <= MAX_LEASE_USES or not 0 < args.lease_ttl <= MAX_LEASE_TTL_SECONDS:
+            print(
+                f"Lease bounds must satisfy 1 <= lease_uses <= {MAX_LEASE_USES} "
+                f"and 1 <= lease_ttl <= {MAX_LEASE_TTL_SECONDS}.",
+                file=sys.stderr,
+            )
+            return 2
+
+        def _watch_decide(aid: str, action: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                return _call(base_url, key, "POST", f"/v1/pending/{aid}/{action}", payload)
+            except SystemExit as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                return None
+
+        return run_watch_loop(
+            actor=args.by.strip(),
+            fetch_fn=lambda: list(_call(base_url, key, "GET", "/v1/pending")["pending"]),
+            decide_fn=_watch_decide,
+            goal=args.goal,
+            session_filter=args.session,
+            poll_seconds=args.poll,
+            max_uses=args.max_uses,
+            ttl_seconds=args.ttl,
+            lease_uses=args.lease_uses,
+            lease_ttl=args.lease_ttl,
+        )
     else:
         _call(base_url, key, "POST", f"/v1/pending/{args.approval_id}/reject", {})
         print(f"Rejected {args.approval_id}.")

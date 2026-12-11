@@ -192,6 +192,37 @@ def validate_scoped_path_globs(globs: Sequence[str]) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def validate_strict_lease_globs(
+    globs: Sequence[str],
+    *,
+    allowed_extensions: frozenset[str],
+) -> tuple[str, ...]:
+    """
+    Strictly validate operator-issued lease globs to prevent root-wide or executable-file wildcards:
+    1. Every entry passes `validate_scoped_path_globs` (workspace-relative POSIX, no `..` or control chars).
+    2. Forbids recursive `**` anywhere and requires at least one literal parent directory (`len >= 2`)
+       with no `*` or `?` wildcards in any directory segment before the filename.
+    3. Requires a literal dot-extension (no wildcards in extension) belonging to `allowed_extensions`.
+    """
+    cleaned = validate_scoped_path_globs(globs)
+    for pat in cleaned:
+        segments = pat.split("/")
+        if "**" in segments:
+            raise ValueError(f"Lease glob '{pat}' may not use recursive '**' wildcards.")
+        if len(segments) < 2:
+            raise ValueError(f"Lease glob '{pat}' must specify at least one literal directory prefix.")
+        if any("*" in seg or "?" in seg for seg in segments[:-1]):
+            raise ValueError(f"Lease glob '{pat}' may not use wildcards in directory segments.")
+        filename = segments[-1]
+        dot_idx = filename.rfind(".")
+        if dot_idx < 0 or dot_idx == len(filename) - 1:
+            raise ValueError(f"Lease glob '{pat}' must end with an explicit non-executable extension.")
+        ext = filename[dot_idx:].lower()
+        if "*" in ext or "?" in ext or ext not in allowed_extensions:
+            raise ValueError(f"Lease glob extension '{ext}' is not permitted for scoped leases.")
+    return cleaned
+
+
 def _compile_scoped_glob_regex(glob_pattern: str) -> re.Pattern[str]:
     """Compile a validated POSIX workspace glob into a segment-strict ReDoS-safe anchored regex."""
     raw_segments = glob_pattern.split("/")

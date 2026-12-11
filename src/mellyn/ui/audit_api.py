@@ -84,6 +84,7 @@ _GATEWAY_DECISION_MAP: dict[str, tuple[str, bool, bool]] = {
     "aad_fire": ("AAD_FIRE", False, False),
     "observed_aad": ("AAD_FIRE", False, True),
     "approval_granted": ("INFO", True, False),
+    "lease_granted": ("INFO", True, False),
     "approval_rejected": ("BLOCK", False, False),
 }
 

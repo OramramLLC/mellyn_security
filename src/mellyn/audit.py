@@ -806,9 +806,9 @@ class AuditLogger:
         grant_id: str | None = None,
         policy_id: str = "approvals.human",
     ) -> AuditEvent:
-        """Emit a redacted, hash-chained record of a human approval or rejection decision."""
-        if decision not in ("approval_granted", "approval_rejected"):
-            raise ValueError("decision must be 'approval_granted' or 'approval_rejected'.")
+        """Emit a redacted, hash-chained record of a human approval, scoped lease, or rejection decision."""
+        if decision not in ("approval_granted", "approval_rejected", "lease_granted"):
+            raise ValueError("decision must be 'approval_granted', 'approval_rejected', or 'lease_granted'.")
         event = AuditEvent(
             audit_id=f"aud_{secrets.token_hex(12)}",
             timestamp=utc_now().isoformat(),
