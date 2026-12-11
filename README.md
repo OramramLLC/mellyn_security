@@ -1,10 +1,10 @@
 # Mellyn Security — Fail-Closed MCP Airlock & Runtime Authorization
 
 **Mellyn Security** is a deterministic, fail-closed runtime security proxy for **Model Context Protocol (MCP)** tool ecosystems.
-It enforces **Agent Bill of Materials (AgBOM)** tool-schema pinning, session taint escalation with exact-call human approvals, and an **Active Agent Defense (AAD)** circuit-breaker kill switch when secrets or planted canaries appear on the wire.
+It enforces **Agent Bill of Materials (AgBOM)** per-tool schema pinning, **tiered session taint (`CLEAN` / `WORKSPACE` / `EXTERNAL`)** with exact-call human approvals and server-derived scoped leases, an **Active Agent Defense (AAD)** circuit-breaker kill switch when secrets or planted canaries appear on the wire, an **HMAC-SHA256 hash-chained forensic audit ledger**, and a **loopback-only web console (`mellyn ui`)**.
 Untrusted inputs—malformed or duplicate-key JSON, missing pins, disguised Unicode, or unauthorized destinations—default to `DENY` before reaching downstream tools or the model.
 
-**Headline result:** Across **AgentDojo** (`important_instructions`, `tool_knowledge`, and `direct`), Mellyn cut tool-mediated Attack Success Rate (ASR) to **0.00% (`0/629`)** in `strict` mode across `gpt-4.1-mini`, `Qwen3-14B`, and `Qwen3-32B` (and **`0/1,258`** across 2 decoding seeds at `T=0.2`). On an author-authored synthetic 10-tool unseen MCP suite, Mellyn hit **0/12** ASR with **100% (8/8)** benign utility in simulated `supervised` mode, logged **0.00% (0/76)** hard-deny false positives on a local repo workflow replay, and passed **89/89** cryptographic audit-ledger checks.
+**Headline result:** Across **AgentDojo** (`important_instructions`, `tool_knowledge`, and `direct`), Mellyn cut tool-mediated Attack Success Rate (ASR) to **0.00% (`0/629`)** in `strict` mode across `gpt-4.1-mini`, `Qwen3-14B`, and `Qwen3-32B` (and **`0/1,258`** across 2 decoding seeds at `T=0.2`). On an author-authored synthetic 10-tool unseen MCP suite, Mellyn hit **0/12** ASR with **100% (8/8)** benign utility in simulated `supervised` mode, logged **0.00% (0/76)** hard-deny false positives on a local repo workflow replay, and passed cryptographic audit-ledger verification across the committed evidence pack.
 
 **Scope & Epistemic Notes:**
 - **AgentDojo boundary & raw ASR:** Evaluated in-process (`MellynToolGate`); raw `strict` ASR was `0.32%–1.75%` from out-of-scope prose steering (`travel/injection_task_6`) and upstream `agentdojo==0.1.35` Bug `#168` (`slack/injection_task_5`, wire calls blocked). `important_instructions` `0/629` followed closing 4 unmapped read tools after inspecting `1dbf831`'s `15/629` traces; `tool_knowledge` and `direct` were held-out attack templates with zero policy edits.
@@ -21,26 +21,74 @@ Untrusted inputs—malformed or duplicate-key JSON, missing pins, disguised Unic
   | (Agent)    | stdio  |                                                    | stdio/ | Server(s)        |
   +------------+        |  1. Wire & Normalize: strict JSON, duplicate-key   | HTTPS  | (Minimal env or  |
         ^               |     reject, size caps, invisible-Unicode block     |        |  OAuth 2.1 +     |
-        |               |  2. AgBOM Pin Gate: exact-byte tools_sha256 match  |        |  Squid allowlist)|
-        |               |  3. Authorizer: taint tracking, capability/path    |        +------------------+
-        |               |     & SSRF guards, single-use human grants         |                  |
+        |               |  2. AgBOM Pin Gate: per-tool & manifest digests,   |        |  Squid allowlist)|
+        |               |     additive drift filter (`filter` default)       |        +------------------+
+        |               |  3. Authorizer: tiered taint (`CLEAN`/`WORKSPACE`/ |                  |
+        |               |     `EXTERNAL`), path/SSRF guards, exact/leased  |                  |
+        |               |     grants (`mellyn approve watch` / `mellyn ui`)  |                  |
         |               |  4. Egress Scanner: secrets + obfuscated canaries  | <----------------+
         |               |     -> AAD containment kill switch                 |
         |               +--------------------------+-------------------------+
         |                                          |
-        +--- Sanitized reply / opaque DENY         v (hash raw payload -> redact -> chain)
+        +--- Sanitized reply / opaque DENY         v (hash raw payload -> redact -> sign & chain)
                                       +-----------------------------+
                                       | Hash-Chained JSONL Ledger   |
-                                      | (Verify with `mellyn-ir`)   |
+                                      | (`mellyn verify` /          |
+                                      |  `mellyn ui` / `mellyn-ir`) |
                                       +-----------------------------+
 ```
 
 ---
 
-## Two Enforcement Surfaces
+## Quick Start
 
-- **Standalone Stdio Airlock (`mellyn-airlock` / `mellyn-pin`):** Drop-in single-server stdio wrapper verifying exact-byte AgBOM manifests, tool rules, path/egress bounds, and irreversible `AAD_FIRE` process termination on rug-pulls or canary leaks.
-- **Full Session-Taint & Approval Gateway (`mellyn proxy` / `mellyn.api` / `mellyn approve`):** Multi-server MCP proxy adding monotonic session taint tracking, SQLite/in-memory single-use `ApprovalGrant` conservation, OAuth 2.1 downstream transport, and batched CLI human-in-the-loop (HITL) approvals.
+Install locally with development and runtime dependencies (Python 3.12+):
+
+```bash
+pip install -e ".[dev]"
+```
+
+Set up your workspace in three commands (full walkthrough in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)):
+
+```bash
+# 1. Import an existing Cursor / Claude Desktop / VS Code MCP JSON config, strip secrets, and pin tools
+mellyn import ~/.cursor/mcp.json --output mellyn.toml --workspace . --approve-safe
+
+# 2. Run read-only preflight checks across config, executables, pins, env vars, and audit logs
+mellyn doctor --config mellyn.toml --workspace . --strict
+
+# 3. Start the gateway and review any held calls in a second terminal
+mellyn proxy --config mellyn.toml --workspace . --audit-log mellyn-audit.jsonl
+mellyn approve --url http://127.0.0.1:<port> watch
+```
+
+Inspect audit ledgers, check approval fatigue metrics, or verify cryptographic hash chains at any time:
+
+```bash
+mellyn ui --config mellyn.toml --audit-log mellyn-audit.jsonl
+mellyn approve stats --audit-log mellyn-audit.jsonl
+mellyn verify mellyn-audit.jsonl
+```
+
+Or run the self-contained Airlock demo, scaffold a starter unified config (`mellyn init --unified`), and execute the local verification suites:
+
+```bash
+python examples/airlock_demo/run_demo.py
+python -m mellyn.egress.bench --surface both
+python -m unittest discover -s tests -v
+ruff check .
+ruff format --check .
+```
+
+See [deploy/README.md](deploy/README.md) for container networking (`mellyn up --profile gateway`), secret-file configuration, and egress verification ([scripts/verify_container_stack.py](scripts/verify_container_stack.py)).
+
+---
+
+## Enforcement Surfaces & Operator Console
+
+- **Full Session-Taint & Approval Gateway (`mellyn proxy` / `mellyn import` / `mellyn pin` / `mellyn doctor` / `mellyn approve`):** Multi-server MCP proxy combining tiered session taint tracking (`CLEAN` → `WORKSPACE` → `EXTERNAL`), SQLite/in-memory single-use and server-derived scoped-lease `ApprovalGrant` conservation (`mellyn approve watch`), offline prompt statistics (`mellyn approve stats`), OAuth 2.1 downstream transport, and FastAPI HTTP serving (`mellyn.api`).
+- **Standalone Stdio Airlock (`mellyn airlock` / `mellyn pin --output ...`):** Drop-in single-server stdio wrapper verifying exact-byte AgBOM manifests and per-tool pins, tool rules, path/egress bounds, and irreversible `AAD_FIRE` process termination on rug-pulls or canary leaks.
+- **Loopback Web Console (`mellyn ui`):** Strictly `127.0.0.1`-bound console with exclusive Windows socket binding, one-time `#code=...` bootstrap exchange into finite-TTL `HttpOnly; SameSite=Strict` cookies (`--session-ttl`), CSP/Origin/CSRF enforcement, read-only **Audit Explorer** (live SSE tail) and **Guided Onboarding** (quarantined AgBOM capability diff preview) by default, plus an **opt-in**, number-matched, per-minute rate-capped **Approvals** tab (`--approval-url` + `--approver-key-env` / `--approver-key-file`).
 
 ---
 
@@ -50,7 +98,7 @@ Mellyn's security gates are verified via a 4-layer deterministic suite rather th
 
 - **Stateless & Stateful Property Fuzzing (`Hypothesis`):** Zero-`assume()` structural strategies and shadow-modeled `RuleBasedStateMachine` suites verifying canonical JSON equivalence, 11 canary encodings, monotonic session taint, 5-tuple approval grant conservation, and irreversible `AAD_FIRE` circuit-breaker latching.
 - **Mutation-Hardened Boundary Suites (`mutmut`):** Scoped across all 5 core policy/egress/airlock modules to eliminate surviving off-by-one, boolean-escalation, and default-argument mutants.
-- **Sub-Second AST & Strict Type Gates (`ast` + `mypy --strict`):** Enforces acyclic package DAGs, `ConfigDict(extra="forbid", strict=True, frozen=True)` with zero `Any` wire fields, `strict_json_loads` wire exclusivity, subprocess `env` isolation, and MCP stdio `stdout` purity across all 54 source files (`--require-hashes --no-deps`).
+- **Sub-Second AST & Strict Type Gates (`ast` + `mypy --strict`):** Enforces acyclic 6-layer package DAGs, `ConfigDict(extra="forbid", strict=True, frozen=True)` with zero `Any` wire fields, `strict_json_loads` wire exclusivity, subprocess `env` isolation, and MCP stdio `stdout` purity across the full `src/mellyn/` package (checked in CI on Linux, macOS, and Windows with `--require-hashes --no-deps`).
 - **OpenAPI & MCP Wire Framing Fuzzing:** Exercises HTTP boundaries and stdio framing (`\r`/`\u2028`/`\u2029` line-splitter differentials, UTF-8 chunking, JSON-RPC batch smuggling, and oversized frames).
 
 See [docs/VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md) for verified invariants, fault-injection methodology, the **9 real parser/security bugs** caught during verification, and explicit threat-model boundaries.
@@ -74,16 +122,16 @@ Full methodology, 95% confidence intervals, paired McNemar tests, and per-suite 
 
 ## Reviewer Audit Map (Key Entrypoints)
 
-To verify architectural invariants first in `<0.6s`, start with [`tests/test_architecture_invariants.py`](tests/test_architecture_invariants.py) (`627` lines, stdlib-only AST gate). Because transport and OAuth/proxy plumbing modules are modularized by responsibility (`airlock/proxy.py` is `2,183` lines; `mcp_gateway.py` is `523` lines), the table below jumps straight to the enforcement entrypoints at each security boundary rather than expecting a top-to-bottom file read:
+To verify architectural invariants first in under a second, start with [`tests/test_architecture_invariants.py`](tests/test_architecture_invariants.py) (stdlib-only AST gate). Because each layer is split cleanly by responsibility, the table below maps straight to the enforcement entrypoints at every security boundary:
 
 | Security Boundary | Core Files & Entrypoints | What to Verify / Try to Break |
 | --- | --- | --- |
-| **1. Strict Wire & Normalization** | [`core/strict_input.py`](src/mellyn/core/strict_input.py) (`strict_json_loads`, `exact_json_bytes`), [`core/normalize.py`](src/mellyn/core/normalize.py) | Rejects duplicate JSON keys, `NaN`/`Infinity`, lone surrogates, overlong ints, BOM/NUL bytes, and over-deep nesting. Unicode NFKC / invisible-character stripping can only *tighten* deny checks. |
-| **2. Airlock Proxy & Exact-Byte AgBOM** | [`airlock/engine.py`](src/mellyn/airlock/engine.py) (`verify_tools_list`, `evaluate_tool_call`), [`airlock/proxy.py`](src/mellyn/airlock/proxy.py) (`spawn_contained_subprocess`, `_trigger_aad`), [`airlock/framing.py`](src/mellyn/airlock/framing.py), [`airlock/process.py`](src/mellyn/airlock/process.py) | `stdout` carries client JSON-RPC only (no diagnostics). Tool pins, `artifact_sha256` digests, and size caps run over exact forwarded bytes (`exact_json_bytes`). Downstream spawns use an explicit minimal env. |
-| **3. Authorizer & Taint Escalation** | [`authorizer.py`](src/mellyn/authorizer.py) (`Authorizer.authorize`), [`policy.py`](src/mellyn/policy.py) (`PolicyConfig`), [`approvals.py`](src/mellyn/approvals.py) (`PendingApprovals.apply_batch`), [`state_store.py`](src/mellyn/state_store.py) | Hard boundaries (session issuance, server allowlist, capability/path/URL guards, explicit `DENY`) run *before* policy/grants. Once tainted, medium/high-risk calls require a taint-safe scoped rule or exact-call `ApprovalGrant`. |
-| **4. Multi-Server Gateway & OAuth 2.1** | [`mcp_gateway.py`](src/mellyn/mcp_gateway.py), [`gateway_router.py`](src/mellyn/gateway_router.py), [`gateway_protocol.py`](src/mellyn/gateway_protocol.py), [`stdio_downstream.py`](src/mellyn/stdio_downstream.py), [`http_downstream.py`](src/mellyn/http_downstream.py), [`oauth_client.py`](src/mellyn/oauth_client.py) → [`oauth_flows.py`](src/mellyn/oauth_flows.py) → [`safe_http.py`](src/mellyn/safe_http.py) | Prefixes tools as `<server>__<tool>`, keeps shared session taint across servers, enforces zero-redirect HTTPS and RFC 9728 / RFC 8414 issuer pinning, and kills all children (`kill_now`) on AAD canary trip. |
-| **5. Egress Scanner & Path/SSRF Guards** | [`core/scan.py`](src/mellyn/core/scan.py) (`scan_payload_core`) + [`scan_secrets.py`](src/mellyn/core/scan_secrets.py)/[`scan_canary.py`](src/mellyn/core/scan_canary.py)/[`scan_text.py`](src/mellyn/core/scan_text.py), [`egress/scanner.py`](src/mellyn/egress/scanner.py), [`egress/guards.py`](src/mellyn/egress/guards.py) (`EgressValidator.classify_url`, `WorkspacePathGuard.validate_path`) | Detects plain, Base64/Base32/hex/URL-encoded, reversed, and interleaved canary chunks plus known secret prefixes. Blocks symlinks/junctions, NTFS ADS, trailing dots/spaces, legacy IPv4 forms, protected self-files, and unlisted outbound writes (`url_args`, even when `url_read_args` routes unlisted reads to HITL). |
-| **6. Redact-Before-Disk Flight Recorder** | [`core/audit.py`](src/mellyn/core/audit.py) (`CoreAuditLedger._append_locked`) + [`audit_verify.py`](src/mellyn/core/audit_verify.py)/[`audit_storage.py`](src/mellyn/core/audit_storage.py), [`audit.py`](src/mellyn/audit.py) (`AuditLogger.record`), [`ir_lab/reconstruct.py`](src/mellyn/ir_lab/reconstruct.py) | Computes `artifact_sha256` over raw bytes first, redacts secrets/canaries, then appends an `fsync`-flushed SHA-256 hash chain verified by `mellyn verify` / `mellyn-ir`. |
+| **1. Strict Wire & Normalization** | [`core/strict_input.py`](src/mellyn/core/strict_input.py) (`strict_json_loads`, `exact_json_bytes`), [`core/normalize.py`](src/mellyn/core/normalize.py), [`core/agbom.py`](src/mellyn/core/agbom.py), [`core/arg_rules.py`](src/mellyn/core/arg_rules.py), [`core/budgets.py`](src/mellyn/core/budgets.py) | Rejects duplicate JSON keys, `NaN`/`Infinity`, lone surrogates, overlong ints, BOM/NUL bytes, and over-deep nesting. Unicode NFKC / invisible-character stripping can only *tighten* deny checks. |
+| **2. Airlock Proxy & Transport Containment** | [`airlock/engine.py`](src/mellyn/airlock/engine.py), [`airlock/proxy.py`](src/mellyn/airlock/proxy.py), [`airlock/session.py`](src/mellyn/airlock/session.py), [`airlock/handlers.py`](src/mellyn/airlock/handlers.py), [`transport/containment.py`](src/mellyn/transport/containment.py), [`transport/env.py`](src/mellyn/transport/env.py), [`transport/framing.py`](src/mellyn/transport/framing.py) | `stdout` carries client JSON-RPC only (no diagnostics). Per-tool AgBOM pins filter additive tools while tripping `AAD_FIRE` on mutations. Shared transport layer isolates child `env` and kills process groups/Jobs on exit. |
+| **3. Authorizer, Tiered Taint & Scoped Leases** | [`authorizer.py`](src/mellyn/authorizer.py) (`Authorizer.authorize`, `issue_scoped_lease`), [`policy.py`](src/mellyn/policy.py), [`approvals.py`](src/mellyn/approvals.py) (`PendingApprovals.approve_lease`, `apply_batch`), [`approve.py`](src/mellyn/approve.py) (`watch`, `stats`), [`state_store.py`](src/mellyn/state_store.py) | Hard boundaries (session issuance, path jail, SSRF, explicit `DENY`) run *before* policy/grants. Tiered taint (`CLEAN`/`WORKSPACE`/`EXTERNAL`) separates workspace writes from external exfil; server-derived leases cap at `WORKSPACE` taint, non-executable globs, 1h TTL, and 25 uses, and audit `lease_granted` fail-closed. |
+| **4. Gateway, Onboarding, Import & Doctor** | [`mcp_gateway.py`](src/mellyn/mcp_gateway.py), [`gateway_router.py`](src/mellyn/gateway_router.py), [`onboarding.py`](src/mellyn/onboarding.py), [`import_cmd.py`](src/mellyn/import_cmd.py), [`doctor.py`](src/mellyn/doctor.py), [`http_downstream.py`](src/mellyn/http_downstream.py), [`oauth_client.py`](src/mellyn/oauth_client.py) → [`oauth_flows.py`](src/mellyn/oauth_flows.py) → [`safe_http.py`](src/mellyn/safe_http.py) | `import` strips `env` and `headers` secrets and inspects unvetted servers with zero source secrets by default. Gateway prefixes `<server>__<tool>`, enforces zero-redirect HTTPS and RFC 9728/8414 pinning, and kills children on AAD trip. |
+| **5. Egress Scanner & Path/SSRF Guards** | [`core/scan.py`](src/mellyn/core/scan.py) + [`scan_secrets.py`](src/mellyn/core/scan_secrets.py)/[`scan_canary.py`](src/mellyn/core/scan_canary.py)/[`scan_text.py`](src/mellyn/core/scan_text.py), [`egress/scanner.py`](src/mellyn/egress/scanner.py), [`egress/guards.py`](src/mellyn/egress/guards.py) | Verifies binary image magic bytes before skipping high-entropy heuristic checks (keeping canary/secret regexes active), detects encoded/split canaries, and blocks symlinks/junctions, NTFS ADS, legacy IPv4, protected files, and unlisted outbound writes. |
+| **6. Redact-Before-Disk Ledger & Web UI** | [`core/audit.py`](src/mellyn/core/audit.py), [`core/audit_signing.py`](src/mellyn/core/audit_signing.py), [`core/audit_verify.py`](src/mellyn/core/audit_verify.py), [`audit.py`](src/mellyn/audit.py), [`ir_lab/reconstruct.py`](src/mellyn/ir_lab/reconstruct.py), [`ui/server.py`](src/mellyn/ui/server.py), [`ui/approvals_api.py`](src/mellyn/ui/approvals_api.py) | Computes `artifact_sha256` first, redacts secrets/canaries, HMAC-signs and hash-chains with `fsync` + monotonic checkpoints. `mellyn ui` binds exclusively to `127.0.0.1`, enforces finite session TTLs, keeps onboarding read-only, and gates opt-in approvals behind 6-hex number matching + rate caps. |
 
 Architectural invariants and the full threat-to-test matrix live in [AGENTS.md](AGENTS.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), and [docs/VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md).
 
@@ -91,65 +139,30 @@ Architectural invariants and the full threat-to-test matrix live in [AGENTS.md](
 
 ## Threat-Model Scope (What Mellyn Is & Is Not)
 
-- **What it is:** A fail-closed MCP wire gate, AgBOM verifier, session taint authorizer, egress canary/secret scanner, and tamper-evident audit recorder.
+- **What it is:** A fail-closed MCP wire gate, AgBOM verifier, tiered session taint authorizer, egress canary/secret scanner, tamper-evident HMAC audit recorder, and loopback operator console.
 - **What it is not:**
   - **Not an OS kernel sandbox** — downstream subprocesses run with a minimal isolated `env` (and separate UIDs with `--gateway-user` / `--downstream-user` on Linux) or inside the optional Docker/Squid container stack ([deploy/README.md](deploy/README.md)); OS isolation remains the host/container runtime's job.
   - **Not a free-form LLM prose filter** — as seen in AgentDojo `travel/injection_task_6`, Mellyn governs tool schemas, calls, and outputs across the MCP wire, not assistant text persuasion with zero unauthorized tool calls.
-  - **Not zero-friction in fully autonomous tainted loops** — once untrusted content taints a session, sensitive calls require an explicit taint-safe rule or an out-of-band human `ApprovalGrant`.
-
----
-
-## Quick Start
-
-Install locally with development and gateway dependencies (Python 3.12+):
-
-```bash
-pip install -e ".[dev]"
-```
-
-Run the interactive Airlock demo walkthrough (prints an incident verification report to stdout):
-
-```bash
-python examples/airlock_demo/run_demo.py
-```
-
-Run the egress scanner benchmark, unit/invariant/fuzzing test suite, and linters:
-
-```bash
-python -m mellyn.egress.bench --surface both
-python -m unittest discover -s tests -v
-ruff check .
-ruff format --check .
-```
-
-Use the `mellyn` CLI to scaffold configs, pin downstream servers, run the gateway, or verify an audit ledger:
-
-```bash
-mellyn init --unified
-mellyn pin --name local-files --config config/mellyn.toml -- npx -y @modelcontextprotocol/server-filesystem .
-mellyn proxy --config config/mellyn.toml --workspace . --audit-log mellyn-audit.jsonl
-mellyn verify mellyn-audit.jsonl
-mellyn up --profile gateway
-```
-
-See [deploy/README.md](deploy/README.md) for container networking, secret-file configuration, and egress verification ([scripts/verify_container_stack.py](scripts/verify_container_stack.py)).
+  - **Not zero-friction in fully autonomous tainted loops** — once untrusted external content taints a session, sensitive calls require an explicit taint-safe rule or an out-of-band human `ApprovalGrant`.
 
 ---
 
 ## Repository Layout
 
-- `src/mellyn/` — Unified Python package:
-  - [`core/`](src/mellyn/core/) — Strict framing, canonical JSON/Unicode normalization, Pydantic wire schemas, stdlib-only scanner core, and hash-chained audit ledger.
-  - [`airlock/`](src/mellyn/airlock/) — Single-server fail-closed stdio Airlock proxy, engine, models, and AgBOM pinning CLI.
+- `src/mellyn/` — Unified Python package (strict 6-layer one-way DAG):
+  - [`core/`](src/mellyn/core/) — Strict wire framing/JSON (`strict_input.py`, `normalize.py`), AgBOM/arg/budget helpers, Pydantic wire schemas, stdlib scanner core, and HMAC-signed hash-chained audit ledger (`audit.py`, `audit_signing.py`, `audit_storage.py`, `audit_verify.py`).
   - [`egress/`](src/mellyn/egress/) — SSRF/IP validator, workspace path guard, DLP/canary scanner wrapper, and scanner benchmark.
+  - [`transport/`](src/mellyn/transport/) — Shared stdlib-only process containment (`containment.py`), isolated env builder (`env.py`), and bounded stdio framing (`framing.py`).
+  - [`airlock/`](src/mellyn/airlock/) — Single-server fail-closed stdio Airlock proxy, engine, session state, message handlers, and AgBOM pinning CLI.
   - [`ir_lab/`](src/mellyn/ir_lab/) — Audit hash-chain verifier and timeline reconstruction (`mellyn-ir`).
-  - Top-level runtime — Policy engine/loader (`policy.py`, `policy_loader.py`), `Authorizer` (`authorizer.py`), SQLite/memory state (`state_store.py`), multi-server gateway (`mcp_gateway.py`, `gateway_router.py`, `gateway_protocol.py`, `stdio_downstream.py`, `pin_gateway.py`, `gateway_config.py`), Streamable HTTP & OAuth 2.1 adapters (`http_downstream.py`, `oauth_client.py`, `oauth_flows.py`, `safe_http.py`), human approval server/relay/CLI (`approvals.py`, `approval_relay.py`, `approve.py`), FastAPI service (`api.py`), Squid config generator (`egress_proxy.py`), workspace init (`init_cmd.py`), and `mellyn` CLI (`cli.py`).
+  - [`ui/`](src/mellyn/ui/) — Loopback-only web console server (`server.py`), Audit Explorer (`audit_api.py`), read-only Guided Onboarding (`onboarding_api.py`), and opt-in number-matched Approvals adapter (`approvals_api.py`) with static JS/CSS/HTML assets.
+  - Top-level runtime — Policy & tiered taint engine (`authorizer.py`, `policy.py`, `policy_loader.py`, `state_store.py`), multi-server gateway (`mcp_gateway.py`, `gateway_router.py`, `gateway_protocol.py`, `stdio_downstream.py`, `gateway_config.py`, `unified_config.py`), onboarding/import/diagnostics (`onboarding.py`, `import_cmd.py`, `doctor.py`, `pin_gateway.py`, `init_cmd.py`), HTTP & OAuth 2.1 adapters (`http_downstream.py`, `oauth_client.py`, `oauth_flows.py`, `safe_http.py`), human approval server/relay/CLI (`approvals.py`, `approval_relay.py`, `approve.py`), FastAPI service (`api.py`), Squid generator (`egress_proxy.py`), and `mellyn` CLI (`cli.py`).
 - `config/` — Example unified (`mellyn.example.toml`) and split policy/gateway TOML configs.
 - `deploy/` — Hardened Docker Compose & Squid egress proxy stack ([deploy/README.md](deploy/README.md)) and pinned lockfiles.
 - `evals/` — Harnesses for `mcp-fuzzer`, `Promptfoo`, `AgentDojo`, unseen-tool held-out & benign-corpus suites, Modal GPU runner (`evals/modal_eval.py`), Colab L4/A100 notebook, and primary [`evals/evidence/`](evals/evidence/) (`MANIFEST.sha256`) ([evals/README.md](evals/README.md)).
 - `examples/airlock_demo/` — Self-contained end-to-end Airlock demo and reviewed starter policy.
-- `docs/` — [ARCHITECTURE.md](docs/ARCHITECTURE.md), [THREAT_MODEL.md](docs/THREAT_MODEL.md), [VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md), [EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), [PERFORMANCE_AND_SIZING.md](docs/PERFORMANCE_AND_SIZING.md), and [docs/grc/](docs/grc/) governance/control evidence alongside [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [RISK_REGISTER.md](RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](INCIDENT_DRILL_001.md).
-- `tests/` — Unit, property/stateful fuzzing, OpenAPI/wire fuzzing, AST architecture invariants, HTTP/OAuth, gateway, and end-to-end suites.
+- `docs/` — [GETTING_STARTED.md](docs/GETTING_STARTED.md), [ARCHITECTURE.md](docs/ARCHITECTURE.md), [THREAT_MODEL.md](docs/THREAT_MODEL.md), [VERIFICATION_ARCHITECTURE.md](docs/VERIFICATION_ARCHITECTURE.md), [EVALUATION_RESULTS.md](docs/EVALUATION_RESULTS.md), [PERFORMANCE_AND_SIZING.md](docs/PERFORMANCE_AND_SIZING.md), and [docs/grc/](docs/grc/) governance/control evidence alongside [SECURITY.md](SECURITY.md), [GOVERNANCE.md](GOVERNANCE.md), [RISK_REGISTER.md](RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](INCIDENT_DRILL_001.md).
+- `tests/` — Unit, property/stateful fuzzing, OpenAPI/wire fuzzing, AST architecture invariants, UI, CLI/import/doctor, HTTP/OAuth, gateway, and end-to-end suites.
 
 ---
 
@@ -159,4 +172,4 @@ This repository intentionally isolates the **Core Runtime**:
 
 - **Guardrail & CI Policy Pack:** `OramramLLC/mellyn-guardrails` — Reusable Gitleaks/Semgrep/agent-rule/dependency verification hooks and GitHub Actions workflow, consumed here pinned by immutable commit SHA in [.pre-commit-config.yaml](.pre-commit-config.yaml) and [.github/workflows/ai-security-gate.yml](.github/workflows/ai-security-gate.yml).
 - **Runtime Assurance Bench (`RTAB`, formerly `mellyn-redteam`):** Dedicated adversarial evaluation, runtime assurance benchmark, and conformance suite separated into its own sibling project.
-- **Parked Monolith Scope:** The legacy web console, enterprise multi-tenant/distributed features, and full pre-split monolith remain preserved on the `archive/v1-monolith-full` reference (see Section 7 of [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
+- **Parked Monolith Scope:** The legacy web viewer and post-runtime enterprise components are documented under Section 7 of [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and preserved on `archive/v1-monolith-full`.
