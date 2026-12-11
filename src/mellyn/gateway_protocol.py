@@ -149,6 +149,7 @@ def fetch_tools_strict(
     label_prefix: str = "Downstream MCP server",
     include_error_detail: bool = False,
     out_instructions: list[str] | None = None,
+    out_pages: list[int] | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     """
     Fetch a complete, error-free `tools/list` from `server`.
@@ -159,6 +160,7 @@ def fetch_tools_strict(
     seen_names: set[str] = set()
     seen_cursors: set[str] = set()
     cursor: str | None = None
+    pages = 0
     for _ in range(MAX_LIST_PAGES):
         params = {"cursor": cursor} if cursor else {}
         if deadline is not None:
@@ -172,6 +174,7 @@ def fetch_tools_strict(
             err = response.get("error") if isinstance(response, dict) else None
             detail = f" ({err})" if include_error_detail and isinstance(err, dict) else ""
             return False, [], f"{label_prefix} '{server.name}' did not return a valid tools/list result{detail}."
+        pages += 1
         if out_instructions is not None:
             raw_list_instr = response["result"].get("instructions")
             if isinstance(raw_list_instr, str):
@@ -189,6 +192,8 @@ def fetch_tools_strict(
             items.append(dict(entry))
         next_cursor = response["result"].get("nextCursor")
         if next_cursor is None or next_cursor == "":
+            if out_pages is not None:
+                out_pages.append(pages)
             return True, items, ""
         if not isinstance(next_cursor, str) or next_cursor in seen_cursors:
             return False, [], f"{label_prefix} '{server.name}' returned an invalid pagination cursor."

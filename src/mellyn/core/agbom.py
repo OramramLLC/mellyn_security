@@ -19,6 +19,7 @@ from mellyn.core.normalize import JsonObject, JsonValue, has_invisible_unicode, 
 type UnpinnedToolPolicy = Literal["aad_fire", "filter"]
 type InferredToolKind = Literal["read_only", "workspace_write", "network", "exec_or_high", "unknown"]
 type SuggestedRiskTier = Literal["low", "medium", "high"]
+type ToolDiffStatus = Literal["NEW", "CHANGED", "OK", "REMOVED"]
 
 
 @dataclass(frozen=True)
@@ -809,6 +810,136 @@ def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
     )
 
 
+def has_security_warnings(warnings: Sequence[str]) -> bool:
+    """True if any onboarding warning is a high-severity `SECURITY WARNING:`."""
+    return any(w.startswith("SECURITY WARNING:") for w in warnings)
+
+
+def walk_unicode_anomalies(
+    value: JsonValue,
+    *,
+    tool_label: str,
+    path: str = "definition",
+) -> tuple[str, ...]:
+    """Scan a JSON value iteratively for invisible Unicode format/tag chars and non-NFKC anomalies."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            findings.append(msg)
+
+    stack: list[tuple[JsonValue, str]] = [(value, path)]
+    while stack:
+        node, node_path = stack.pop()
+        if isinstance(node, str):
+            if has_invisible_unicode(node):
+                _add(
+                    f"SECURITY WARNING: invisible/tag Unicode characters detected in tool "
+                    f"'{tool_label}' at '{node_path}'."
+                )
+            if unicodedata.normalize("NFKC", node) != node:
+                _add(f"WARNING: non-NFKC compatibility Unicode characters in tool '{tool_label}' at '{node_path}'.")
+        elif isinstance(node, list):
+            for idx in range(len(node) - 1, -1, -1):
+                stack.append((node[idx], f"{node_path}[{idx}]"))
+        elif isinstance(node, dict):
+            for key, item in reversed(list(node.items())):
+                stack.append((item, f"{node_path}.{key}"))
+                stack.append((key, f"{node_path}.<key:{key}>"))
+    return tuple(findings)
+
+
+@dataclass(frozen=True)
+class ToolDiffEntry:
+    """Structured `[NEW|CHANGED|OK|REMOVED]` AgBOM and capability diff entry for a tool."""
+
+    name: str
+    status: ToolDiffStatus
+    inferred_kind: InferredToolKind | None
+    suggested_risk_tier: SuggestedRiskTier | None
+    auto_approvable: bool
+    arg_names: tuple[str, ...] = ()
+    path_arg_names: tuple[str, ...] = ()
+    url_arg_names: tuple[str, ...] = ()
+    confined_arg_names: tuple[str, ...] = ()
+    old_pin: str | None = None
+    new_pin: str | None = None
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> JsonObject:
+        """Return a strict JSON-serializable representation."""
+        return {
+            "name": self.name,
+            "status": self.status,
+            "inferred_kind": self.inferred_kind,
+            "suggested_risk_tier": self.suggested_risk_tier,
+            "auto_approvable": self.auto_approvable,
+            "arg_names": list(self.arg_names),
+            "path_arg_names": list(self.path_arg_names),
+            "url_arg_names": list(self.url_arg_names),
+            "confined_arg_names": list(self.confined_arg_names),
+            "old_pin": self.old_pin,
+            "new_pin": self.new_pin,
+            "warnings": list(self.warnings),
+        }
+
+
+def build_tool_diffs(
+    tools: Sequence[JsonObject],
+    *,
+    existing_pins: Mapping[str, str] | None = None,
+) -> tuple[ToolDiffEntry, ...]:
+    """Compute structured `[NEW|CHANGED|OK|REMOVED]` diff and inferred capability entries for `tools`."""
+    entries: list[ToolDiffEntry] = []
+    seen_names: set[str] = set()
+    for tool in tools:
+        summary = inspect_tool_onboarding(tool)
+        seen_names.add(summary.name)
+        new_pin = compute_tool_definition_pin(tool)
+        old_pin = existing_pins.get(summary.name) if existing_pins else None
+        status: ToolDiffStatus
+        if old_pin is None:
+            status = "NEW"
+        elif old_pin == new_pin:
+            status = "OK"
+        else:
+            status = "CHANGED"
+        entries.append(
+            ToolDiffEntry(
+                name=summary.name,
+                status=status,
+                inferred_kind=summary.inferred_kind,
+                suggested_risk_tier=summary.suggested_risk_tier,
+                auto_approvable=summary.auto_approvable,
+                arg_names=summary.arg_names,
+                path_arg_names=summary.path_arg_names,
+                url_arg_names=summary.url_arg_names,
+                confined_arg_names=summary.confined_arg_names,
+                old_pin=old_pin,
+                new_pin=new_pin,
+                warnings=summary.warnings,
+            )
+        )
+    if existing_pins:
+        for old_name in sorted(existing_pins):
+            if old_name not in seen_names:
+                entries.append(
+                    ToolDiffEntry(
+                        name=old_name,
+                        status="REMOVED",
+                        inferred_kind=None,
+                        suggested_risk_tier=None,
+                        auto_approvable=False,
+                        old_pin=existing_pins[old_name],
+                        new_pin=None,
+                        warnings=(),
+                    )
+                )
+    return tuple(entries)
+
+
 def format_capability_diff(
     tools: Sequence[JsonObject],
     *,
@@ -818,7 +949,7 @@ def format_capability_diff(
 ) -> str:
     """Format a compact TOFU capability summary and pin diff for operator review."""
     label = f" for '{server_name}'" if server_name else ""
-    summaries = [inspect_tool_onboarding(t) for t in tools]
+    diffs = build_tool_diffs(tools, existing_pins=existing_pins)
     counts: dict[InferredToolKind, int] = {
         "read_only": 0,
         "workspace_write": 0,
@@ -826,8 +957,9 @@ def format_capability_diff(
         "exec_or_high": 0,
         "unknown": 0,
     }
-    for s in summaries:
-        counts[s.inferred_kind] += 1
+    for entry in diffs:
+        if entry.inferred_kind is not None:
+            counts[entry.inferred_kind] += 1
 
     lines: list[str] = [
         f"TOFU capability diff{label} ({len(tools)} tool(s)):",
@@ -836,36 +968,23 @@ def format_capability_diff(
             f"network={counts['network']}, exec_or_high={counts['exec_or_high']}, unknown={counts['unknown']}"
         ),
     ]
-    seen_names: set[str] = set()
     instr_pairs: Sequence[tuple[str, str]] = [("initialize instructions", instructions)] if instructions else ()
     all_warnings: list[str] = list(detect_catalog_security_warnings(tools, instructions=instr_pairs))
     seen_warnings: set[str] = set(all_warnings)
 
-    for tool, summary in zip(tools, summaries, strict=True):
-        seen_names.add(summary.name)
-        pin = compute_tool_definition_pin(tool)
-        if not existing_pins:
-            status = "NEW"
-        elif summary.name not in existing_pins:
-            status = "NEW"
-        elif existing_pins[summary.name] == pin:
-            status = "OK"
-        else:
-            status = "CHANGED"
-        args_desc = ", ".join(summary.arg_names) if summary.arg_names else "none"
+    for entry in diffs:
+        if entry.status == "REMOVED":
+            lines.append(f"  - [REMOVED] {entry.name}")
+            continue
+        args_desc = ", ".join(entry.arg_names) if entry.arg_names else "none"
         lines.append(
-            f"  - [{status}] {summary.name}: {summary.inferred_kind} "
-            f"(tier={summary.suggested_risk_tier}, args=[{args_desc}])"
+            f"  - [{entry.status}] {entry.name}: {entry.inferred_kind} "
+            f"(tier={entry.suggested_risk_tier}, args=[{args_desc}])"
         )
-        for warn in summary.warnings:
+        for warn in entry.warnings:
             if warn not in seen_warnings:
                 seen_warnings.add(warn)
                 all_warnings.append(warn)
-
-    if existing_pins:
-        for old_name in sorted(existing_pins):
-            if old_name not in seen_names:
-                lines.append(f"  - [REMOVED] {old_name}")
 
     for warn in all_warnings:
         lines.append(f"  ! {warn}")

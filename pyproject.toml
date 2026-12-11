@@ -108,6 +108,7 @@ module = [
     "mellyn.gateway_config",
     "mellyn.init_cmd",
     "mellyn.legacy_env",
+    "mellyn.onboarding",
     "mellyn.scanner",
     "mellyn.cli",
 ]

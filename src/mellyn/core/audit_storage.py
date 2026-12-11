@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import secrets
 import stat
 import sys
 import threading
@@ -612,3 +613,35 @@ def _move_to_segment(path: Path, *, segment_index: int) -> Path:
         raise LedgerIntegrityError(f"Could not move audit ledger '{path}' to segment '{target}': {exc}") from exc
     _fsync_parent_dir(target)
     return target
+
+
+def write_atomic_text(
+    path: Path,
+    text: str,
+    *,
+    mode: int = 0o644,
+    link_checker: Callable[[Path], bool] | None = None,
+) -> Path:
+    """Write UTF-8 `text` atomically via an exclusive non-symlink sibling temporary file."""
+    checker = is_link_or_junction if link_checker is None else link_checker
+    if checker(path) or checker(path.parent):
+        raise OSError(f"Refusing symlink or junction target '{path}'.")
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp, flags, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if checker(path):
+            raise OSError(f"Refusing symlink or junction target '{path}'.")
+        os.replace(tmp, path)
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    return path

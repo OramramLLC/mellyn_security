@@ -13,12 +13,11 @@ import argparse
 import asyncio
 import json
 import math
-import os
 import re
-import secrets
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -45,9 +44,11 @@ from mellyn.core.agbom import (
     detect_suspicious_instructions_text,
     detect_suspicious_tool_text,
     format_capability_diff,
+    has_security_warnings,
     inspect_tool_onboarding,
 )
 from mellyn.core.audit_storage import is_link_or_junction as _is_link_or_junction
+from mellyn.core.audit_storage import write_atomic_text
 from mellyn.core.normalize import JsonObject, exact_json_bytes, has_invisible_unicode, normalize_value
 
 MAX_PIN_PAGES = 20
@@ -298,6 +299,9 @@ def render_starter_policy_toml(
     max_payload_bytes: int = 65_536,
     approve_safe: bool = False,
     workspace_roots: Sequence[str] = (),
+    unpinned_tool_policy: Literal["aad_fire", "filter"] = "filter",
+    tool_allow_overrides: Mapping[str, bool] | None = None,
+    pin_instructions: bool = True,
 ) -> str:
     """
     Render a fail-closed starter TOML `AirlockPolicy`.
@@ -310,9 +314,7 @@ def render_starter_policy_toml(
     Validates the generated TOML back through `parse_airlock_policy_toml()` before returning.
     """
     clean_roots = [str(r) for r in workspace_roots if str(r).strip()]
-    if approve_safe and (
-        inspection.suspicious_tools or any(w.startswith("SECURITY WARNING:") for w in inspection.warnings)
-    ):
+    if approve_safe and (inspection.suspicious_tools or has_security_warnings(inspection.warnings)):
         raise PinInspectionError(
             "Refusing --approve-safe because server instructions or tool descriptions triggered security warnings."
         )
@@ -320,11 +322,18 @@ def render_starter_policy_toml(
     approved_names: list[str] = []
     rule_specs: list[tuple[ToolDefinition, bool, tuple[str, ...], tuple[str, ...]]] = []
     for tool in inspection.tools:
-        if approve_safe:
-            summary = inspect_tool_onboarding(tool.wire_dict())
+        summary = inspect_tool_onboarding(tool.wire_dict())
+        confined = summary.confined_arg_names
+        if tool_allow_overrides is not None and tool.name in tool_allow_overrides:
+            tool_allow = bool(tool_allow_overrides[tool.name])
+            path_args = confined if (tool_allow and confined) else ()
+            arg_names = summary.arg_names if tool_allow else ()
+            if tool_allow:
+                approved_names.append(tool.name)
+            rule_specs.append((tool, tool_allow, path_args, arg_names))
+        elif approve_safe:
             # Free-form arguments of an approved read-only tool are confined to `workspace_roots` like paths, so a
             # server-named `location`/`key` argument cannot read outside the workspace.
-            confined = summary.confined_arg_names
             tool_allow = summary.auto_approvable and ((not confined) or bool(clean_roots))
             if tool_allow:
                 approved_names.append(tool.name)
@@ -349,7 +358,7 @@ def render_starter_policy_toml(
         f"allowed_tools = {_toml_str_list(approved_names)}",
         f"max_payload_bytes = {max_payload_bytes}",
         f"workspace_roots = {_toml_str_list(clean_roots)}",
-        'unpinned_tool_policy = "filter"',
+        f"unpinned_tool_policy = {_toml_str(unpinned_tool_policy)}",
     ]
     if inspection.paginated:
         # The proxy checks manifest_sha256 against each tools/list page on its own, so a pin over the whole
@@ -357,7 +366,7 @@ def render_starter_policy_toml(
         lines.append("# manifest_sha256 omitted: this server paginates tools/list (per-tool pins apply).")
     else:
         lines.append(f"manifest_sha256 = {_toml_str(inspection.manifest_sha256)}")
-    if inspection.instructions_sha256 is not None:
+    if pin_instructions and inspection.instructions_sha256 is not None:
         lines.append(f"instructions_sha256 = {_toml_str(inspection.instructions_sha256)}")
 
     lines.extend(["", "[agbom_pins]"])
@@ -444,26 +453,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _write_atomic_text(path: Path, text: str) -> None:
-    if _is_link_or_junction(path) or _is_link_or_junction(path.parent):
-        raise OSError(f"Refusing symlink or junction target '{path}'.")
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = -1
-    try:
-        fd = os.open(tmp, flags, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            fd = -1
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if _is_link_or_junction(path):
-            raise OSError(f"Refusing symlink or junction target '{path}'.")
-        os.replace(tmp, path)
-    except OSError:
-        if fd >= 0:
-            os.close(fd)
-        tmp.unlink(missing_ok=True)
-        raise
+    write_atomic_text(path, text, link_checker=_is_link_or_junction)
 
 
 def main(argv: list[str] | None = None) -> int:
