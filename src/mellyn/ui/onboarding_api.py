@@ -3,14 +3,25 @@ Read-only Guided Onboarding & AgBOM Diff API for `mellyn ui`.
 
 Security properties:
 - `GET /api/v1/config/servers`: lists configured `[[servers]]` summaries and pins without
-  exposing `env` values, OAuth secrets, `command` argv, or host filesystem paths.
+  exposing `env` values, OAuth secrets, `command` argv, or host filesystem paths (only the
+  config file's base name).
 - `POST /api/v1/onboarding/inspect`: accepts ONLY `{"server": "<name>"}` and resolves the
   launch target exclusively from `--config` (`ServerReference`) or the immutable CLI
-  `--inspect NAME -- <argv...>` spec. Zero HTTP->argv code paths.
+  `--inspect NAME -- <argv...>` spec. Zero HTTP->argv code paths. Not side-effect free: it
+  launches (stdio) or connects to (HTTP) the operator-configured server inside the onboarding
+  quarantine, one inspection at a time per process.
 - `POST /api/v1/onboarding/preview`: accepts ONLY opaque server-generated `proposal_id` +
   operator options, fails closed on `--approve-safe` when security warnings exist, and
   returns candidate TOML + unified diff + exact terminal CLI command.
 - Zero write/apply endpoints (`POST /api/v1/onboarding/apply` does not exist).
+
+Disclosure to the authenticated session (deliberate; the operator reviews what they will pin):
+- `inspect` and `preview` responses include the server's full `command` argv (in `proposal` and
+  `cli_command`), and `cli_command` includes the absolute `--config` path. Secrets passed as
+  command-line arguments are therefore visible in the UI; keep them in `env` instead.
+- Error messages from config loading may include the operator-supplied config path.
+- `cli_command` is quoted with `shlex.quote` (POSIX shells); review it before pasting into
+  PowerShell or cmd.exe.
 
 Stdlib-importable, zero explicit `Any`, zero `typing.cast`, absolute imports only.
 """
