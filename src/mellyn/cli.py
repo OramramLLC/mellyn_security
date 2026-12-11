@@ -42,6 +42,7 @@ _PASSTHROUGH_MODULES: dict[str, tuple[str, str | None]] = {
     "sync-egress": ("mellyn.egress_proxy", None),
     "airlock": ("mellyn.airlock.proxy", f"The `airlock` command requires pydantic ({_PYDANTIC_INSTALL_HINT})."),
     "bench": ("mellyn.egress.bench", f"The `bench` command requires pydantic ({_PYDANTIC_INSTALL_HINT})."),
+    "ui": ("mellyn.ui.server", None),
 }
 
 _HELP_TEXT = """\
@@ -62,6 +63,7 @@ Containment & Forensics (Gateway & Airlock):
   airlock      Run the fail-closed stdio Airlock proxy with AAD kill switch
   pin          Inspect & pin a server into mellyn.toml (--name, --config) or standalone Airlock policy (--output)
   verify       Verify Gateway or Airlock audit.jsonl hash chain (auto-detected)
+  ui           Launch the loopback-only Audit & Incident Explorer web UI (127.0.0.1 only)
   bench        Run the obfuscated canary & secret scanner benchmark
 """
 

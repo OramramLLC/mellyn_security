@@ -1,0 +1,869 @@
+"""
+Loopback-only embedded HTTP server and CLI (`mellyn ui`) for Mellyn Security.
+
+Security properties:
+- Binds strictly to `127.0.0.1` (no remote bind option).
+- Enforces exact `Host` header (`127.0.0.1:<port>` or `localhost:<port>`) against DNS rebinding.
+- Rejects query-string credentials (`?code=`, `?token=`, etc.).
+- Exchanges a one-time `#code=...` bootstrap fragment via `POST /api/v1/session` into an
+  `HttpOnly; SameSite=Strict; Path=/` session cookie and CSRF token.
+- Requires session authentication on EVERY `/api/*` route (reads included), plus exact `Origin`
+  and `X-Mellyn-CSRF` on all state-changing routes.
+- Emits strict CSP (`default-src 'none'; ...`) and hardening headers on every response.
+- Caps concurrent TCP connections (`503` JSON when full) and concurrent SSE streams (max 4, `503` JSON).
+
+Stdlib-only, zero explicit `Any`, zero `typing.cast`, absolute imports only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hmac
+import json
+import secrets
+import socket
+import sys
+import threading
+import webbrowser
+from collections.abc import Callable
+from dataclasses import dataclass
+from email.message import Message
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Literal, Protocol
+from urllib.parse import parse_qsl, unquote, urlparse
+
+from mellyn.core.audit_signing import LedgerVerifier, load_hmac_verifier_from_options
+from mellyn.core.audit_storage import LedgerIntegrityError
+from mellyn.core.normalize import JsonObject, as_json_object
+from mellyn.core.strict_input import StrictJsonError, parse_content_length, strict_json_loads
+from mellyn.ui.audit_api import LedgerRegistry
+
+LOOPBACK_HOST: Literal["127.0.0.1"] = "127.0.0.1"
+DEFAULT_UI_PORT = 8787
+MAX_UI_CONNECTIONS = 32
+MAX_SSE_STREAMS = 4
+DEFAULT_SOCKET_TIMEOUT_SECONDS = 10.0
+DEFAULT_REQUEST_DEADLINE_SECONDS = 30.0
+MAX_JSON_BODY_BYTES = 64 * 1024
+SESSION_COOKIE_NAME = "mellyn_ui_session"
+CSRF_HEADER_NAME = "X-Mellyn-CSRF"
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/audit.js": ("audit.js", "application/javascript; charset=utf-8"),
+}
+
+_FORBIDDEN_QUERY_PARAM_KEYS = frozenset({"code", "token", "auth", "session", "key", "csrf", "hmac", "secret"})
+_COOKIE_NAME_RE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    ),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+)
+
+_SAFE_HTTP_ERRORS: dict[int, str] = {
+    int(HTTPStatus.BAD_REQUEST): "Bad request.",
+    int(HTTPStatus.UNAUTHORIZED): "Authentication required.",
+    int(HTTPStatus.FORBIDDEN): "Forbidden.",
+    int(HTTPStatus.NOT_FOUND): "Not found.",
+    int(HTTPStatus.METHOD_NOT_ALLOWED): "Method not allowed.",
+    int(HTTPStatus.LENGTH_REQUIRED): "Content-Length header is required.",
+    int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE): "Request body too large.",
+    int(HTTPStatus.REQUEST_URI_TOO_LONG): "Request URI too long.",
+    int(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE): "Request header fields too large.",
+    int(HTTPStatus.SERVICE_UNAVAILABLE): "Service busy.",
+    int(HTTPStatus.HTTP_VERSION_NOT_SUPPORTED): "HTTP version not supported.",
+}
+
+
+class _ReadableBinaryStream(Protocol):
+    def read(self, size: int = -1, /) -> bytes: ...
+
+
+ExtraApiHandler = Callable[[str, str, JsonObject], tuple[int, JsonObject] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class UiSession:
+    """Authenticated browser session bound to an `HttpOnly` cookie and a per-session CSRF token."""
+
+    session_id: str
+    csrf_token: str
+
+
+class UiSessionManager:
+    """Thread-safe one-time bootstrap code + session cookie + CSRF token manager."""
+
+    def __init__(self, *, bootstrap_code: str | None = None) -> None:
+        self._lock = threading.Lock()
+        self._bootstrap_code: str | None = bootstrap_code or secrets.token_urlsafe(32)
+        self._bootstrap_consumed = False
+        self._sessions: dict[str, UiSession] = {}
+
+    @property
+    def bootstrap_code(self) -> str | None:
+        with self._lock:
+            return None if self._bootstrap_consumed else self._bootstrap_code
+
+    def exchange_bootstrap(self, candidate: str) -> UiSession | None:
+        """Verify and consume the one-time bootstrap code, returning a fresh `UiSession` or `None`."""
+        if not isinstance(candidate, str) or not candidate:
+            return None
+        with self._lock:
+            if self._bootstrap_consumed or self._bootstrap_code is None:
+                return None
+            if not hmac.compare_digest(candidate, self._bootstrap_code):
+                return None
+            self._bootstrap_consumed = True
+            self._bootstrap_code = None
+            session = UiSession(
+                session_id=secrets.token_urlsafe(32),
+                csrf_token=secrets.token_urlsafe(32),
+            )
+            self._sessions[session.session_id] = session
+            return session
+
+    def authenticate_cookie(self, cookie_header: str | None) -> UiSession | None:
+        """Validate `mellyn_ui_session` cookie using constant-time digest comparison."""
+        if not cookie_header:
+            return None
+        candidate = _extract_cookie(cookie_header, SESSION_COOKIE_NAME)
+        if not candidate:
+            return None
+        with self._lock:
+            matched: UiSession | None = None
+            for sid, sess in self._sessions.items():
+                if hmac.compare_digest(candidate, sid):
+                    matched = sess
+            return matched
+
+    @staticmethod
+    def validate_csrf(session: UiSession, token: str | None) -> bool:
+        if not token:
+            return False
+        return hmac.compare_digest(token, session.csrf_token)
+
+    def revoke_session(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+
+def _extract_cookie(header: str, target_name: str) -> str | None:
+    for raw_part in header.split(";"):
+        part = raw_part.strip()
+        if "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        clean_name = name.strip()
+        if not clean_name or any(ch not in _COOKIE_NAME_RE for ch in clean_name):
+            continue
+        if clean_name == target_name:
+            clean_val = value.strip()
+            if len(clean_val) >= 2 and clean_val.startswith('"') and clean_val.endswith('"'):
+                clean_val = clean_val[1:-1]
+            return clean_val or None
+    return None
+
+
+def _read_bounded_body(
+    headers: Message,
+    rfile: _ReadableBinaryStream,
+    *,
+    max_bytes: int,
+    require_content_length: bool = False,
+) -> tuple[bytes | None, HTTPStatus | None, str | None]:
+    if headers.get("Transfer-Encoding") is not None:
+        return None, HTTPStatus.BAD_REQUEST, "Transfer-Encoding is not supported."
+    cl_values = headers.get_all("Content-Length") or []
+    if len(cl_values) > 1:
+        return None, HTTPStatus.BAD_REQUEST, "Duplicate Content-Length header is forbidden."
+    if not cl_values:
+        if require_content_length:
+            return None, HTTPStatus.LENGTH_REQUIRED, "Content-Length header is required."
+        return b"", None, None
+    length = parse_content_length(cl_values[0])
+    if length is None:
+        return None, HTTPStatus.BAD_REQUEST, "Invalid Content-Length header."
+    if length > max_bytes:
+        return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body exceeds maximum size."
+    if length == 0:
+        return b"", None, None
+    body = rfile.read(length)
+    if len(body) != length:
+        return None, HTTPStatus.BAD_REQUEST, "Incomplete request body."
+    return body, None, None
+
+
+def _build_raw_503_response() -> bytes:
+    body = json.dumps({"error": "Too many concurrent connections."}).encode("utf-8")
+    lines = [
+        b"HTTP/1.1 503 Service Unavailable",
+        b"Content-Type: application/json; charset=utf-8",
+        f"Content-Length: {len(body)}".encode("ascii"),
+        b"Cache-Control: no-store",
+        b"Connection: close",
+    ]
+    for name, value in _SECURITY_HEADERS:
+        lines.append(f"{name}: {value}".encode("ascii"))
+    return b"\r\n".join(lines) + b"\r\n\r\n" + body
+
+
+def _is_valid_loopback_host_header(host_header: str | None, actual_port: int) -> bool:
+    if not host_header:
+        return False
+    clean = host_header.strip().lower()
+    return clean in (f"127.0.0.1:{actual_port}", f"localhost:{actual_port}")
+
+
+def _is_valid_loopback_origin(origin_header: str | None, actual_port: int) -> bool:
+    if not origin_header:
+        return False
+    clean = origin_header.strip().lower()
+    return clean in (f"http://127.0.0.1:{actual_port}", f"http://localhost:{actual_port}")
+
+
+class MellynUiServer(ThreadingHTTPServer):
+    """Bounded, loopback-only threading HTTP server for `mellyn ui`."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        *,
+        registry: LedgerRegistry,
+        host: str = LOOPBACK_HOST,
+        port: int = DEFAULT_UI_PORT,
+        bootstrap_code: str | None = None,
+        max_connections: int = MAX_UI_CONNECTIONS,
+        max_sse_streams: int = MAX_SSE_STREAMS,
+        request_deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+        sse_poll_interval: float = 0.5,
+        sse_heartbeat_interval: float = 15.0,
+        extra_api_handler: ExtraApiHandler | None = None,
+        has_onboarding: bool = False,
+    ) -> None:
+        if host != LOOPBACK_HOST:
+            raise ValueError(f"Mellyn UI server may bind ONLY to {LOOPBACK_HOST!r}, refusing {host!r}.")
+        if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
+            raise ValueError(f"Invalid TCP port: {port!r}.")
+        if max_connections <= 0:
+            raise ValueError("max_connections must be positive.")
+        if max_sse_streams <= 0:
+            raise ValueError("max_sse_streams must be positive.")
+        if request_deadline_seconds <= 0:
+            raise ValueError("request_deadline_seconds must be positive.")
+
+        self.registry = registry
+        self.sessions = UiSessionManager(bootstrap_code=bootstrap_code)
+        self._conn_semaphore = threading.BoundedSemaphore(max_connections)
+        self._sse_semaphore = threading.BoundedSemaphore(max_sse_streams)
+        self.request_deadline_seconds = float(request_deadline_seconds)
+        self.sse_poll_interval = float(sse_poll_interval)
+        self.sse_heartbeat_interval = float(sse_heartbeat_interval)
+        self.stop_event = threading.Event()
+        self.extra_api_handler = extra_api_handler
+        self.has_onboarding = bool(has_onboarding or extra_api_handler is not None)
+        super().__init__((host, port), _MellynUiRequestHandler)
+
+    @property
+    def actual_port(self) -> int:
+        return int(self.server_address[1])
+
+    @property
+    def launch_url(self) -> str:
+        code = self.sessions.bootstrap_code
+        base = f"http://{LOOPBACK_HOST}:{self.actual_port}/"
+        return f"{base}#code={code}" if code is not None else base
+
+    def process_request(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+        if not self._conn_semaphore.acquire(blocking=False):
+            if isinstance(request, socket.socket):
+                with contextlib.suppress(OSError):
+                    request.sendall(_build_raw_503_response())
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_semaphore.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
+
+    def handle_error(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+        del request, client_address
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, BrokenPipeError | ConnectionResetError | ConnectionAbortedError):
+            return
+        sys.stderr.write(f"mellyn ui: unhandled request error: {exc}\n")
+
+    def shutdown(self) -> None:
+        self.stop_event.set()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.stop_event.set()
+        super().server_close()
+
+
+class _MellynUiRequestHandler(BaseHTTPRequestHandler):
+    server: MellynUiServer
+    timeout = DEFAULT_SOCKET_TIMEOUT_SECONDS
+    protocol_version = "HTTP/1.1"
+
+    def version_string(self) -> str:
+        return "mellyn-ui"
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def setup(self) -> None:
+        super().setup()
+        self._deadline_timer = threading.Timer(self.server.request_deadline_seconds, self._expire_connection)
+        self._deadline_timer.daemon = True
+        self._deadline_timer.start()
+
+    def _expire_connection(self) -> None:
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+    def finish(self) -> None:
+        self._deadline_timer.cancel()
+        with contextlib.suppress(OSError):
+            super().finish()
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+            self.send_error(int(HTTPStatus.BAD_REQUEST), "HTTP/0.9 is not supported.")
+            self.close_connection = True
+            return False
+        return True
+
+    def _write_security_headers(self, *, cache_control: str) -> None:
+        for name, value in _SECURITY_HEADERS:
+            self.send_header(name, value)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Connection", "close")
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        del message, explain
+        effective_code = (
+            int(HTTPStatus.METHOD_NOT_ALLOWED) if int(code) == int(HTTPStatus.NOT_IMPLEMENTED) else int(code)
+        )
+        safe_msg = _SAFE_HTTP_ERRORS.get(effective_code, "Invalid request.")
+        if getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+        payload = json.dumps({"error": safe_msg}).encode("utf-8")
+        self.send_response(effective_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self._write_security_headers(cache_control="no-store")
+        if effective_code == int(HTTPStatus.METHOD_NOT_ALLOWED):
+            self.send_header("Allow", "GET, POST")
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD" and effective_code not in (
+            int(HTTPStatus.NO_CONTENT),
+            int(HTTPStatus.NOT_MODIFIED),
+        ):
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.wfile.write(payload)
+        self.close_connection = True
+
+    def _send_json(
+        self,
+        status: int | HTTPStatus,
+        body: JsonObject,
+        *,
+        extra_headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        payload = (json.dumps(body, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(int(status))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in extra_headers:
+            self.send_header(name, value)
+        self._write_security_headers(cache_control="no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.wfile.write(payload)
+        self.close_connection = True
+
+    def _send_bytes(
+        self,
+        status: int | HTTPStatus,
+        content_type: str,
+        payload: bytes,
+        *,
+        cache_control: str = "no-store",
+        extra_headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        self.send_response(int(status))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in extra_headers:
+            self.send_header(name, value)
+        self._write_security_headers(cache_control=cache_control)
+        self.end_headers()
+        if self.command != "HEAD":
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.wfile.write(payload)
+        self.close_connection = True
+
+    def _preflight(self) -> tuple[str, list[tuple[str, str]]] | None:
+        """Enforce Host validation and reject query-string credentials on every request."""
+        if not _is_valid_loopback_host_header(self.headers.get("Host"), self.server.actual_port):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header."})
+            return None
+
+        parsed = urlparse(self.path)
+        query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        for key, _ in query_pairs:
+            if key.lower() in _FORBIDDEN_QUERY_PARAM_KEYS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Credentials in query string are forbidden."})
+                return None
+
+        clean_path = unquote(parsed.path)
+        if "\x00" in clean_path or "\\" in clean_path:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Malformed request path."})
+            return None
+        return parsed.path, query_pairs
+
+    def _require_cookie_session(self) -> UiSession | None:
+        session = self.server.sessions.authenticate_cookie(self.headers.get("Cookie"))
+        if session is None:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required."})
+            return None
+        return session
+
+    def _require_write_csrf_and_origin(self, session: UiSession) -> bool:
+        if not _is_valid_loopback_origin(self.headers.get("Origin"), self.server.actual_port):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing Origin header."})
+            return False
+        if not self.server.sessions.validate_csrf(session, self.headers.get(CSRF_HEADER_NAME)):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing CSRF token."})
+            return False
+        return True
+
+    def _read_json_body(self, *, require_content_length: bool) -> JsonObject | None:
+        raw, err_status, err_msg = _read_bounded_body(
+            self.headers,
+            self.rfile,
+            max_bytes=MAX_JSON_BODY_BYTES,
+            require_content_length=require_content_length,
+        )
+        if err_status is not None or raw is None:
+            self._send_json(err_status or HTTPStatus.BAD_REQUEST, {"error": err_msg or "Invalid request body."})
+            return None
+        if not raw:
+            return {}
+        try:
+            parsed = strict_json_loads(raw)
+        except (UnicodeDecodeError, StrictJsonError, ValueError, TypeError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Malformed or non-strict JSON body."})
+            return None
+        if not isinstance(parsed, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON request body must be an object."})
+            return None
+        return as_json_object(parsed)
+
+    def _serve_static(self, path: str) -> None:
+        target = _STATIC_ALLOWLIST.get(path)
+        if target is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+            return
+        filename, content_type = target
+        asset_path = (_STATIC_DIR / filename).resolve()
+        if asset_path.parent != _STATIC_DIR or not asset_path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Static asset unavailable."})
+            return
+        try:
+            raw = asset_path.read_bytes()
+        except OSError:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read static asset."})
+            return
+        self._send_bytes(HTTPStatus.OK, content_type, raw, cache_control="no-cache")
+
+    def _handle_sse_stream(self, ledger_id: str) -> None:
+        iterator = self.server.registry.stream_ledger_events(
+            ledger_id,
+            stop_event=self.server.stop_event,
+            poll_interval=self.server.sse_poll_interval,
+            heartbeat_interval=self.server.sse_heartbeat_interval,
+        )
+        if iterator is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown ledger ID."})
+            return
+
+        if not self.server._sse_semaphore.acquire(blocking=False):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Too many concurrent live-tail streams."})
+            return
+
+        try:
+            self._deadline_timer.cancel()
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(None)
+            self.send_response(int(HTTPStatus.OK))
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("X-Accel-Buffering", "no")
+            self._write_security_headers(cache_control="no-store")
+            self.end_headers()
+            self.close_connection = True
+
+            for event_name, payload in iterator:
+                if self.server.stop_event.is_set():
+                    break
+                if event_name == "heartbeat":
+                    frame = b": heartbeat\n\n"
+                else:
+                    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+                    frame = f"event: {event_name}\ndata: {serialized}\n\n".encode()
+                self.wfile.write(frame)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server._sse_semaphore.release()
+
+    def do_GET(self) -> None:
+        preflight = self._preflight()
+        if preflight is None:
+            return
+        path, query_pairs = preflight
+
+        raw_body, err_status, err_msg = _read_bounded_body(self.headers, self.rfile, max_bytes=0)
+        if err_status is not None or raw_body:
+            self._send_json(err_status or HTTPStatus.BAD_REQUEST, {"error": err_msg or "GET body is not allowed."})
+            return
+
+        if not path.startswith("/api/"):
+            self._serve_static(path)
+            return
+
+        session = self._require_cookie_session()
+        if session is None:
+            return
+
+        if path == "/api/v1/session":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "authenticated": True,
+                    "csrf_token": session.csrf_token,
+                    "capabilities": {"audit": True, "onboarding": self.server.has_onboarding},
+                },
+            )
+            return
+
+        if path == "/api/v1/ledgers":
+            self._send_json(HTTPStatus.OK, self.server.registry.list_ledgers())
+            return
+
+        if path.startswith("/api/v1/ledgers/"):
+            parts = path.split("/")
+            # Expected: ["", "api", "v1", "ledgers", "<ledger_id>", "<action>"]
+            if len(parts) != 6 or not parts[4]:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+                return
+            ledger_id = unquote(parts[4])
+            action = parts[5]
+            if action == "verify":
+                result = self.server.registry.verify_ledger(ledger_id)
+                if result is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown ledger ID."})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if action == "report":
+                report = self.server.registry.get_report(ledger_id)
+                if report is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown ledger ID."})
+                    return
+                self._send_json(HTTPStatus.OK, report)
+                return
+            if action == "export":
+                fmt_values = [val for k, val in query_pairs if k == "format"]
+                fmt = fmt_values[0] if len(fmt_values) == 1 else ""
+                if fmt not in ("md", "json"):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Query parameter 'format' must be 'md' or 'json'."},
+                    )
+                    return
+                exported = self.server.registry.export_report(ledger_id, fmt)
+                if exported is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown ledger ID."})
+                    return
+                content_type, body, filename, _ = exported
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    content_type,
+                    body,
+                    cache_control="no-store",
+                    extra_headers=(("Content-Disposition", f'attachment; filename="{filename}"'),),
+                )
+                return
+            if action == "stream":
+                self._handle_sse_stream(ledger_id)
+                return
+
+        if self.server.extra_api_handler is not None:
+            handled = self.server.extra_api_handler("GET", path, {})
+            if handled is not None:
+                status_code, resp_body = handled
+                self._send_json(status_code, resp_body)
+                return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+    def do_HEAD(self) -> None:
+        preflight = self._preflight()
+        if preflight is None:
+            return
+        path, _ = preflight
+        if not path.startswith("/api/"):
+            self._serve_static(path)
+            return
+        session = self._require_cookie_session()
+        if session is None:
+            return
+        self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "HEAD is not supported on API routes."})
+
+    def do_POST(self) -> None:
+        preflight = self._preflight()
+        if preflight is None:
+            return
+        path, _ = preflight
+
+        if path == "/api/v1/session":
+            if not _is_valid_loopback_origin(self.headers.get("Origin"), self.server.actual_port):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing Origin header."})
+                return
+            body = self._read_json_body(require_content_length=True)
+            if body is None:
+                return
+            if set(body.keys()) != {"code"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Session bootstrap requires exact key {'code'}."})
+                return
+            code = body["code"]
+            if not isinstance(code, str) or not code:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'code' must be a non-empty string."})
+                return
+            session = self.server.sessions.exchange_bootstrap(code)
+            if session is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or already used bootstrap code."})
+                return
+            cookie_val = f"{SESSION_COOKIE_NAME}={session.session_id}; HttpOnly; SameSite=Strict; Path=/"
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "authenticated": True,
+                    "csrf_token": session.csrf_token,
+                    "capabilities": {"audit": True, "onboarding": self.server.has_onboarding},
+                },
+                extra_headers=(("Set-Cookie", cookie_val),),
+            )
+            return
+
+        session = self._require_cookie_session()
+        if session is None:
+            return
+        if not self._require_write_csrf_and_origin(session):
+            return
+
+        body = self._read_json_body(require_content_length=True)
+        if body is None:
+            return
+
+        if path == "/api/v1/session/logout":
+            self.server.sessions.revoke_session(session.session_id)
+            cleared = f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            self._send_json(
+                HTTPStatus.OK,
+                {"authenticated": False},
+                extra_headers=(("Set-Cookie", cleared),),
+            )
+            return
+
+        if self.server.extra_api_handler is not None:
+            handled = self.server.extra_api_handler("POST", path, body)
+            if handled is not None:
+                status_code, resp_body = handled
+                self._send_json(status_code, resp_body)
+                return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+    def do_PUT(self) -> None:
+        self._reject_unsupported_method()
+
+    def do_PATCH(self) -> None:
+        self._reject_unsupported_method()
+
+    def do_DELETE(self) -> None:
+        self._reject_unsupported_method()
+
+    def do_OPTIONS(self) -> None:
+        self._reject_unsupported_method()
+
+    def _reject_unsupported_method(self) -> None:
+        preflight = self._preflight()
+        if preflight is None:
+            return
+        path, _ = preflight
+        if path.startswith("/api/"):
+            session = self._require_cookie_session()
+            if session is None:
+                return
+            if not self._require_write_csrf_and_origin(session):
+                return
+        self._send_json(
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            {"error": "Method not allowed."},
+            extra_headers=(("Allow", "GET, POST"),),
+        )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mellyn ui",
+        description="Launch the loopback-only Mellyn Audit & Incident Explorer web UI (127.0.0.1 only).",
+    )
+    parser.add_argument(
+        "--audit-dir",
+        dest="audit_dirs",
+        type=Path,
+        action="append",
+        default=[],
+        help="Directory to scan safely for audit *.jsonl files (repeatable).",
+    )
+    parser.add_argument(
+        "--audit-log",
+        dest="audit_logs",
+        type=Path,
+        action="append",
+        default=[],
+        help="Explicit audit *.jsonl file to expose (repeatable).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional Mellyn TOML config file (resolves [audit].log_path / [runtime].audit_log).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Optional monotonic checkpoint JSON file used to verify tail completeness.",
+    )
+    parser.add_argument(
+        "--hmac-key-file",
+        type=Path,
+        default=None,
+        help="Optional HMAC-SHA256 verification key file (loaded server-side; never sent to browser).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_UI_PORT,
+        help=f"Loopback TCP port on 127.0.0.1 (default: {DEFAULT_UI_PORT}; 0 picks an ephemeral port).",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Print the authenticated URL without attempting to open a system browser.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `mellyn ui`."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    verifier: LedgerVerifier | None
+    try:
+        verifier = (
+            load_hmac_verifier_from_options(key_file=args.hmac_key_file)
+            if args.hmac_key_file is not None
+            else load_hmac_verifier_from_options()
+        )
+    except (ValueError, OSError) as exc:
+        sys.stderr.write(f"mellyn ui: {exc}\n")
+        return 2
+
+    audit_dirs = list(args.audit_dirs)
+    if not args.audit_logs and not audit_dirs and args.config is None:
+        audit_dirs.append(Path.cwd())
+
+    try:
+        registry = LedgerRegistry(
+            audit_logs=tuple(args.audit_logs),
+            audit_dirs=tuple(audit_dirs),
+            checkpoint_path=args.checkpoint,
+            verifier=verifier,
+            config_path=args.config,
+        )
+        server = MellynUiServer(registry=registry, port=int(args.port))
+    except (LedgerIntegrityError, ValueError, OSError) as exc:
+        sys.stderr.write(f"mellyn ui: {exc}\n")
+        return 2
+
+    url = server.launch_url
+    sys.stdout.write(f"Mellyn Audit Explorer running (loopback only) at:\n  {url}\n")
+    sys.stdout.flush()
+    if not args.no_open:
+        with contextlib.suppress(Exception):
+            webbrowser.open(url)
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+__all__ = [
+    "CSRF_HEADER_NAME",
+    "DEFAULT_UI_PORT",
+    "LOOPBACK_HOST",
+    "MAX_SSE_STREAMS",
+    "MAX_UI_CONNECTIONS",
+    "MellynUiServer",
+    "SESSION_COOKIE_NAME",
+    "UiSession",
+    "UiSessionManager",
+    "main",
+]

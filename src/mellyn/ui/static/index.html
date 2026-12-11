@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mellyn Security — Audit &amp; Incident Explorer</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">M</span>
+      <div class="brand-text">
+        <h1>Mellyn Audit &amp; Incident Explorer</h1>
+        <p class="subtitle">Loopback-only forensic ledger verifier and live session timeline</p>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="auth-pill" class="pill pill-muted">Connecting...</span>
+      <span id="hmac-pill" class="pill pill-muted hidden">HMAC</span>
+      <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="panel-header">
+        <h2>Audit Ledgers</h2>
+      </div>
+      <div id="ledger-list" class="ledger-list" role="listbox" aria-label="Registered audit ledgers"></div>
+      <div id="ledger-empty" class="empty-hint hidden">
+        No audit ledgers found. Start <code>mellyn ui --audit-dir ...</code> or <code>--audit-log ...</code>.
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <section id="auth-error-panel" class="alert alert-danger hidden" role="alert">
+        <h2>Session Authentication Required</h2>
+        <p id="auth-error-message">
+          Open the exact URL printed in your terminal (including the one-time <code>#code=...</code> fragment) to authenticate this browser session.
+        </p>
+      </section>
+
+      <section id="verification-banner" class="banner banner-neutral">
+        <div class="banner-head">
+          <div>
+            <span id="banner-status" class="banner-title">Select a ledger</span>
+            <p id="banner-detail" class="banner-detail">Choose a registered ledger from the left panel to verify its hash chain and reconstruct events.</p>
+          </div>
+          <div id="banner-badges" class="badge-row"></div>
+        </div>
+      </section>
+
+      <section id="tail-alert" class="alert hidden" role="status"></section>
+
+      <section id="kpi-strip" class="kpi-grid" aria-label="Incident summary metrics">
+        <div class="kpi-card">
+          <span class="kpi-label">Total Events</span>
+          <strong id="kpi-total" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Enforced Blocks</span>
+          <strong id="kpi-blocks" class="kpi-value kpi-danger">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">AAD Fires</span>
+          <strong id="kpi-aad" class="kpi-value kpi-danger">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Redactions</span>
+          <strong id="kpi-redactions" class="kpi-value kpi-warn">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Sessions</span>
+          <strong id="kpi-sessions" class="kpi-value">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Unique Tools</span>
+          <strong id="kpi-tools" class="kpi-value">0</strong>
+        </div>
+      </section>
+
+      <section id="aad-callout" class="callout hidden">
+        <div class="callout-header">
+          <h2>Terminal AAD_FIRE Triggers</h2>
+        </div>
+        <div id="aad-list" class="aad-list"></div>
+      </section>
+
+      <section class="toolbar" aria-label="Timeline filters and actions">
+        <div class="filters">
+          <label class="filter-field">
+            <span>Severity</span>
+            <select id="filter-severity">
+              <option value="ALL">All severities</option>
+              <option value="AAD_FIRE">AAD_FIRE</option>
+              <option value="BLOCK">BLOCK</option>
+              <option value="WARN">WARN</option>
+              <option value="INFO">INFO</option>
+              <option value="ALLOW">ALLOW</option>
+            </select>
+          </label>
+          <label class="filter-field">
+            <span>Zone</span>
+            <select id="filter-zone">
+              <option value="ALL">All zones</option>
+            </select>
+          </label>
+          <label class="filter-field">
+            <span>Session</span>
+            <select id="filter-session">
+              <option value="ALL">All sessions</option>
+            </select>
+          </label>
+          <label class="filter-field filter-search">
+            <span>Search</span>
+            <input id="filter-search" type="search" placeholder="tool, rule_id, reason, seq...">
+          </label>
+        </div>
+        <div class="actions">
+          <button id="live-tail-btn" type="button" class="btn btn-secondary" disabled>Start Live Tail</button>
+          <a id="export-md-link" class="btn btn-secondary disabled-link" href="#">Export Markdown</a>
+          <a id="export-json-link" class="btn btn-secondary disabled-link" href="#">Export JSON</a>
+        </div>
+      </section>
+
+      <section class="table-panel">
+        <div class="table-wrap">
+          <table class="timeline-table">
+            <thead>
+              <tr>
+                <th>Seq</th>
+                <th>Time (UTC)</th>
+                <th>Severity</th>
+                <th>Zone</th>
+                <th>Action</th>
+                <th>Tool</th>
+                <th>Rule ID</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody id="timeline-body"></tbody>
+          </table>
+        </div>
+        <div id="timeline-empty" class="empty-hint">
+          No verified events to display.
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <aside id="inspector-drawer" class="drawer hidden" aria-label="Entry inspector" aria-hidden="true">
+    <div class="drawer-header">
+      <div>
+        <h2>Entry Inspector</h2>
+        <p id="inspector-subtitle" class="mono muted"></p>
+      </div>
+      <button id="inspector-close" type="button" class="btn btn-secondary">Close</button>
+    </div>
+    <div id="inspector-content" class="drawer-body"></div>
+  </aside>
+
+  <script src="/audit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

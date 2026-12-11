@@ -47,7 +47,11 @@ packages = [
     "mellyn.transport",
     "mellyn.airlock",
     "mellyn.ir_lab",
+    "mellyn.ui",
 ]
+
+[tool.setuptools.package-data]
+"mellyn.ui" = ["static/*"]
 
 [tool.setuptools.package-dir]
 "" = "src"
@@ -110,6 +114,9 @@ module = [
     "mellyn.legacy_env",
     "mellyn.onboarding",
     "mellyn.scanner",
+    "mellyn.ui",
+    "mellyn.ui.audit_api",
+    "mellyn.ui.server",
     "mellyn.cli",
 ]
 disallow_any_explicit = true
