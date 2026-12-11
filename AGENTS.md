@@ -2,14 +2,15 @@
 
 The repository-wide secure-coding rules live in `.agent/rules/owasp-secure-ai-coding.md` and apply to every change.
 This file adds the architectural invariants for the unified `mellyn` package in `src/mellyn/` (including the
-strictly layered `core`, `egress`, `transport`, `airlock`, and `ir_lab` subpackages).
+strictly layered `core`, `egress`, `transport`, `airlock`, `ir_lab`, and `ui` subpackages).
 
 ## 1. Dependency DAG (Strict One-Way Imports)
-- `mellyn.core` imports NOTHING from `transport`, `airlock`, `egress`, `ir_lab`, or top-level `mellyn` modules (`core/scan.py` is stdlib-only and houses the shared scanning and redaction core; `core/__init__.py` loads Pydantic submodules lazily).
+- `mellyn.core` imports NOTHING from `transport`, `airlock`, `egress`, `ir_lab`, `ui`, or top-level `mellyn` modules (`core/scan.py` is stdlib-only and houses the shared scanning and redaction core; `core/__init__.py` loads Pydantic submodules lazily).
 - `mellyn.egress` imports ONLY from `mellyn.core` (plus stdlib / lazy `pydantic` on scanner access).
 - `mellyn.transport` imports ONLY from `mellyn.core` and the Python standard library (zero Pydantic, zero `Any`, zero stdout writes).
 - `mellyn.airlock` imports ONLY from `mellyn.core`, `mellyn.egress`, and `mellyn.transport`.
 - `mellyn.ir_lab` imports ONLY from `mellyn.core`.
+- `mellyn.ui` is the top edge presentation layer: it is stdlib-importable (no eager Pydantic import), may import `mellyn.core`, `mellyn.egress`, `mellyn.ir_lab` (lazily), `mellyn.onboarding`, and `mellyn.gateway_config`, and MUST NEVER spawn subprocesses directly. No module outside `mellyn.ui` may import `mellyn.ui` (only `mellyn.cli` dispatches `mellyn ui`).
 - Use absolute imports only. Circular imports, relative imports, and cross-package monkeypatching are forbidden.
 
 ## 2. Non-Negotiable Security Invariants

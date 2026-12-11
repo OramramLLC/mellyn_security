@@ -27,6 +27,7 @@ LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
     "transport": ("mellyn.transport", "mellyn.core"),
     "airlock": ("mellyn.airlock", "mellyn.egress", "mellyn.transport", "mellyn.core"),
     "ir_lab": ("mellyn.ir_lab", "mellyn.core"),
+    "ui": ("mellyn.ui", "mellyn.core", "mellyn.egress", "mellyn.ir_lab", "mellyn.onboarding", "mellyn.gateway_config"),
 }
 
 STRICT_MODEL_PACKAGES = ("mellyn/core/", "mellyn/airlock/")
@@ -94,6 +95,8 @@ JSON_WIRE_MODULES = frozenset(
         "mellyn/oauth_flows.py",
         "mellyn/safe_http.py",
         "mellyn/stdio_downstream.py",
+        "mellyn/ui/audit_api.py",
+        "mellyn/ui/server.py",
     }
 )
 # (rel_path, function) that parse bytes Mellyn wrote or the operator owns, never a peer's wire bytes.
@@ -231,6 +234,42 @@ class TestArchitectureInvariants(unittest.TestCase):
                     if not any(target == prefix or target.startswith(prefix + ".") for prefix in allowed):
                         violations.append(module.at(node, f"mellyn/{layer} may not import {target}"))
         self.assertNoViolations(violations, "Subpackage import DAG")
+
+    def test_non_ui_modules_never_import_mellyn_ui(self) -> None:
+        violations: list[str] = []
+        for rel, module in self.modules.items():
+            if rel.startswith("mellyn/ui/"):
+                continue
+            for node in ast.walk(module.tree):
+                targets: list[str] = []
+                if isinstance(node, ast.ImportFrom):
+                    if node.module == "mellyn":
+                        targets = [f"mellyn.{alias.name}" for alias in node.names]
+                    elif node.module:
+                        targets = [node.module]
+                elif isinstance(node, ast.Import):
+                    targets = [alias.name for alias in node.names]
+                elif isinstance(node, ast.Call) and module.qualify(node.func) in (
+                    "importlib.import_module",
+                    "__import__",
+                ):
+                    arg = node.args[0] if node.args else None
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        targets = [arg.value]
+                for target in targets:
+                    if target == "mellyn.ui" or target.startswith("mellyn.ui."):
+                        violations.append(module.at(node, f"non-UI module may not import {target}"))
+        self.assertNoViolations(violations, "Reverse UI import rule")
+
+    def test_ui_never_spawns_subprocesses_directly(self) -> None:
+        violations: list[str] = []
+        for rel, module in self.modules.items():
+            if not rel.startswith("mellyn/ui/"):
+                continue
+            for call, name in module.calls():
+                if name in SPAWN_CALLS or name in FORBIDDEN_SPAWN_CALLS:
+                    violations.append(module.at(call, f"mellyn/ui may not call {name}() directly"))
+        self.assertNoViolations(violations, "UI subprocess isolation")
 
     # 2. Strict Pydantic wire models.
     def _model_classes(self) -> dict[str, tuple[_Module, ast.ClassDef]]:
@@ -605,6 +644,9 @@ class TestArchitectureInvariants(unittest.TestCase):
                 "mellyn.transport.containment",
                 "mellyn.transport.env",
                 "mellyn.transport.framing",
+                "mellyn.ui",
+                "mellyn.ui.audit_api",
+                "mellyn.ui.server",
             ]
         )
 
