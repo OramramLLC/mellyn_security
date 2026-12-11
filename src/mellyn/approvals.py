@@ -34,18 +34,25 @@ from mellyn.audit import AuditChainError, hash_arguments
 from mellyn.authorizer import MAX_GRANT_TTL_SECONDS, MAX_GRANT_USES, Authorizer, GrantRequest
 from mellyn.core.strict_input import parse_content_length, strict_json_loads
 from mellyn.credentials import CredentialConfig, Role
+from mellyn.egress.guards import NON_EXECUTABLE_WRITE_EXTENSIONS
 from mellyn.models import (
     ApprovalGrant,
     AuthorizationResult,
+    TaintLevel,
     ToolCallRequest,
     canonical_json,
     effective_mcp_method,
     utc_now,
+    validate_strict_lease_globs,
 )
 
 MAX_PENDING = 100
 PENDING_TTL_SECONDS = 3600
 MAX_BODY_BYTES = 16 * 1024
+DEFAULT_LEASE_TTL_SECONDS = 600
+MAX_LEASE_TTL_SECONDS = 3600
+DEFAULT_LEASE_MAX_USES = 10
+MAX_LEASE_USES = 25
 # Idle timeout for one socket read or write.
 APPROVAL_SOCKET_TIMEOUT_SECONDS = 10.0
 # Total time one connection may hold a slot, however steadily it trickles bytes. Without it, a client sending one
@@ -63,6 +70,9 @@ MAX_SENSITIVE_TARGET_CHARS = 256
 _APPROVAL_ID_RE = re.compile(r"^apr_[A-Za-z0-9_-]{8,64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _APPROVE_PATH = re.compile(r"^/v1/pending/(apr_[A-Za-z0-9_-]{8,64})/(approve|reject)$")
+_SINGLE_APPROVE_ALLOWED_KEYS = frozenset(
+    {"approved_by", "ttl_seconds", "max_uses", "arguments_sha256", "lease_option_id"}
+)
 _SENSITIVE_ARG_KEYS = frozenset(
     {
         "recipient",
@@ -282,6 +292,78 @@ class BatchDecisionResult:
 
 
 @dataclass(frozen=True)
+class LeaseOffer:
+    """Server-derived opaque bounded lease offered to the approver when a held call is lease-eligible."""
+
+    lease_option_id: str
+    path_globs: tuple[str, ...]
+    max_taint_level: str = TaintLevel.WORKSPACE.value
+    default_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS
+    max_ttl_seconds: int = MAX_LEASE_TTL_SECONDS
+    default_max_uses: int = DEFAULT_LEASE_MAX_USES
+    max_uses: int = MAX_LEASE_USES
+    note: str = "Valid at CLEAN/WORKSPACE taint only; stops automatically if EXTERNAL content enters this session."
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "lease_option_id": self.lease_option_id,
+            "path_globs": list(self.path_globs),
+            "max_taint_level": self.max_taint_level,
+            "default_ttl_seconds": self.default_ttl_seconds,
+            "max_ttl_seconds": self.max_ttl_seconds,
+            "default_max_uses": self.default_max_uses,
+            "max_uses": self.max_uses,
+            "note": self.note,
+        }
+
+
+def _derive_lease_options(
+    authorizer: Authorizer,
+    request: ToolCallRequest,
+    result: AuthorizationResult,
+) -> tuple[LeaseOffer, ...]:
+    """Derive the narrowest safe non-executable workspace-directory lease for `request`, or `()`."""
+    if result.taint_level == TaintLevel.EXTERNAL:
+        return ()
+    cap = authorizer.policy.capability_for(request.tool_name, request.mcp_server)
+    if cap is None or cap.pure or cap.url_args or cap.url_read_args or cap.shell_argv_arg is not None:
+        return ()
+    rel_paths = authorizer.resolve_lease_paths(request)
+    if not rel_paths:
+        return ()
+
+    derived: list[str] = []
+    for rel in rel_paths:
+        if "/" not in rel:
+            return ()
+        parent, filename = rel.rsplit("/", 1)
+        if not parent or parent in (".", "..") or "*" in parent or "?" in parent:
+            return ()
+        dot_idx = filename.rfind(".")
+        if dot_idx < 0 or dot_idx == len(filename) - 1:
+            return ()
+        ext = filename[dot_idx:].lower()
+        if ext not in NON_EXECUTABLE_WRITE_EXTENSIONS:
+            return ()
+        derived.append(f"{parent}/*{ext}")
+
+    unique_globs = tuple(dict.fromkeys(derived))
+    try:
+        validated = validate_strict_lease_globs(
+            unique_globs,
+            allowed_extensions=NON_EXECUTABLE_WRITE_EXTENSIONS,
+        )
+    except ValueError:
+        return ()
+    return (
+        LeaseOffer(
+            lease_option_id=f"lso_{secrets.token_hex(6)}",
+            path_globs=validated,
+        ),
+    )
+
+
+@dataclass(frozen=True)
 class PendingApproval:
     approval_id: str
     session_id: str
@@ -294,9 +376,11 @@ class PendingApproval:
     mcp_method: str | None = None
     risk_tier: str = "medium"
     tainted: bool = False
+    taint_level: str = TaintLevel.CLEAN.value
     taint_sources: tuple[str, ...] = ()
     arguments_sha256: str = ""
     sensitive_targets: tuple[str, ...] = ()
+    lease_options: tuple[LeaseOffer, ...] = ()
     display_arguments: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
@@ -313,18 +397,28 @@ class PendingApproval:
             "mcp_method": self.mcp_method,
             "risk_tier": self.risk_tier,
             "tainted": self.tainted,
+            "taint_level": self.taint_level,
             "taint_sources": list(self.taint_sources),
             "arguments_sha256": self.arguments_sha256 or hash_arguments(self.arguments),
             "sensitive_targets": list(self.sensitive_targets),
+            "lease_eligible": bool(self.lease_options),
+            "lease_options": [opt.to_json() for opt in self.lease_options],
         }
 
 
-def _validate_grant_bounds(approved_by: Any, ttl_seconds: Any, max_uses: Any) -> str:
+def _validate_grant_bounds(
+    approved_by: Any,
+    ttl_seconds: Any,
+    max_uses: Any,
+    *,
+    max_ttl_limit: int = MAX_GRANT_TTL_SECONDS,
+    max_uses_limit: int = MAX_GRANT_USES,
+) -> str:
     if not isinstance(approved_by, str) or not 0 < len(approved_by.strip()) <= 128:
         raise ValueError("'approved_by' must be a non-empty string of at most 128 characters.")
     for name, value, limit in (
-        ("ttl_seconds", ttl_seconds, MAX_GRANT_TTL_SECONDS),
-        ("max_uses", max_uses, MAX_GRANT_USES),
+        ("ttl_seconds", ttl_seconds, max_ttl_limit),
+        ("max_uses", max_uses, max_uses_limit),
     ):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= limit:
             raise ValueError(f"'{name}' must be an integer between 1 and {limit}.")
@@ -372,6 +466,7 @@ class PendingApprovals:
             if len(self._pending) >= self.max_pending:
                 oldest = min(self._pending.values(), key=lambda p: p.created_at)
                 del self._pending[oldest.approval_id]
+            lease_options = _derive_lease_options(self.authorizer, request, result)
             pending = PendingApproval(
                 approval_id=f"apr_{secrets.token_urlsafe(12)}",
                 session_id=request.session_id,
@@ -384,9 +479,11 @@ class PendingApprovals:
                 mcp_method=request.mcp_method,
                 risk_tier=result.risk_tier.value,
                 tainted=result.tainted,
+                taint_level=result.taint_level.value,
                 taint_sources=taint_entries,
                 arguments_sha256=args_sha256,
                 sensitive_targets=sensitive_targets,
+                lease_options=lease_options,
                 display_arguments=display_args,
             )
             self._pending[pending.approval_id] = pending
@@ -478,13 +575,25 @@ class PendingApprovals:
         approved_by: str,
         ttl_seconds: int = 900,
         max_uses: int = 1,
+        arguments_sha256: str | None = None,
         now: datetime | None = None,
     ) -> ApprovalGrant:
         clean_actor = _validate_grant_bounds(approved_by, ttl_seconds, max_uses)
+        if arguments_sha256 is not None and (
+            not isinstance(arguments_sha256, str) or _SHA256_HEX_RE.fullmatch(arguments_sha256) is None
+        ):
+            raise ValueError("'arguments_sha256' must be a 64-character lowercase hex digest.")
         check_time = now or utc_now()
         with self._lock:
             self._expire(check_time)
-            pending = self._pending.pop(approval_id)  # KeyError when unknown or expired
+            if approval_id not in self._pending:
+                raise KeyError(approval_id)
+            pending = self._pending[approval_id]
+            if arguments_sha256 is not None:
+                expected_sha = pending.arguments_sha256 or hash_arguments(pending.arguments)
+                if not hmac.compare_digest(expected_sha, arguments_sha256):
+                    raise BatchConflictError(f"arguments_sha256 mismatch for {approval_id}; re-fetch /v1/pending.")
+            del self._pending[approval_id]
         return self._issue_and_audit(
             pending,
             approved_by=clean_actor,
@@ -492,6 +601,67 @@ class PendingApprovals:
             max_uses=max_uses,
             check_time=check_time,
         )
+
+    def approve_lease(
+        self,
+        approval_id: str,
+        *,
+        lease_option_id: str,
+        arguments_sha256: str,
+        approved_by: str,
+        ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+        max_uses: int = DEFAULT_LEASE_MAX_USES,
+        now: datetime | None = None,
+    ) -> ApprovalGrant:
+        """Issue one server-derived bounded lease option after confirming exact hash echo and non-EXTERNAL taint."""
+        clean_actor = _validate_grant_bounds(
+            approved_by,
+            ttl_seconds,
+            max_uses,
+            max_ttl_limit=MAX_LEASE_TTL_SECONDS,
+            max_uses_limit=MAX_LEASE_USES,
+        )
+        if not isinstance(lease_option_id, str) or not lease_option_id:
+            raise ValueError("'lease_option_id' must be a non-empty string.")
+        if not isinstance(arguments_sha256, str) or _SHA256_HEX_RE.fullmatch(arguments_sha256) is None:
+            raise ValueError("'arguments_sha256' (64-char hex digest) is required when issuing a lease.")
+        check_time = now or utc_now()
+        with self._lock:
+            self._expire(check_time)
+            if approval_id not in self._pending:
+                raise KeyError(approval_id)
+            pending = self._pending[approval_id]
+            expected_sha = pending.arguments_sha256 or hash_arguments(pending.arguments)
+            if not hmac.compare_digest(expected_sha, arguments_sha256):
+                raise BatchConflictError(f"arguments_sha256 mismatch for {approval_id}; re-fetch /v1/pending.")
+            matched_offer = next(
+                (opt for opt in pending.lease_options if hmac.compare_digest(opt.lease_option_id, lease_option_id)),
+                None,
+            )
+            if matched_offer is None:
+                raise ValueError(f"Lease option '{lease_option_id}' is invalid or unavailable for {approval_id}.")
+            if self.authorizer.get_taint_level(pending.session_id) == TaintLevel.EXTERNAL:
+                raise ValueError(
+                    "Refusing scoped lease because session taint escalated to EXTERNAL; approve exact call instead."
+                )
+            validate_strict_lease_globs(
+                matched_offer.path_globs,
+                allowed_extensions=NON_EXECUTABLE_WRITE_EXTENSIONS,
+            )
+            grant = self.authorizer.issue_scoped_lease(
+                session_id=pending.session_id,
+                tool_name=pending.tool_name,
+                path_globs=matched_offer.path_globs,
+                approved_by=clean_actor,
+                mcp_server=pending.mcp_server,
+                mcp_method=pending.mcp_method,
+                ttl_seconds=ttl_seconds,
+                max_uses=max_uses,
+                max_taint_level=TaintLevel.WORKSPACE,
+                now=check_time,
+            )
+            del self._pending[approval_id]
+            return grant
 
     def reject(
         self,
@@ -885,7 +1055,43 @@ class _ApprovalHandler(DeadlineRequestHandler):
                 self.server.approvals.reject(approval_id, rejected_by=rejected_by)
                 self._send(HTTPStatus.OK, {"approval_id": approval_id, "rejected": True})
                 return
+            extra_keys = set(body.keys()) - _SINGLE_APPROVE_ALLOWED_KEYS
+            if extra_keys:
+                raise ValueError(f"Unexpected keys in approve payload: {sorted(extra_keys)}.")
             approved_by = body.get("approved_by")
+            lease_option_id = body.get("lease_option_id")
+            provided_sha = body.get("arguments_sha256")
+            if lease_option_id is not None:
+                ttl_seconds = body.get("ttl_seconds", DEFAULT_LEASE_TTL_SECONDS)
+                max_uses = body.get("max_uses", DEFAULT_LEASE_MAX_USES)
+                try:
+                    grant = self.server.approvals.approve_lease(
+                        approval_id,
+                        lease_option_id=lease_option_id,
+                        arguments_sha256=provided_sha if isinstance(provided_sha, str) else "",
+                        approved_by=approved_by if isinstance(approved_by, str) else "",
+                        ttl_seconds=ttl_seconds,
+                        max_uses=max_uses,
+                    )
+                except AuditChainError:
+                    self._send(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": "Lease was not issued because writing to the audit ledger failed."},
+                    )
+                    return
+                self._send(
+                    HTTPStatus.OK,
+                    {
+                        "approval_id": approval_id,
+                        "grant_id": grant.grant_id,
+                        "lease": True,
+                        "scope_path_globs": list(grant.scope_path_globs or ()),
+                        "max_taint_level": grant.max_taint_level.value if grant.max_taint_level else "workspace",
+                        "max_uses": grant.max_uses,
+                        "expires_at": grant.expires_at.isoformat(),
+                    },
+                )
+                return
             ttl_seconds = body.get("ttl_seconds", 900)
             max_uses = body.get("max_uses", 1)
             clean_actor = _validate_grant_bounds(approved_by, ttl_seconds, max_uses)
@@ -894,7 +1100,11 @@ class _ApprovalHandler(DeadlineRequestHandler):
                 approved_by=clean_actor,
                 ttl_seconds=ttl_seconds,
                 max_uses=max_uses,
+                arguments_sha256=provided_sha,
             )
+        except BatchConflictError as exc:
+            self._send(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
         except KeyError:
             self._send(HTTPStatus.NOT_FOUND, {"error": "Unknown or expired approval ID."})
             return
