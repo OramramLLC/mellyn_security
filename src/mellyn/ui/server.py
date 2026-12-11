@@ -392,7 +392,12 @@ class MellynUiServer(ThreadingHTTPServer):
         if not self._conn_semaphore.acquire(blocking=False):
             if isinstance(request, socket.socket):
                 with contextlib.suppress(OSError):
+                    request.settimeout(0.05)
                     request.sendall(_build_raw_503_response())
+                    request.shutdown(socket.SHUT_WR)
+                    # Drain one bounded chunk of queued request bytes (RFC 7230 §6.6) so Windows closes
+                    # with FIN rather than RST while the client is reading the 503 JSON response.
+                    request.recv(4096)
             self.shutdown_request(request)
             return
         try:

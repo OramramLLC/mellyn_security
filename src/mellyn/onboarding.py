@@ -69,6 +69,7 @@ _SERVER_KEY_ORDER: tuple[str, ...] = (
     "workspace",
     "command",
     "url",
+    "pass_env",
     "tools_sha256",
     "instructions_sha256",
 )
@@ -94,12 +95,17 @@ class OnboardingError(RuntimeError):
     """Raised fail-closed when onboarding inspection, rendering, or writing fails."""
 
 
-def build_quarantine_env(allowed_env_keys: Sequence[str] = ()) -> dict[str, str]:
+def build_quarantine_env(
+    allowed_env_keys: Sequence[str] = (),
+    *,
+    explicit_env_overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """
     Build an explicit minimal environment for quarantined onboarding inspection.
 
     Copies only minimal platform keys plus explicitly allowed variable names, rejecting empty/malformed
     names and refusing any `MELLYN_*`, retired-prefix, or code-injection environment variables.
+    Optional `explicit_env_overrides` inject caller-supplied values only for explicitly validated keys.
     """
     extra_keys: list[str] = []
     for raw_entry in allowed_env_keys:
@@ -115,8 +121,22 @@ def build_quarantine_env(allowed_env_keys: Sequence[str] = ()) -> dict[str, str]
                 raise OnboardingError(f"Refusing restricted environment variable '{key}' in --allow-env.")
             extra_keys.append(key)
 
+    validated_overrides: dict[str, str] = {}
+    if explicit_env_overrides:
+        for raw_key, raw_val in explicit_env_overrides.items():
+            if not isinstance(raw_key, str) or not _ENV_KEY_RE.fullmatch(raw_key):
+                raise OnboardingError(f"Invalid environment variable name '{raw_key}' in env override.")
+            if raw_key.upper().startswith(_SENSITIVE_ENV_PREFIXES):
+                raise OnboardingError(f"Refusing sensitive Mellyn variable '{raw_key}' in env override.")
+            if is_forbidden_env_name(raw_key):
+                raise OnboardingError(f"Refusing restricted environment variable '{raw_key}' in env override.")
+            if not isinstance(raw_val, str) or "\x00" in raw_val:
+                raise OnboardingError(f"Invalid override value for '{raw_key}'.")
+            validated_overrides[raw_key] = raw_val
+
     env = build_minimal_subprocess_env(allowed_keys=extra_keys, extra_env={"PYTHONUTF8": "1"})
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.update(validated_overrides)
     return env
 
 
@@ -154,6 +174,7 @@ class ServerLaunchSpec:
     trusted: bool | None = None
     workspace: bool = False
     allowed_env_keys: tuple[str, ...] = ()
+    explicit_env_overrides: tuple[tuple[str, str], ...] = ()
     allowed_domains: frozenset[str] | None = None
     cwd: Path | None = None
     timeout_seconds: float = DEFAULT_ONBOARDING_TIMEOUT_SECONDS
@@ -176,6 +197,7 @@ class ServerLaunchSpec:
         trusted: bool | None = None,
         workspace: bool = False,
         allowed_env_keys: Sequence[str] = (),
+        explicit_env_overrides: Sequence[tuple[str, str]] = (),
         cwd: Path | None = None,
         timeout_seconds: float = DEFAULT_ONBOARDING_TIMEOUT_SECONDS,
     ) -> ServerLaunchSpec:
@@ -188,6 +210,7 @@ class ServerLaunchSpec:
             trusted=trusted,
             workspace=workspace,
             allowed_env_keys=tuple(allowed_env_keys),
+            explicit_env_overrides=tuple(explicit_env_overrides),
             cwd=cwd,
             timeout_seconds=timeout_seconds,
             _cli_origin=True,
@@ -328,6 +351,7 @@ class _ResolvedInspectTarget:
     trusted: bool
     workspace: bool
     allowed_env_keys: tuple[str, ...]
+    explicit_env_overrides: tuple[tuple[str, str], ...]
     allowed_domains: frozenset[str] | None
     cwd: Path | None
     timeout_seconds: float
@@ -395,6 +419,7 @@ def _resolve_server_reference(ref: ServerReference) -> _ResolvedInspectTarget:
         trusted=trusted,
         workspace=workspace,
         allowed_env_keys=matched.pass_env,
+        explicit_env_overrides=(),
         allowed_domains=allowed_domains,
         cwd=ref.cwd,
         timeout_seconds=ref.timeout_seconds,
@@ -424,6 +449,7 @@ def _resolve_target(target: ServerReference | ServerLaunchSpec) -> _ResolvedInsp
         trusted=effective_trusted,
         workspace=target.workspace,
         allowed_env_keys=target.allowed_env_keys,
+        explicit_env_overrides=target.explicit_env_overrides,
         allowed_domains=target.allowed_domains,
         cwd=target.cwd,
         timeout_seconds=target.timeout_seconds,
@@ -471,18 +497,30 @@ def _run_quarantined_inspection(
         argv_ok, argv_reason = validate_argv({"argv": argv_list})
         if not argv_ok:
             raise OnboardingError(f"Server '{resolved.server_name}' command rejected: {argv_reason}")
-        pin_env = build_quarantine_env(resolved.allowed_env_keys)
+        pin_env = build_quarantine_env(
+            resolved.allowed_env_keys,
+            explicit_env_overrides=dict(resolved.explicit_env_overrides) if resolved.explicit_env_overrides else None,
+        )
         effective_cwd: Path | None = None
         if resolved.cwd is not None:
             if resolved.cwd.is_symlink() or not resolved.cwd.is_dir():
                 raise OnboardingError(f"Working directory '{resolved.cwd}' does not exist or is a symlink.")
             effective_cwd = resolved.cwd.resolve()
+        pass_env_names = tuple(
+            dict.fromkeys(
+                [
+                    *(k.strip() for raw in resolved.allowed_env_keys for k in raw.split(",") if k.strip()),
+                    *(k for k, _ in resolved.explicit_env_overrides),
+                ]
+            )
+        )
         try:
             server = StdioDownstream(
                 resolved.server_name,
                 argv_list,
                 cwd=effective_cwd,
                 env=pin_env,
+                pass_env=pass_env_names,
                 stderr=subprocess.DEVNULL,
             )
         except (OSError, ValueError) as exc:
@@ -689,6 +727,7 @@ def server_entry_to_dict(
     tool_pins: Mapping[str, str],
     instructions_sha256: str | None = None,
     workspace: bool = False,
+    pass_env: Sequence[str] = (),
 ) -> JsonObject:
     """Build a canonical `[[servers]]` dictionary for TOML rendering."""
     entry: JsonObject = {
@@ -708,6 +747,8 @@ def server_entry_to_dict(
             entry["oauth"] = oauth_to_dict(oauth)
     else:
         entry["command"] = list(command)
+        if pass_env:
+            entry["pass_env"] = list(pass_env)
     entry["tools_sha256"] = tools_sha256
     if instructions_sha256:
         entry["instructions_sha256"] = instructions_sha256
@@ -1423,3 +1464,247 @@ def describe_configured_servers(config_path: Path) -> JsonObject:
         "servers": servers_out,
         "defaults": defaults_obj,
     }
+
+
+_FLOATING_TAGS = frozenset({"latest", "next", "canary", "beta", "alpha", "rc", "dev", "nightly", "edge"})
+_NPM_EXACT_VERSION_RE = re.compile(r"^v?[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.+-]+)?$")
+_PY_EXACT_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_.,-]+\])?==[0-9][A-Za-z0-9._-]*$")
+
+_NPX_VALUE_FLAGS = frozenset({"-p", "--package", "-c", "--call", "--shell", "--userconfig"})
+_UVX_VALUE_FLAGS = frozenset(
+    {
+        "--from",
+        "-p",
+        "--python",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "-r",
+        "--index-url",
+        "-i",
+        "--extra-index-url",
+        "--find-links",
+        "-f",
+        "--index",
+        "--default-index",
+        "-C",
+        "--directory",
+    }
+)
+_DOCKER_VALUE_FLAGS = frozenset(
+    {
+        "-e",
+        "--env",
+        "--env-file",
+        "-v",
+        "--volume",
+        "--mount",
+        "-p",
+        "--publish",
+        "--name",
+        "--network",
+        "--net",
+        "-w",
+        "--workdir",
+        "-u",
+        "--user",
+        "--entrypoint",
+        "--platform",
+        "-l",
+        "--label",
+        "-m",
+        "--memory",
+        "--cpus",
+        "--pid",
+        "--ipc",
+        "--cap-add",
+        "--cap-drop",
+        "--security-opt",
+        "--add-host",
+        "--dns",
+        "-h",
+        "--hostname",
+        "--restart",
+        "--pull",
+        "--log-driver",
+        "--log-opt",
+        "--ulimit",
+        "--cidfile",
+    }
+)
+
+
+def _exe_basename(token: str) -> str:
+    name = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _is_local_package_path(pkg: str) -> bool:
+    if pkg.startswith(("./", "../", ".\\", "..\\", "/", "\\")):
+        return True
+    if len(pkg) >= 2 and pkg[1] == ":" and pkg[0].isalpha():
+        return True
+    lower = pkg.lower()
+    return lower.endswith((".js", ".mjs", ".cjs", ".ts"))
+
+
+def _has_exact_npm_pin(pkg: str) -> bool:
+    if pkg.startswith("@"):
+        if "/" not in pkg:
+            return False
+        _, _, rest = pkg.partition("/")
+        if "@" not in rest:
+            return False
+        spec = rest.partition("@")[2]
+    else:
+        if "@" not in pkg:
+            return False
+        spec = pkg.partition("@")[2]
+    if spec.lower() in _FLOATING_TAGS:
+        return False
+    return _NPM_EXACT_VERSION_RE.fullmatch(spec) is not None
+
+
+def _extract_npx_packages(args: Sequence[str]) -> list[str]:
+    packages: list[str] = []
+    positional: str | None = None
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            if idx + 1 < len(args) and positional is None:
+                positional = args[idx + 1]
+            break
+        if tok in _NPX_VALUE_FLAGS:
+            if tok in ("-p", "--package") and idx + 1 < len(args):
+                packages.append(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--package="):
+            packages.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        positional = tok
+        break
+    if not packages and positional is not None:
+        packages.append(positional)
+    return packages
+
+
+def _extract_uvx_package(args: Sequence[str]) -> str | None:
+    from_pkg: str | None = None
+    positional: str | None = None
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            if idx + 1 < len(args) and positional is None:
+                positional = args[idx + 1]
+            break
+        if tok in _UVX_VALUE_FLAGS:
+            if tok == "--from" and idx + 1 < len(args):
+                from_pkg = args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--from="):
+            from_pkg = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        if tok.startswith("-") and "=" in tok:
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        positional = tok
+        break
+    return from_pkg or positional
+
+
+def _extract_docker_run_image(args: Sequence[str]) -> str | None:
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-"):
+        tok = args[idx]
+        if tok in ("-H", "--host", "--context", "--config", "-l", "--log-level"):
+            idx += 2
+        else:
+            idx += 1
+    if idx >= len(args) or args[idx] != "run":
+        return None
+    idx += 1
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            return args[idx + 1] if idx + 1 < len(args) else None
+        if tok in _DOCKER_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-") and "=" in tok:
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok
+    return None
+
+
+def detect_floating_package_warnings(command: Sequence[str], *, server_name: str) -> tuple[str, ...]:
+    """
+    Detect unversioned or floating-tag package runner invocations (`npx`, `uvx`, `pipx`, `docker run`).
+
+    AgBOM tool pins catch changes to tool schemas, not upstream code changes between runner executions.
+    """
+    if not command:
+        return ()
+    exe = _exe_basename(command[0])
+    rest = list(command[1:])
+    warnings: list[str] = []
+
+    if exe in ("npx", "pnpx", "bunx"):
+        for pkg in _extract_npx_packages(rest):
+            if not pkg or _is_local_package_path(pkg):
+                continue
+            if not _has_exact_npm_pin(pkg):
+                base = (
+                    pkg
+                    if pkg.startswith("@") and "/" in pkg and "@" not in pkg.partition("/")[2]
+                    else pkg.rsplit("@", 1)[0]
+                )
+                if not base:
+                    base = pkg
+                warnings.append(
+                    f"Server '{server_name}' runs floating npm package '{pkg}' via {exe}; "
+                    "AgBOM pins catch tool-list changes, not code changes between runs "
+                    f"(pin an exact version such as '{base}@<version>')."
+                )
+    elif exe in ("uvx", "pipx") or (exe == "uv" and len(rest) >= 2 and rest[0] == "tool" and rest[1] == "run"):
+        sub_args = rest[2:] if exe == "uv" else rest
+        uvx_pkg = _extract_uvx_package(sub_args)
+        if uvx_pkg and not _is_local_package_path(uvx_pkg) and _PY_EXACT_PIN_RE.fullmatch(uvx_pkg) is None:
+            py_base = uvx_pkg.split("=")[0].split(">")[0].split("<")[0].split("~")[0]
+            warnings.append(
+                f"Server '{server_name}' runs floating Python package '{uvx_pkg}' via {exe}; "
+                "AgBOM pins catch tool-list changes, not code changes between runs "
+                f"(pin an exact version with '==' such as '{py_base}==<version>')."
+            )
+    elif exe == "docker":
+        image = _extract_docker_run_image(rest)
+        if image and "@sha256:" not in image:
+            last_seg = image.rsplit("/", 1)[-1]
+            has_tag = ":" in last_seg
+            tag = last_seg.rsplit(":", 1)[1].lower() if has_tag else ""
+            if not has_tag or tag in _FLOATING_TAGS:
+                warnings.append(
+                    f"Server '{server_name}' runs floating container image '{image}' via docker; "
+                    "AgBOM pins catch tool-list changes, not image layer updates between runs "
+                    "(pin an immutable tag or '@sha256:<digest>')."
+                )
+
+    return tuple(dict.fromkeys(warnings))
