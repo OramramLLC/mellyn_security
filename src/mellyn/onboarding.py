@@ -1336,3 +1336,89 @@ def apply_proposal(
     except OSError as exc:
         raise OnboardingError(f"Could not write '{target_path}': {exc}") from exc
     return target_path
+
+
+def build_cli_stdio_launch_spec(
+    server_name: str,
+    command: Sequence[str],
+    *,
+    timeout_seconds: float = DEFAULT_ONBOARDING_TIMEOUT_SECONDS,
+) -> ServerLaunchSpec:
+    """Validate CLI `--inspect NAME -- <argv...>` inputs and construct a `ServerLaunchSpec`."""
+    if not isinstance(server_name, str) or not SERVER_NAME.fullmatch(server_name):
+        raise OnboardingError(f"Server name '{server_name}' must use lowercase letters, digits, and single hyphens.")
+    argv_list = list(command)
+    ok, reason = validate_argv({"argv": argv_list})
+    if not ok:
+        raise OnboardingError(f"Command rejected for --inspect '{server_name}': {reason}")
+    return ServerLaunchSpec.from_cli_stdio(
+        server_name=server_name,
+        command=tuple(argv_list),
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def has_configured_server(config_path: Path, server_name: str) -> bool:
+    """Return True if `server_name` is defined in `config_path`'s `[[servers]]`, raising `OnboardingError` on error."""
+    try:
+        if is_link_or_junction(config_path) or is_link_or_junction(config_path.parent):
+            raise OnboardingError(f"Refusing symlink or junction config path '{config_path}'.")
+        cfg = load_unified_config(config_path)
+    except (PolicyLoadError, OSError, ValueError) as exc:
+        raise OnboardingError(f"Cannot load unified config '{config_path}': {exc}") from exc
+    return any(spec.name == server_name for spec in cfg.gateway.servers)
+
+
+def normalize_egress_domain_for_onboarding(domain: str) -> str:
+    """Validate and normalize one outbound domain via `validate_egress_domain`."""
+    return validate_egress_domain(domain)
+
+
+def describe_configured_servers(config_path: Path) -> JsonObject:
+    """
+    Summarize configured servers and pins from `config_path` for `mellyn ui` without exposing `env`, `oauth` secrets,
+    `command` argv, or host filesystem paths.
+    """
+    try:
+        if is_link_or_junction(config_path) or is_link_or_junction(config_path.parent):
+            raise OnboardingError(f"Refusing symlink or junction config path '{config_path}'.")
+        if not config_path.is_file():
+            raise OnboardingError(f"Config path does not exist: '{config_path}'.")
+        cfg = load_unified_config(config_path)
+    except (PolicyLoadError, OSError, ValueError) as exc:
+        raise OnboardingError(f"Cannot load unified config '{config_path}': {exc}") from exc
+
+    servers_out: list[JsonValue] = []
+    for spec in cfg.gateway.servers:
+        pins_map = cfg.policy.pinned_per_tool_hashes.get(spec.name, {})
+        pins_json: JsonObject = {str(k): str(v) for k, v in sorted(pins_map.items())}
+        tools_sha = cfg.policy.pinned_tool_hashes.get(spec.name)
+        instr_sha = cfg.policy.pinned_instructions_hashes.get(spec.name) or spec.instructions_sha256
+        servers_out.append(
+            {
+                "name": spec.name,
+                "transport": spec.transport,
+                "preset": cfg.policy.server_presets.get(spec.name),
+                "trusted": spec.name in cfg.policy.trusted_mcp_servers,
+                "workspace": spec.name in cfg.policy.workspace_mcp_servers,
+                "source": "config",
+                "ephemeral": False,
+                "has_tools_pin": bool(tools_sha or pins_json),
+                "tools_sha256": tools_sha,
+                "instructions_sha256": instr_sha,
+                "tool_pins": pins_json,
+                "pinned_tool_count": len(pins_json),
+            }
+        )
+
+    defaults_obj: JsonObject = {
+        "allowed_egress_domains": [str(d) for d in sorted(cfg.policy.allowed_egress_domains)],
+        "unpinned_tool_policy": cfg.policy.unpinned_tool_policy,
+        "workspace_mcp_servers": [str(s) for s in sorted(cfg.policy.workspace_mcp_servers)],
+    }
+    return {
+        "config_configured": True,
+        "config_name": config_path.name,
+        "servers": servers_out,
+        "defaults": defaults_obj,
+    }

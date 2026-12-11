@@ -6,6 +6,26 @@
   var authErrorPanelEl = document.getElementById("auth-error-panel");
   var authErrorMsgEl = document.getElementById("auth-error-message");
   var refreshBtnEl = document.getElementById("refresh-btn");
+  var tabAuditEl = document.getElementById("tab-audit");
+  var tabOnboardingEl = document.getElementById("tab-onboarding");
+  var auditViewEl = document.getElementById("audit-view");
+  var viewOnboardingEl = document.getElementById("onboarding-view");
+  var activeTab = "audit";
+
+  function switchTab(name) {
+    activeTab = name;
+    if (name === "onboarding") {
+      tabAuditEl.classList.remove("active");
+      tabOnboardingEl.classList.add("active");
+      auditViewEl.classList.add("hidden");
+      viewOnboardingEl.classList.remove("hidden");
+    } else {
+      tabOnboardingEl.classList.remove("active");
+      tabAuditEl.classList.add("active");
+      viewOnboardingEl.classList.add("hidden");
+      auditViewEl.classList.remove("hidden");
+    }
+  }
 
   function setAuthState(authenticated, message) {
     if (authenticated) {
@@ -88,16 +108,26 @@
     });
   }
 
-  var explorer = window.MellynAuditExplorer.create(apiClient);
+  var auditExplorer = window.MellynAuditExplorer.create(apiClient);
+  var guidedOnboarding = window.MellynOnboarding.create(apiClient);
+
+  tabAuditEl.addEventListener("click", function () {
+    switchTab("audit");
+  });
+  tabOnboardingEl.addEventListener("click", function () {
+    switchTab("onboarding");
+  });
+
   refreshBtnEl.addEventListener("click", function () {
-    explorer.refreshLedgers().catch(function (err) {
+    var req = activeTab === "onboarding" ? guidedOnboarding.refreshServers() : auditExplorer.refreshLedgers();
+    req.catch(function (err) {
       setAuthState(false, err.message);
     });
   });
 
   authenticateSession()
     .then(function () {
-      return explorer.refreshLedgers();
+      return Promise.all([auditExplorer.refreshLedgers(), guidedOnboarding.refreshServers()]);
     })
     .catch(function () {
       setAuthState(

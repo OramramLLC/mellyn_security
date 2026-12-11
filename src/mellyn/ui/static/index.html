@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mellyn Security — Audit &amp; Incident Explorer</title>
+  <title>Mellyn Audit &amp; Onboarding Console</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -11,10 +11,14 @@
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">M</span>
       <div class="brand-text">
-        <h1>Mellyn Audit &amp; Incident Explorer</h1>
-        <p class="subtitle">Loopback-only forensic ledger verifier and live session timeline</p>
+        <h1>Mellyn Audit &amp; Onboarding Console</h1>
+        <p class="subtitle">Loopback-only forensic ledger explorer and read-only AgBOM onboarding</p>
       </div>
     </div>
+    <nav class="tab-nav" aria-label="Console views">
+      <button id="tab-audit" type="button" class="tab-btn active">Audit Explorer</button>
+      <button id="tab-onboarding" type="button" class="tab-btn">Guided Onboarding</button>
+    </nav>
     <div class="topbar-status">
       <span id="auth-pill" class="pill pill-muted">Connecting...</span>
       <span id="hmac-pill" class="pill pill-muted hidden">HMAC</span>
@@ -22,7 +26,14 @@
     </div>
   </header>
 
-  <div class="workspace">
+  <section id="auth-error-panel" class="alert alert-danger global-alert hidden" role="alert">
+    <h2>Session Authentication Required</h2>
+    <p id="auth-error-message">
+      Open the exact URL printed in your terminal (including the one-time <code>#code=...</code> fragment) to authenticate this browser session.
+    </p>
+  </section>
+
+  <div id="audit-view" class="workspace">
     <aside class="sidebar">
       <div class="panel-header">
         <h2>Audit Ledgers</h2>
@@ -34,12 +45,6 @@
     </aside>
 
     <main class="main-pane">
-      <section id="auth-error-panel" class="alert alert-danger hidden" role="alert">
-        <h2>Session Authentication Required</h2>
-        <p id="auth-error-message">
-          Open the exact URL printed in your terminal (including the one-time <code>#code=...</code> fragment) to authenticate this browser session.
-        </p>
-      </section>
 
       <section id="verification-banner" class="banner banner-neutral">
         <div class="banner-head">
@@ -149,6 +154,132 @@
     </main>
   </div>
 
+  <div id="onboarding-view" class="workspace hidden">
+    <aside class="sidebar">
+      <div class="panel-header">
+        <h2>Configured Servers</h2>
+      </div>
+      <div id="onb-server-list" class="ledger-list" role="listbox" aria-label="Configured MCP servers"></div>
+      <div id="onb-server-empty" class="empty-hint hidden">
+        No configured servers found. Start with <code>mellyn ui --config mellyn.toml</code> or <code>--inspect NAME -- &lt;argv&gt;</code>.
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <section class="banner banner-neutral">
+        <div class="banner-head">
+          <div>
+            <span id="onb-header-title" class="banner-title">Guided Onboarding &amp; AgBOM Diff</span>
+            <p id="onb-header-detail" class="banner-detail">Select a configured or session-inspected MCP server to inspect capabilities, review security warnings, and generate a read-only CLI diff preview.</p>
+          </div>
+          <div class="actions">
+            <button id="onb-inspect-btn" type="button" class="btn btn-active" disabled>Inspect Server</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="onb-status-alert" class="alert hidden" role="status"></section>
+
+      <section id="onb-warnings-panel" class="callout hidden" role="alert">
+        <div class="callout-header">
+          <h2>SECURITY WARNING: Suspicious Tool or Instruction Signals Detected</h2>
+        </div>
+        <p class="warning-note">
+          Because security warnings were triggered, "Approve Safe Tools" is locked off and every tool defaults to DENIED. Inspect the definitions below before granting any access.
+        </p>
+        <div id="onb-warnings-list" class="aad-list"></div>
+      </section>
+
+      <section class="toolbar" aria-label="Onboarding policy options">
+        <div class="filters onb-options-grid">
+          <label class="filter-field">
+            <span>Target Format</span>
+            <select id="onb-target-format">
+              <option value="gateway">Gateway v2 (mellyn.toml)</option>
+              <option value="airlock">Standalone Airlock TOML</option>
+            </select>
+          </label>
+          <label class="filter-field">
+            <span>unpinned_tool_policy</span>
+            <select id="onb-unpinned-policy">
+              <option value="filter">filter (strip unpinned tools)</option>
+              <option value="deny">deny (block unpinned calls)</option>
+              <option value="aad_fire">aad_fire (Airlock hard kill)</option>
+            </select>
+          </label>
+          <label class="filter-field filter-search">
+            <span>allowed_egress_domains (comma-separated)</span>
+            <input id="onb-egress-domains" type="text" placeholder="api.github.com, api.openai.com">
+          </label>
+          <label id="onb-ws-roots-wrap" class="filter-field filter-search hidden">
+            <span>workspace_roots (comma-separated)</span>
+            <input id="onb-workspace-roots" type="text" placeholder="/workspace">
+          </label>
+          <label class="filter-check">
+            <input id="onb-approve-safe" type="checkbox">
+            <span>Approve Safe Tools</span>
+          </label>
+          <label id="onb-ws-server-wrap" class="filter-check">
+            <input id="onb-workspace-server" type="checkbox">
+            <span>workspace_mcp_server</span>
+          </label>
+          <label class="filter-check">
+            <input id="onb-pin-instructions" type="checkbox" checked>
+            <span>Pin initialize instructions</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="table-panel">
+        <div class="table-wrap">
+          <table class="timeline-table">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Tool</th>
+                <th>Inferred Kind</th>
+                <th>Risk Tier</th>
+                <th>Choice</th>
+                <th>confined_arg_names</th>
+                <th>path_arg_names</th>
+                <th>url_arg_names</th>
+                <th>Pin</th>
+              </tr>
+            </thead>
+            <tbody id="onb-diff-body"></tbody>
+          </table>
+        </div>
+        <div id="onb-diff-empty" class="empty-hint">
+          Run <strong>Inspect Server</strong> to view capability diffs and argument confinement hints.
+        </div>
+      </section>
+
+      <section id="onb-preview-panel" class="preview-stack hidden">
+        <div class="preview-card">
+          <div class="preview-card-head">
+            <h3>Apply in Terminal (Read-Only UI)</h3>
+            <button id="onb-copy-cmd-btn" type="button" class="btn btn-secondary">Copy Command</button>
+          </div>
+          <pre id="onb-cli-command" class="code-block"></pre>
+        </div>
+
+        <div class="preview-card">
+          <div class="preview-card-head">
+            <h3>Unified Config Diff</h3>
+          </div>
+          <div id="onb-diff-preview" class="diff-view"></div>
+        </div>
+
+        <div class="preview-card">
+          <div class="preview-card-head">
+            <h3>Candidate Configuration TOML</h3>
+          </div>
+          <pre id="onb-toml-preview" class="code-block"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
   <aside id="inspector-drawer" class="drawer hidden" aria-label="Entry inspector" aria-hidden="true">
     <div class="drawer-header">
       <div>
@@ -161,6 +292,7 @@
   </aside>
 
   <script src="/audit.js"></script>
+  <script src="/onboarding.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

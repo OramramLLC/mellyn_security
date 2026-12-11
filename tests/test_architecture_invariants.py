@@ -96,6 +96,7 @@ JSON_WIRE_MODULES = frozenset(
         "mellyn/safe_http.py",
         "mellyn/stdio_downstream.py",
         "mellyn/ui/audit_api.py",
+        "mellyn/ui/onboarding_api.py",
         "mellyn/ui/server.py",
     }
 )
@@ -646,6 +647,7 @@ class TestArchitectureInvariants(unittest.TestCase):
                 "mellyn.transport.framing",
                 "mellyn.ui",
                 "mellyn.ui.audit_api",
+                "mellyn.ui.onboarding_api",
                 "mellyn.ui.server",
             ]
         )
