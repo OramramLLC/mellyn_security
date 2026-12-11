@@ -18,10 +18,13 @@
     <nav class="tab-nav" aria-label="Console views">
       <button id="tab-audit" type="button" class="tab-btn active">Audit Explorer</button>
       <button id="tab-onboarding" type="button" class="tab-btn">Guided Onboarding</button>
+      <button id="tab-approvals" type="button" class="tab-btn hidden">Approvals</button>
     </nav>
     <div class="topbar-status">
       <span id="auth-pill" class="pill pill-muted">Connecting...</span>
+      <span id="session-ttl-pill" class="pill pill-muted hidden"></span>
       <span id="hmac-pill" class="pill pill-muted hidden">HMAC</span>
+      <button id="logout-btn" type="button" class="btn btn-secondary hidden">Sign Out</button>
       <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
     </div>
   </header>
@@ -280,6 +283,108 @@
     </main>
   </div>
 
+  <div id="approvals-view" class="workspace hidden">
+    <aside class="sidebar">
+      <div class="panel-header">
+        <h2>Pending Calls</h2>
+      </div>
+      <div class="apr-sidebar-controls">
+        <span id="apr-rate-pill" class="pill pill-muted">Quota: -</span>
+        <label class="filter-check">
+          <input id="apr-auto-poll" type="checkbox" checked>
+          <span>Auto-refresh (3s)</span>
+        </label>
+      </div>
+      <div id="apr-pending-list" class="ledger-list" role="listbox" aria-label="Pending approval calls"></div>
+      <div id="apr-pending-empty" class="empty-hint hidden">
+        No pending approval calls right now.
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <section id="apr-status-alert" class="alert hidden" role="status"></section>
+
+      <section class="banner banner-neutral">
+        <div class="banner-head">
+          <div>
+            <span id="apr-detail-title" class="banner-title">No pending call selected</span>
+            <p id="apr-detail-subtitle" class="banner-detail">Pending tool calls from Mellyn's approval server appear on the left when held.</p>
+          </div>
+          <div id="apr-detail-badges" class="badge-row"></div>
+        </div>
+      </section>
+
+      <div id="apr-detail-empty" class="empty-hint">
+        Select a held tool call on the left to inspect provenance and confirm its digest prefix.
+      </div>
+
+      <section id="apr-detail-body" class="preview-stack hidden">
+        <div class="preview-card">
+          <div class="preview-card-head">
+            <h3>Call Provenance &amp; Arguments</h3>
+          </div>
+          <div id="apr-provenance" class="apr-provenance"></div>
+          <pre id="apr-args-pre" class="code-block"></pre>
+        </div>
+
+        <div class="preview-card challenge-box">
+          <div class="preview-card-head">
+            <h3>Number-Matched Confirmation</h3>
+          </div>
+          <p class="warning-note">
+            Confirm by typing at least the first 6 hexadecimal characters of <code>arguments_sha256</code>:
+            <strong id="apr-hash-challenge" class="challenge-code"></strong>
+          </p>
+          <p class="muted mono apr-full-hash">Full SHA-256: <span id="apr-hash-full"></span></p>
+          <div class="apr-form-row">
+            <label class="filter-field">
+              <span>Confirm hex prefix</span>
+              <input id="apr-confirm-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="6+ hex chars">
+            </label>
+            <label class="filter-field">
+              <span>Approver actor</span>
+              <input id="apr-actor-input" type="text" maxlength="128" autocomplete="off" placeholder="mellyn-ui">
+            </label>
+          </div>
+          <div class="apr-actions">
+            <button id="apr-approve-btn" type="button" class="btn btn-approve" disabled>Approve Once</button>
+            <button id="apr-reject-btn" type="button" class="btn btn-danger" disabled>Reject Call</button>
+          </div>
+        </div>
+
+        <div id="apr-external-lease-note" class="alert alert-warn hidden" role="status">
+          Scoped leases are disabled while session taint is <strong>EXTERNAL</strong>. Confirm exact-call Approve Once or Reject instead.
+        </div>
+
+        <div id="apr-lease-panel" class="preview-card lease-box hidden">
+          <div class="preview-card-head">
+            <h3>Server-Derived Scoped Lease (WORKSPACE Taint Only)</h3>
+          </div>
+          <p class="warning-note">
+            Valid at CLEAN/WORKSPACE taint only; stops automatically if EXTERNAL content enters this session.
+          </p>
+          <div class="apr-form-row">
+            <label class="filter-field filter-search">
+              <span>Lease scope</span>
+              <select id="apr-lease-select"></select>
+            </label>
+            <label class="filter-field">
+              <span>Max uses (1..25)</span>
+              <input id="apr-lease-uses" type="number" min="1" max="25" value="10">
+            </label>
+            <label class="filter-field">
+              <span>TTL seconds (1..3600)</span>
+              <input id="apr-lease-ttl" type="number" min="1" max="3600" value="600">
+            </label>
+          </div>
+          <div class="apr-actions">
+            <button id="apr-lease-btn" type="button" class="btn btn-active" disabled>Grant Scoped Lease</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
   <aside id="inspector-drawer" class="drawer hidden" aria-label="Entry inspector" aria-hidden="true">
     <div class="drawer-header">
       <div>
@@ -293,6 +398,7 @@
 
   <script src="/audit.js"></script>
   <script src="/onboarding.js"></script>
+  <script src="/approvals.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

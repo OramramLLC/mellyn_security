@@ -469,6 +469,12 @@
         stopLiveTail();
       });
 
+      es.addEventListener("session_expired", function (msg) {
+        var detail = JSON.parse(msg.data);
+        showTailAlert("danger", String(detail.reason || "UI session expired; re-open URL to continue."));
+        stopLiveTail();
+      });
+
       es.addEventListener("error", function () {
         if (state.liveTailActive) {
           showTailAlert("warn", "Live tail stream disconnected.");

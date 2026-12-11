@@ -2,27 +2,68 @@
   "use strict";
 
   var csrfToken = null;
+  var sessionExpiresAtMs = null;
+  var ttlTimerId = null;
+  var approvalsEnabled = false;
+
   var authPillEl = document.getElementById("auth-pill");
+  var sessionTtlPillEl = document.getElementById("session-ttl-pill");
+  var logoutBtnEl = document.getElementById("logout-btn");
   var authErrorPanelEl = document.getElementById("auth-error-panel");
   var authErrorMsgEl = document.getElementById("auth-error-message");
   var refreshBtnEl = document.getElementById("refresh-btn");
   var tabAuditEl = document.getElementById("tab-audit");
   var tabOnboardingEl = document.getElementById("tab-onboarding");
+  var tabApprovalsEl = document.getElementById("tab-approvals");
   var auditViewEl = document.getElementById("audit-view");
   var viewOnboardingEl = document.getElementById("onboarding-view");
+  var approvalsViewEl = document.getElementById("approvals-view");
   var activeTab = "audit";
 
+  function stopTtlTimer() {
+    if (ttlTimerId !== null) {
+      window.clearInterval(ttlTimerId);
+      ttlTimerId = null;
+    }
+  }
+
+  function updateTtlPill() {
+    if (sessionExpiresAtMs === null) {
+      sessionTtlPillEl.classList.add("hidden");
+      sessionTtlPillEl.textContent = "";
+      return;
+    }
+    var remainingSec = Math.max(0, Math.floor((sessionExpiresAtMs - Date.now()) / 1000));
+    if (remainingSec <= 0) {
+      handleSessionExpiry("UI session expired. Restart or reopen the loopback URL with #code=... to start a fresh session.");
+      return;
+    }
+    var mins = Math.ceil(remainingSec / 60);
+    sessionTtlPillEl.textContent = remainingSec < 90 ? "Expires in " + String(remainingSec) + "s" : "Expires in " + String(mins) + "m";
+    sessionTtlPillEl.className = remainingSec <= 120 ? "pill pill-warn" : "pill pill-muted";
+  }
+
   function switchTab(name) {
+    if (name === "approvals" && !approvalsEnabled) {
+      name = "audit";
+    }
     activeTab = name;
+    tabAuditEl.classList.remove("active");
+    tabOnboardingEl.classList.remove("active");
+    tabApprovalsEl.classList.remove("active");
+    auditViewEl.classList.add("hidden");
+    viewOnboardingEl.classList.add("hidden");
+    approvalsViewEl.classList.add("hidden");
+
     if (name === "onboarding") {
-      tabAuditEl.classList.remove("active");
       tabOnboardingEl.classList.add("active");
-      auditViewEl.classList.add("hidden");
       viewOnboardingEl.classList.remove("hidden");
+    } else if (name === "approvals") {
+      tabApprovalsEl.classList.add("active");
+      approvalsViewEl.classList.remove("hidden");
+      approvalsConsole.refreshPending();
     } else {
-      tabOnboardingEl.classList.remove("active");
       tabAuditEl.classList.add("active");
-      viewOnboardingEl.classList.add("hidden");
       auditViewEl.classList.remove("hidden");
     }
   }
@@ -32,14 +73,29 @@
       authPillEl.textContent = "Session Authenticated";
       authPillEl.className = "pill pill-ok";
       authErrorPanelEl.classList.add("hidden");
+      logoutBtnEl.classList.remove("hidden");
+      updateTtlPill();
     } else {
+      csrfToken = null;
+      sessionExpiresAtMs = null;
+      stopTtlTimer();
       authPillEl.textContent = "Unauthenticated";
       authPillEl.className = "pill pill-danger";
+      sessionTtlPillEl.classList.add("hidden");
+      logoutBtnEl.classList.add("hidden");
       if (message) {
         authErrorMsgEl.textContent = message;
       }
       authErrorPanelEl.classList.remove("hidden");
     }
+  }
+
+  function handleSessionExpiry(message) {
+    approvalsConsole.setEnabled(false);
+    setAuthState(
+      false,
+      message || "Session expired or signed out. Open the loopback URL with #code=... to authenticate a new session."
+    );
   }
 
   function extractBootstrapCodeFromHash() {
@@ -73,6 +129,9 @@
     }
     return fetch(url, opts).then(function (resp) {
       return resp.json().then(function (data) {
+        if (resp.status === 401 && url !== "/api/v1/session") {
+          handleSessionExpiry(data.error);
+        }
         if (!resp.ok) {
           var err = new Error(data.error || ("HTTP " + String(resp.status)));
           err.status = resp.status;
@@ -92,24 +151,35 @@
     },
   };
 
+  function applySessionMetadata(data) {
+    csrfToken = data.csrf_token || null;
+    if (typeof data.ttl_seconds === "number" && data.ttl_seconds > 0) {
+      sessionExpiresAtMs = Date.now() + data.ttl_seconds * 1000;
+      stopTtlTimer();
+      ttlTimerId = window.setInterval(updateTtlPill, 15000);
+    }
+    approvalsEnabled = Boolean(data.capabilities && data.capabilities.approvals);
+    if (approvalsEnabled) {
+      tabApprovalsEl.classList.remove("hidden");
+    } else {
+      tabApprovalsEl.classList.add("hidden");
+    }
+    approvalsConsole.setEnabled(approvalsEnabled);
+    setAuthState(true);
+    return data;
+  }
+
   function authenticateSession() {
     var code = extractBootstrapCodeFromHash();
     if (code) {
-      return apiClient.post("/api/v1/session", { code: code }).then(function (data) {
-        csrfToken = data.csrf_token || null;
-        setAuthState(true);
-        return data;
-      });
+      return apiClient.post("/api/v1/session", { code: code }).then(applySessionMetadata);
     }
-    return apiClient.get("/api/v1/session").then(function (data) {
-      csrfToken = data.csrf_token || null;
-      setAuthState(true);
-      return data;
-    });
+    return apiClient.get("/api/v1/session").then(applySessionMetadata);
   }
 
   var auditExplorer = window.MellynAuditExplorer.create(apiClient);
   var guidedOnboarding = window.MellynOnboarding.create(apiClient);
+  var approvalsConsole = window.MellynApprovals.create(apiClient, handleSessionExpiry);
 
   tabAuditEl.addEventListener("click", function () {
     switchTab("audit");
@@ -117,21 +187,47 @@
   tabOnboardingEl.addEventListener("click", function () {
     switchTab("onboarding");
   });
+  tabApprovalsEl.addEventListener("click", function () {
+    switchTab("approvals");
+  });
+
+  logoutBtnEl.addEventListener("click", function () {
+    apiClient
+      .post("/api/v1/session/logout", {})
+      .then(function () {
+        handleSessionExpiry("Signed out. Open a fresh `mellyn ui` URL with #code=... to authenticate again.");
+      })
+      .catch(function (err) {
+        handleSessionExpiry(err.message);
+      });
+  });
 
   refreshBtnEl.addEventListener("click", function () {
-    var req = activeTab === "onboarding" ? guidedOnboarding.refreshServers() : auditExplorer.refreshLedgers();
+    var req =
+      activeTab === "onboarding"
+        ? guidedOnboarding.refreshServers()
+        : activeTab === "approvals"
+          ? approvalsConsole.refreshPending()
+          : auditExplorer.refreshLedgers();
     req.catch(function (err) {
-      setAuthState(false, err.message);
+      if (err && err.status === 401) {
+        handleSessionExpiry(err.message);
+      } else {
+        setAuthState(false, err.message);
+      }
     });
   });
 
   authenticateSession()
     .then(function () {
-      return Promise.all([auditExplorer.refreshLedgers(), guidedOnboarding.refreshServers()]);
+      var tasks = [auditExplorer.refreshLedgers(), guidedOnboarding.refreshServers()];
+      if (approvalsEnabled) {
+        tasks.push(approvalsConsole.refreshPending());
+      }
+      return Promise.all(tasks);
     })
     .catch(function () {
-      setAuthState(
-        false,
+      handleSessionExpiry(
         "No valid UI session. Open the exact loopback URL printed by `mellyn ui` (with #code=...) to authenticate."
       );
     });
