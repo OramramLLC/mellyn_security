@@ -1,4 +1,4 @@
-"""Tests for Pass 1B: `mellyn ui` bounded session expiry and opt-in number-matched Approvals tab."""
+"""Tests for Pass 1B: `mellyn ui` bounded session expiry and opt-in read-the-call Approvals tab."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from mellyn.state_store import SqliteStateStore
 from mellyn.ui.approvals_api import (
     ApprovalsApiService,
     ApprovalsUiConfigError,
+    confirm_challenge,
     load_approver_key_from_options,
     validate_loopback_approval_url,
 )
@@ -36,6 +37,11 @@ from mellyn.ui.audit_api import LedgerRegistry
 from mellyn.ui.server import LOOPBACK_HOST, MellynUiServer
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _confirm(item: dict[str, Any]) -> dict[str, Any]:
+    """Approve body a careful operator would send: the displayed digest plus the typed read-the-call text."""
+    return {"arguments_sha256": str(item["arguments_sha256"]), "confirm_text": confirm_challenge(item)[1]}
 
 
 class _FakeClock:
@@ -174,7 +180,7 @@ class TestUiSessionExpiry(unittest.TestCase):
             cookie=cookie,
             csrf=csrf,
             origin=origin,
-            body={"confirm_sha256_prefix": "abcdef"},
+            body={"arguments_sha256": "a" * 64, "confirm_text": "write_file"},
         )
         self.assertEqual(st_apr_post, 404)
 
@@ -189,6 +195,61 @@ class TestUiSessionExpiry(unittest.TestCase):
         st_exp, hdrs_exp, _ = _http_request(port, "GET", "/api/v1/ledgers", cookie=cookie)
         self.assertEqual(st_exp, 401)
         self.assertIn("Max-Age=0", hdrs_exp.get("set-cookie", ""))
+
+    def test_fresh_sign_in_link_is_reissued_only_after_every_session_ends(self) -> None:
+        clock = _FakeClock()
+        announced: list[str] = []
+        srv = MellynUiServer(
+            registry=LedgerRegistry(audit_dirs=(self.audit_dir,)),
+            port=0,
+            session_ttl_seconds=60.0,
+            clock=clock.monotonic,
+            wall_clock=clock.time,
+            on_sign_in_reissued=announced.append,
+        )
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self._servers.append(srv)
+        port = srv.actual_port
+        origin = f"http://127.0.0.1:{port}"
+
+        def _sign_in(code: str) -> tuple[int, str, str]:
+            st, hdrs, boot = _http_request(port, "POST", "/api/v1/session", origin=origin, body={"code": code})
+            return st, hdrs.get("set-cookie", "").split(";", 1)[0], str(boot.get("csrf_token", ""))
+
+        first_code = srv.sessions.bootstrap_code
+        assert first_code is not None
+        st, cookie, csrf = _sign_in(first_code)
+        self.assertEqual(st, 200)
+
+        # While a session is live, unauthenticated traffic never mints a new code.
+        for _ in range(3):
+            self.assertEqual(_http_request(port, "GET", "/api/v1/ledgers")[0], 401)
+        self.assertEqual(announced, [])
+        self.assertIsNone(srv.sessions.bootstrap_code)
+
+        # Expiry: the browser has dropped the cookie, so the next request carries none and still triggers reissue.
+        clock.advance(61.0)
+        self.assertEqual(_http_request(port, "GET", "/api/v1/session")[0], 401)
+        self.assertEqual(len(announced), 1)
+        self.assertTrue(announced[0].startswith(f"http://127.0.0.1:{port}/#code="))
+        second_code = announced[0].split("#code=", 1)[1]
+        self.assertNotEqual(second_code, first_code)
+
+        # The old code stays dead; the new one works exactly once.
+        self.assertEqual(_sign_in(first_code)[0], 401)
+        st2, cookie2, csrf2 = _sign_in(second_code)
+        self.assertEqual(st2, 200)
+        self.assertEqual(_sign_in(second_code)[0], 401)
+        self.assertEqual(len(announced), 1)
+
+        # Logout of the only session also issues a replacement link.
+        st_out, _, _ = _http_request(
+            port, "POST", "/api/v1/session/logout", cookie=cookie2, csrf=csrf2, origin=origin, body={}
+        )
+        self.assertEqual(st_out, 200)
+        self.assertEqual(len(announced), 2)
+        self.assertEqual(_http_request(port, "GET", "/api/v1/ledgers", cookie=cookie2)[0], 401)
+        del cookie, csrf
 
     def test_sse_stream_terminates_cleanly_on_session_expiry(self) -> None:
         clock = _FakeClock()
@@ -342,7 +403,7 @@ class TestUiApprovalsTab(unittest.TestCase):
         csrf = str(boot["csrf_token"])
         return srv, cookie, csrf
 
-    def test_number_matched_approve_and_scoped_lease_via_relay_with_external_refusal(self) -> None:
+    def test_read_the_call_approve_and_scoped_lease_via_relay_with_external_refusal(self) -> None:
         clock = _FakeClock()
         relay_url = f"http://127.0.0.1:{self.relay.server_address[1]}"
         srv, cookie, csrf = self._start_ui(approval_url=relay_url, max_approvals_per_minute=5, clock=clock)
@@ -368,6 +429,9 @@ class TestUiApprovalsTab(unittest.TestCase):
         item = listing["pending"][0]
         sha = str(item["arguments_sha256"])
         offer_id = str(item["lease_options"][0]["lease_option_id"])
+        ok_body = _confirm(item)
+        self.assertEqual(item["confirm_hint"], "the first sensitive target's value (after '=')")
+        self.assertEqual(ok_body["confirm_text"], "docs/note.md")
 
         # Missing CSRF -> 403
         st_csrf, _, _ = _http_request(
@@ -376,16 +440,21 @@ class TestUiApprovalsTab(unittest.TestCase):
             f"/api/v1/approvals/{pending_doc.approval_id}/approve",
             cookie=cookie,
             origin=origin,
-            body={"confirm_sha256_prefix": sha[:6]},
+            body=ok_body,
         )
         self.assertEqual(st_csrf, 403)
 
-        # Short prefix, raw globs, wrong prefix, or max_uses > 1 without lease fail closed.
+        # Missing confirmation, raw globs, browser-chosen identity, a stale digest, wrong typed text, or
+        # max_uses > 1 without a lease all fail closed.
         for bad_body, expected_status in (
-            ({"confirm_sha256_prefix": sha[:5]}, 400),
-            ({"confirm_sha256_prefix": sha[:6], "path_globs": ["**"]}, 400),
-            ({"confirm_sha256_prefix": sha[:6], "max_uses": 3}, 400),
-            ({"confirm_sha256_prefix": "0" * 6}, 409),
+            ({"arguments_sha256": sha}, 400),
+            ({"confirm_text": "docs/note.md"}, 400),
+            ({**ok_body, "path_globs": ["**"]}, 400),
+            ({**ok_body, "max_uses": 3}, 400),
+            ({**ok_body, "approved_by": "mallory"}, 400),
+            ({"arguments_sha256": "0" * 64, "confirm_text": "docs/note.md"}, 409),
+            ({"arguments_sha256": sha, "confirm_text": "write_file"}, 409),
+            ({"arguments_sha256": sha, "confirm_text": sha[:6]}, 409),
         ):
             st_bad, _, _ = _http_request(
                 port,
@@ -407,7 +476,8 @@ class TestUiApprovalsTab(unittest.TestCase):
             csrf=csrf,
             origin=origin,
             body={
-                "confirm_sha256_prefix": sha[:6].upper(),
+                "arguments_sha256": sha,
+                "confirm_text": "  DOCS/NOTE.MD ",
                 "lease_option_id": offer_id,
                 "max_uses": 4,
                 "ttl_seconds": 300,
@@ -431,7 +501,7 @@ class TestUiApprovalsTab(unittest.TestCase):
         res_ext = self.authorizer.authorize(req_ext)
         self.assertEqual(res_ext.decision, Decision.REQUIRE_APPROVAL)
         p_ext = self.approvals.add(req_ext, res_ext)
-        ext_sha = p_ext.to_json()["arguments_sha256"]
+        ext_body = _confirm(p_ext.to_json())
 
         st_ext_lease, _, _ = _http_request(
             port,
@@ -440,7 +510,7 @@ class TestUiApprovalsTab(unittest.TestCase):
             cookie=cookie,
             csrf=csrf,
             origin=origin,
-            body={"confirm_sha256_prefix": ext_sha[:6], "lease_option_id": offer_id},
+            body={**ext_body, "lease_option_id": offer_id},
         )
         self.assertEqual(st_ext_lease, 409)
 
@@ -452,10 +522,13 @@ class TestUiApprovalsTab(unittest.TestCase):
             cookie=cookie,
             csrf=csrf,
             origin=origin,
-            body={"confirm_sha256_prefix": ext_sha[:6]},
+            body=ext_body,
         )
         self.assertEqual(st_once, 200, once_res)
-        self.assertEqual(self.authorizer.authorize(req_ext).decision, Decision.ALLOW)
+        res_after = self.authorizer.authorize(req_ext)
+        self.assertEqual(res_after.decision, Decision.ALLOW)
+        # The identity on the grant is stamped server-side, never chosen by the browser.
+        self.assertTrue(any("approved_by=ui:alice@mellyn" in r for r in res_after.reasons), res_after.reasons)
 
         self._audit_handle.__exit__(None, None, None)
         reg = LedgerRegistry(audit_logs=(self.ledger_path,))
@@ -475,16 +548,16 @@ class TestUiApprovalsTab(unittest.TestCase):
         sid = self.authorizer.create_session()
         self.authorizer.mark_tainted(sid, TaintSource("web", "https://untrusted.example"))
 
-        pending_ids: list[tuple[str, str]] = []
+        pending_ids: list[tuple[str, dict[str, Any]]] = []
         for idx in range(4):
             req = ToolCallRequest(sid, "write_file", {"path": f"src/f{idx}.py", "content": f"x={idx}"}, mcp_server="fs")
             res = self.authorizer.authorize(req)
             self.assertEqual(res.decision, Decision.REQUIRE_APPROVAL)
             p = self.approvals.add(req, res)
-            pending_ids.append((p.approval_id, p.to_json()["arguments_sha256"]))
+            pending_ids.append((p.approval_id, _confirm(p.to_json())))
 
         # First 2 approvals succeed.
-        for aid, sha in pending_ids[:2]:
+        for aid, body_ok in pending_ids[:2]:
             st, _, body = _http_request(
                 port,
                 "POST",
@@ -492,12 +565,12 @@ class TestUiApprovalsTab(unittest.TestCase):
                 cookie=cookie,
                 csrf=csrf,
                 origin=origin,
-                body={"confirm_sha256_prefix": sha[:6]},
+                body=body_ok,
             )
             self.assertEqual(st, 200, body)
 
         # 3rd approval within 60s hits 429 rate cap.
-        aid3, sha3 = pending_ids[2]
+        aid3, body3 = pending_ids[2]
         st_429, _, body_429 = _http_request(
             port,
             "POST",
@@ -505,13 +578,23 @@ class TestUiApprovalsTab(unittest.TestCase):
             cookie=cookie,
             csrf=csrf,
             origin=origin,
-            body={"confirm_sha256_prefix": sha3[:6]},
+            body=body3,
         )
         self.assertEqual(st_429, 429)
         self.assertGreaterEqual(int(body_429["retry_after_seconds"]), 1)
 
-        # Rejecting 4th call while throttled still succeeds.
+        # Rejecting 4th call while throttled still succeeds; the browser cannot name the rejecter.
         aid4, _ = pending_ids[3]
+        st_rej_actor, _, _ = _http_request(
+            port,
+            "POST",
+            f"/api/v1/approvals/{aid4}/reject",
+            cookie=cookie,
+            csrf=csrf,
+            origin=origin,
+            body={"rejected_by": "mallory"},
+        )
+        self.assertEqual(st_rej_actor, 400)
         st_rej, _, body_rej = _http_request(
             port,
             "POST",
@@ -533,9 +616,33 @@ class TestUiApprovalsTab(unittest.TestCase):
             cookie=cookie,
             csrf=csrf,
             origin=origin,
-            body={"confirm_sha256_prefix": sha3[:6]},
+            body=body3,
         )
         self.assertEqual(st_ok, 200)
+
+    def test_confirm_challenge_is_derived_from_what_the_call_does(self) -> None:
+        cases = (
+            (
+                ["url=https://Evil.Example:8443/collect?d=1"],
+                "write_file",
+                "the host of the first sensitive target",
+                "evil.example",
+            ),
+            (
+                ["recipient=bob@corp.example", "url=https://x.example"],
+                "send",
+                "the first sensitive target's value (after '=')",
+                "bob@corp.example",
+            ),
+            (["note=" + "z" * 300 + "...[truncated]"], "t", "the first sensitive target's value (after '=')", "z" * 64),
+            (["url=http://[::1"], "t", "the first sensitive target's value (after '=')", "http://[::1"),
+            (["malformed-entry", "key="], "delete_file", "the tool name", "delete_file"),
+            ([], "read_file", "the tool name", "read_file"),
+        )
+        for targets, tool, hint, expected in cases:
+            with self.subTest(targets=targets):
+                self.assertEqual(confirm_challenge({"sensitive_targets": targets, "tool_name": tool}), (hint, expected))
+        self.assertEqual(confirm_challenge({"sensitive_targets": []}), ("the tool name", ""))
 
     def test_upstream_redirect_is_refused_and_url_and_key_validation_fail_closed(self) -> None:
         for bad_url in (

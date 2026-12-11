@@ -339,6 +339,8 @@ def _derive_lease_options(
         parent, filename = rel.rsplit("/", 1)
         if not parent or parent in (".", "..") or "*" in parent or "?" in parent:
             return ()
+        if any(seg.startswith(".") for seg in rel.split("/")):
+            return ()
         dot_idx = filename.rfind(".")
         if dot_idx < 0 or dot_idx == len(filename) - 1:
             return ()

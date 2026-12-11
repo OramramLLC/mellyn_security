@@ -549,7 +549,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Approvals: python -m mellyn.approve --url {approval_server.url} list", file=sys.stderr)
             print(
                 f"Interactive watch: mellyn approve --url {approval_server.url} watch "
-                f"(or UI: mellyn ui --approval-url {approval_server.url} --approver-key-env MELLYN_APPROVER_KEY)",
+                f"(or UI: mellyn ui --approval-url {approval_server.url} --approver-key-file <path>; keep the "
+                "approver key out of the shell environment that launches the agent)",
                 file=sys.stderr,
             )
 

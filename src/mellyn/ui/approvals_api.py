@@ -6,9 +6,14 @@ Security properties:
   approver key source are explicitly configured).
 - Restricts upstream approval endpoints to loopback `http://` URLs with proxies disabled and all
   HTTP redirects refused so `X-Mellyn-API-Key` never leaves loopback or leaks to browsers.
-- Enforces **number-matching confirmation**: operators must confirm at least 6 hex characters of
-  the held call's `arguments_sha256`, verified server-side via `hmac.compare_digest` against the
-  live upstream pending call before forwarding the full 64-char SHA-256 digest.
+- Requires a **read-the-call confirmation**: the operator types part of what the call does (the host
+  or value of its first sensitive target, else its tool name), and the browser echoes the full
+  `arguments_sha256` it displayed. Both are checked server-side against the live upstream pending
+  call before the approval is forwarded. This is deliberate friction against click-through approval
+  fatigue, not an authentication factor: the challenge is derivable from the displayed call, so a
+  party holding the UI session cookie and CSRF token could compute it.
+- Stamps every decision server-side as `ui:<--approver-actor>`; the browser cannot choose the
+  `approved_by` / `rejected_by` identity recorded in the audit ledger.
 - Enforces a **sliding 60-second approval rate cap** (`429` fail-closed when exhausted) while
   allowing rejections cleanly even when throttled.
 - Scoped leases require an explicit server-derived `lease_option_id` (`lso_*`) from the held
@@ -45,7 +50,10 @@ API_KEY_HEADER = "X-Mellyn-API-Key"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_UI_APPROVER_ACTOR = "mellyn-ui"
 
-MIN_SHA256_CONFIRM_CHARS = 6
+MAX_CONFIRM_TEXT_CHARS = 256
+MAX_CONFIRM_CHALLENGE_CHARS = 64
+UI_ACTOR_PREFIX = "ui:"
+_TRUNCATED_MARKER = "...[truncated]"
 DEFAULT_MAX_APPROVALS_PER_MINUTE = 10
 MAX_APPROVALS_PER_MINUTE_CAP = 60
 RATE_LIMIT_WINDOW_SECONDS = 60.0
@@ -63,17 +71,16 @@ MAX_ACTOR_CHARS = 128
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _APPROVAL_ACTION_PATH_RE = re.compile(r"^/api/v1/approvals/(apr_[A-Za-z0-9_-]{8,64})/(approve|reject)$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_CONFIRM_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{6,64}$")
 _APPROVE_ALLOWED_KEYS = frozenset(
     {
-        "confirm_sha256_prefix",
-        "approved_by",
+        "arguments_sha256",
+        "confirm_text",
         "lease_option_id",
         "ttl_seconds",
         "max_uses",
     }
 )
-_REJECT_ALLOWED_KEYS = frozenset({"rejected_by"})
+_REJECT_ALLOWED_KEYS: frozenset[str] = frozenset()
 
 
 class ApprovalsUiConfigError(ValueError):
@@ -199,6 +206,41 @@ def _validate_actor(actor: object, *, field: str) -> str:
     return clean
 
 
+def confirm_challenge(item: JsonObject) -> tuple[str, str]:
+    """
+    Return `(hint, expected)` for the text an operator must type to approve `item` from the browser.
+
+    The expected text comes from what the call does, so typing it means reading the call: the host of the first
+    URL-valued sensitive target, else that target's value (capped), else the tool name.
+    """
+    raw_targets = item.get("sensitive_targets")
+    if isinstance(raw_targets, list):
+        for entry in raw_targets:
+            if not isinstance(entry, str) or "=" not in entry:
+                continue
+            value = entry.split("=", 1)[1].strip()
+            if value.endswith(_TRUNCATED_MARKER):
+                value = value[: -len(_TRUNCATED_MARKER)].strip()
+            if not value:
+                continue
+            if value.lower().startswith(("http://", "https://")):
+                try:
+                    host = urlparse(value).hostname
+                except ValueError:
+                    host = None
+                if host:
+                    return "the host of the first sensitive target", host
+            return "the first sensitive target's value (after '=')", value[:MAX_CONFIRM_CHALLENGE_CHARS]
+    tool = item.get("tool_name")
+    return "the tool name", tool.strip() if isinstance(tool, str) else ""
+
+
+def _confirm_matches(typed: str, expected: str) -> bool:
+    if not expected:
+        return False
+    return hmac.compare_digest(typed.strip().casefold().encode("utf-8"), expected.strip().casefold().encode("utf-8"))
+
+
 def _validate_strict_int(value: object, *, field: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum or value > maximum:
         raise ValueError(f"Field '{field}' must be an integer between {minimum} and {maximum}.")
@@ -223,7 +265,9 @@ class ApprovalsApiService:
         if not isinstance(approver_key, str) or not approver_key or _has_control_or_nul(approver_key):
             raise ApprovalsUiConfigError("Approver key must be a non-empty string without control characters.")
         self._approver_key = approver_key
-        self._default_actor = _validate_actor(default_actor, field="approver_actor")
+        self._actor = _validate_actor(
+            f"{UI_ACTOR_PREFIX}{_validate_actor(default_actor, field='approver_actor')}", field="approver_actor"
+        )
         self._max_approvals_per_minute = _validate_strict_int(
             max_approvals_per_minute,
             field="max_approvals_per_minute",
@@ -375,15 +419,19 @@ class ApprovalsApiService:
         with self._lock:
             remaining, retry_after = self._remaining_approvals_locked(self._clock())
 
-        pending_json: list[JsonValue] = list(pending_items)
+        pending_json: list[JsonValue] = []
+        for entry in pending_items:
+            hint, _ = confirm_challenge(entry)
+            annotated = dict(entry)
+            annotated["confirm_hint"] = hint
+            pending_json.append(annotated)
         return int(HTTPStatus.OK), {
             "pending": pending_json,
             "policy": {
-                "confirm_prefix_length": MIN_SHA256_CONFIRM_CHARS,
                 "max_approvals_per_minute": self._max_approvals_per_minute,
                 "approvals_remaining_this_minute": remaining,
                 "retry_after_seconds": retry_after,
-                "default_actor": self._default_actor,
+                "approver_actor": self._actor,
                 "one_shot_default_ttl_seconds": ONE_SHOT_DEFAULT_TTL_SECONDS,
                 "one_shot_max_ttl_seconds": ONE_SHOT_MAX_TTL_SECONDS,
                 "lease_default_ttl_seconds": LEASE_DEFAULT_TTL_SECONDS,
@@ -400,21 +448,21 @@ class ApprovalsApiService:
                 "error": f"Unexpected keys in approval payload: {', '.join(sorted(unknown))}."
             }
 
-        raw_prefix = body.get("confirm_sha256_prefix")
-        if not isinstance(raw_prefix, str) or _CONFIRM_PREFIX_RE.fullmatch(raw_prefix.strip()) is None:
+        displayed_sha = body.get("arguments_sha256")
+        if not isinstance(displayed_sha, str) or _SHA256_HEX_RE.fullmatch(displayed_sha) is None:
             return int(HTTPStatus.BAD_REQUEST), {
-                "error": (
-                    f"Field 'confirm_sha256_prefix' must be at least {MIN_SHA256_CONFIRM_CHARS} "
-                    "hexadecimal characters from the pending call's sha256 digest."
-                )
+                "error": "Field 'arguments_sha256' must be the 64-char lowercase hex digest of the displayed call."
             }
-        clean_prefix = raw_prefix.strip().lower()
-
-        raw_actor = body.get("approved_by", self._default_actor)
-        try:
-            actor = _validate_actor(raw_actor if raw_actor is not None else self._default_actor, field="approved_by")
-        except ValueError as exc:
-            return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
+        typed = body.get("confirm_text")
+        if (
+            not isinstance(typed, str)
+            or not typed.strip()
+            or len(typed) > MAX_CONFIRM_TEXT_CHARS
+            or _has_control_or_nul(typed)
+        ):
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "Field 'confirm_text' is required: type the requested part of the call shown above."
+            }
 
         lease_option_id = body.get("lease_option_id")
         is_lease = lease_option_id is not None
@@ -469,11 +517,13 @@ class ApprovalsApiService:
         if not isinstance(expected_sha, str) or _SHA256_HEX_RE.fullmatch(expected_sha) is None:
             return int(HTTPStatus.BAD_GATEWAY), {"error": "Pending call is missing a valid arguments_sha256 digest."}
 
-        expected_prefix = expected_sha[: len(clean_prefix)]
-        if not hmac.compare_digest(clean_prefix, expected_prefix):
+        if not hmac.compare_digest(displayed_sha, expected_sha):
             return int(HTTPStatus.CONFLICT), {
-                "error": "Confirmation hash prefix does not match this pending call's arguments_sha256."
+                "error": "The displayed call no longer matches the pending call; refresh and review it again."
             }
+        hint, expected_text = confirm_challenge(target_item)
+        if not _confirm_matches(typed, expected_text):
+            return int(HTTPStatus.CONFLICT), {"error": f"Confirmation text does not match {hint} of this call."}
 
         if is_lease:
             taint_level = str(target_item.get("taint_level") or "").strip().lower()
@@ -507,7 +557,7 @@ class ApprovalsApiService:
             }
 
         upstream_body: JsonObject = {
-            "approved_by": actor,
+            "approved_by": self._actor,
             "arguments_sha256": expected_sha,
             "ttl_seconds": ttl_seconds,
             "max_uses": max_uses,
@@ -534,14 +584,8 @@ class ApprovalsApiService:
             return int(HTTPStatus.BAD_REQUEST), {
                 "error": f"Unexpected keys in reject payload: {', '.join(sorted(unknown))}."
             }
-        raw_actor = body.get("rejected_by", self._default_actor)
         try:
-            actor = _validate_actor(raw_actor if raw_actor is not None else self._default_actor, field="rejected_by")
-        except ValueError as exc:
-            return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
-
-        try:
-            resp = self._upstream_call("POST", f"/v1/pending/{approval_id}/reject", {"rejected_by": actor})
+            resp = self._upstream_call("POST", f"/v1/pending/{approval_id}/reject", {"rejected_by": self._actor})
         except _UpstreamStatusError as exc:
             return exc.status, {"error": exc.message}
         return int(HTTPStatus.OK), resp
@@ -573,9 +617,11 @@ __all__ = [
     "LEASE_MAX_USES",
     "LOOPBACK_HOSTS",
     "MAX_APPROVALS_PER_MINUTE_CAP",
-    "MIN_SHA256_CONFIRM_CHARS",
+    "MAX_CONFIRM_TEXT_CHARS",
     "ONE_SHOT_DEFAULT_TTL_SECONDS",
     "ONE_SHOT_MAX_TTL_SECONDS",
+    "UI_ACTOR_PREFIX",
+    "confirm_challenge",
     "load_approver_key_from_options",
     "validate_loopback_approval_url",
 ]

@@ -93,6 +93,45 @@ class TestStrictLeaseGlobsAndAudit(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_strict_lease_globs(bad, allowed_extensions=NON_EXECUTABLE_WRITE_EXTENSIONS)
 
+    def test_leases_never_cover_or_derive_from_hidden_paths(self) -> None:
+        (self.ws / "docs" / ".drafts").mkdir()
+        policy = PolicyConfig(
+            allowed_mcp_servers=frozenset({"fs"}),
+            server_presets={"fs": "mcp-filesystem"},
+            workspace_mcp_servers=frozenset({"fs"}),
+            allow_workspace_tainted_doc_writes=False,
+            tool_risk_tiers={"fs/write_file": RiskTier.HIGH},
+            tool_capabilities={"fs/write_file": ToolCapability(path_write_args=("path",))},
+        )
+        audit, handle = AuditLogger.open_chained(self.root / "hidden.jsonl")
+        with handle:
+            auth = Authorizer(workspace_root=self.ws, policy_config=policy, audit_logger=audit)
+            approvals = PendingApprovals(auth)
+            sid = auth.create_session()
+            auth.mark_tainted(sid, TaintSource("workspace_file", "docs/a.md", provenance=TaintLevel.WORKSPACE))
+
+            def _write(path: str) -> tuple[ToolCallRequest, Decision]:
+                req = ToolCallRequest(sid, "write_file", {"path": path, "content": "x"}, mcp_server="fs")
+                result = auth.authorize(req)
+                return req, result.decision
+
+            # A held write to a hidden file or directory gets no lease offer.
+            for hidden in ("docs/.notes.md", "docs/.drafts/plan.md"):
+                req_hidden, decision = _write(hidden)
+                self.assertEqual(decision, Decision.REQUIRE_APPROVAL)
+                self.assertEqual(approvals.add(req_hidden, auth.authorize(req_hidden)).lease_options, (), hidden)
+
+            # A `docs/*.md` lease covers visible docs but never a dotfile in the same directory.
+            auth.issue_scoped_lease(
+                session_id=sid,
+                tool_name="write_file",
+                mcp_server="fs",
+                path_globs=("docs/*.md",),
+                approved_by="alice@example.com",
+            )
+            self.assertEqual(_write("docs/visible.md")[1], Decision.ALLOW)
+            self.assertEqual(_write("docs/.hidden.md")[1], Decision.REQUIRE_APPROVAL)
+
     def test_issue_scoped_lease_audits_fail_closed_and_classifies_info(self) -> None:
         ledger_path = self.root / "audit.jsonl"
         now = datetime(2026, 12, 11, 10, 0, 0, tzinfo=UTC)
@@ -512,6 +551,73 @@ class TestApproveWatchAndOfflineStats(unittest.TestCase):
         self.assertEqual(len(lease_calls), 1)
         self.assertEqual(lease_calls[0][2]["lease_option_id"], "lso_docs_1")
         self.assertEqual(lease_calls[0][2]["arguments_sha256"], "a" * 64)
+
+    def test_watch_requires_typed_confirmation_for_external_taint_or_unseen_targets(self) -> None:
+        def _item(aid: str, *, taint: str, targets: list[str]) -> dict[str, Any]:
+            return {
+                "approval_id": aid,
+                "session_id": "ses_1",
+                "mcp_server": "web",
+                "tool_name": "http_post",
+                "risk_tier": "high",
+                "tainted": taint != "clean",
+                "taint_level": taint,
+                "taint_sources": [],
+                "sensitive_targets": targets,
+                "arguments_sha256": "c" * 64,
+                "arguments": {},
+                "reasons": [],
+                "lease_options": [],
+            }
+
+        cases = (
+            # (item, goal, keystrokes, expect_approved)
+            (_item("apr_ext_cancel", taint="external", targets=[]), "", ["a", "y"], False),
+            (_item("apr_ext_ok", taint="external", targets=[]), "", ["a", "APPROVE "], True),
+            (_item("apr_unseen", taint="workspace", targets=["url=https://evil.example/x"]), "docs", ["a", ""], False),
+            (
+                _item("apr_seen", taint="workspace", targets=["url=https://docs.example/x"]),
+                "https://docs.example/x",
+                ["a"],
+                True,
+            ),
+            (_item("apr_plain", taint="workspace", targets=[]), "", ["a"], True),
+        )
+        for item, goal, keys, expect_approved in cases:
+            with self.subTest(approval_id=item["approval_id"]):
+                pending = [item]
+                approved: list[str] = []
+                prompts: list[str] = []
+                keystrokes = iter([*keys, "q"])
+
+                def _decide(
+                    aid: str, action: str, payload: dict[str, Any], _p: list[Any] = pending, _a: list[str] = approved
+                ) -> dict[str, Any]:
+                    _a.append(f"{action}:{aid}")
+                    _p.clear()
+                    return {"grant_id": "grt_x", "expires_at": "2026-12-11T12:00:00Z"}
+
+                def _input(prompt: str, _k: Any = keystrokes, _pr: list[str] = prompts) -> str:
+                    _pr.append(prompt)
+                    return str(next(_k))
+
+                out = io.StringIO()
+                rc = run_watch_loop(
+                    actor="sec@example.com",
+                    fetch_fn=lambda _p=pending: list(_p),
+                    decide_fn=_decide,
+                    goal=goal,
+                    input_fn=_input,
+                    sleep_fn=lambda _s: None,
+                    out_stream=out,
+                    max_polls=3,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(approved, [f"approve:{item['approval_id']}"] if expect_approved else [])
+                needs_typed = item["taint_level"] == "external" or item["approval_id"] == "apr_unseen"
+                self.assertEqual(any("Type 'approve'" in p for p in prompts), needs_typed)
+                if not expect_approved:
+                    self.assertIn("Approval cancelled; call remains pending.", out.getvalue())
 
     def test_offline_stats_counts_decisions_and_fails_closed_on_tamper(self) -> None:
         ws = self.root / "ws"

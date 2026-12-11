@@ -134,7 +134,13 @@ class UiSession:
 
 
 class UiSessionManager:
-    """Thread-safe one-time bootstrap code + expiring session cookie + CSRF token manager."""
+    """
+    Thread-safe one-time bootstrap code + expiring session cookie + CSRF token manager.
+
+    Once the bootstrap code has been used and every session has expired or logged out, a fresh single-use code is
+    issued and handed to `on_reissue` (the CLI prints the new sign-in link to the operator's terminal). A code is
+    never reissued while any session is still active, so an unauthenticated request cannot mint a second session.
+    """
 
     def __init__(
         self,
@@ -143,6 +149,7 @@ class UiSessionManager:
         session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        on_reissue: Callable[[str], None] | None = None,
     ) -> None:
         if (
             isinstance(session_ttl_seconds, bool)
@@ -159,6 +166,22 @@ class UiSessionManager:
         self._clock = clock
         self._wall_clock = wall_clock
         self._sessions: dict[str, UiSession] = {}
+        self._on_reissue = on_reissue
+
+    def _sweep_expired_locked(self, now_mono: float) -> None:
+        for sid in [sid for sid, sess in self._sessions.items() if now_mono >= sess.expires_monotonic]:
+            self._sessions.pop(sid, None)
+
+    def _reissue_if_idle_locked(self) -> str | None:
+        if not self._bootstrap_consumed or self._sessions:
+            return None
+        self._bootstrap_code = secrets.token_urlsafe(32)
+        self._bootstrap_consumed = False
+        return self._bootstrap_code
+
+    def _announce(self, code: str | None) -> None:
+        if code is not None and self._on_reissue is not None:
+            self._on_reissue(code)
 
     @property
     def session_ttl_seconds(self) -> float:
@@ -194,35 +217,30 @@ class UiSessionManager:
 
     def authenticate_cookie(self, cookie_header: str | None) -> UiSession | None:
         """Validate `mellyn_ui_session` cookie using constant-time digest comparison and enforce expiry."""
-        if not cookie_header:
-            return None
-        candidate = _extract_cookie(cookie_header, SESSION_COOKIE_NAME)
-        if not candidate:
-            return None
+        candidate = _extract_cookie(cookie_header, SESSION_COOKIE_NAME) if cookie_header else None
+        matched: UiSession | None = None
         with self._lock:
-            now_mono = self._clock()
-            expired_ids: list[str] = []
-            matched: UiSession | None = None
-            for sid, sess in self._sessions.items():
-                is_match = hmac.compare_digest(candidate, sid)
-                if now_mono >= sess.expires_monotonic:
-                    expired_ids.append(sid)
-                elif is_match:
-                    matched = sess
-            for sid in expired_ids:
-                self._sessions.pop(sid, None)
-            return matched
+            # Sweep on every request, cookie or not: browsers drop the cookie at Max-Age, so the request that
+            # follows an expiry usually carries none, and it must still trigger the replacement sign-in link.
+            self._sweep_expired_locked(self._clock())
+            if candidate:
+                for sid, sess in self._sessions.items():
+                    if hmac.compare_digest(candidate, sid):
+                        matched = sess
+            reissued = self._reissue_if_idle_locked()
+        self._announce(reissued)
+        return matched
 
     def is_active(self, session_id: str) -> bool:
         """Return True iff `session_id` is still registered and unexpired."""
         with self._lock:
             sess = self._sessions.get(session_id)
-            if sess is None:
-                return False
-            if self._clock() >= sess.expires_monotonic:
+            active = sess is not None and self._clock() < sess.expires_monotonic
+            if sess is not None and not active:
                 self._sessions.pop(session_id, None)
-                return False
-            return True
+            reissued = self._reissue_if_idle_locked()
+        self._announce(reissued)
+        return active
 
     def remaining_seconds(self, session: UiSession) -> int:
         return max(0, int(session.expires_monotonic - self._clock()))
@@ -236,6 +254,8 @@ class UiSessionManager:
     def revoke_session(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+            reissued = self._reissue_if_idle_locked()
+        self._announce(reissued)
 
 
 def _extract_cookie(header: str, target_name: str) -> str | None:
@@ -342,6 +362,7 @@ class MellynUiServer(ThreadingHTTPServer):
         session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        on_sign_in_reissued: Callable[[str], None] | None = None,
     ) -> None:
         if host != LOOPBACK_HOST:
             raise ValueError(f"Mellyn UI server may bind ONLY to {LOOPBACK_HOST!r}, refusing {host!r}.")
@@ -355,11 +376,13 @@ class MellynUiServer(ThreadingHTTPServer):
             raise ValueError("request_deadline_seconds must be positive.")
 
         self.registry = registry
+        self._on_sign_in_reissued = on_sign_in_reissued
         self.sessions = UiSessionManager(
             bootstrap_code=bootstrap_code,
             session_ttl_seconds=session_ttl_seconds,
             clock=clock,
             wall_clock=wall_clock,
+            on_reissue=self._announce_reissued_code,
         )
         self._conn_semaphore = threading.BoundedSemaphore(max_connections)
         self._sse_semaphore = threading.BoundedSemaphore(max_sse_streams)
@@ -381,6 +404,10 @@ class MellynUiServer(ThreadingHTTPServer):
     @property
     def actual_port(self) -> int:
         return int(self.server_address[1])
+
+    def _announce_reissued_code(self, code: str) -> None:
+        if self._on_sign_in_reissued is not None:
+            self._on_sign_in_reissued(f"http://{LOOPBACK_HOST}:{self.actual_port}/#code={code}")
 
     @property
     def launch_url(self) -> str:
@@ -888,6 +915,11 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
         )
 
 
+def _print_reissued_sign_in(url: str) -> None:
+    sys.stdout.write(f"mellyn ui: browser session ended. New single-use sign-in link:\n  {url}\n")
+    sys.stdout.flush()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mellyn ui",
@@ -960,8 +992,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--approval-url",
         default=None,
         help=(
-            "Opt-in loopback approval server URL (http://127.0.0.1:<port>) to enable the number-matched "
-            "Approvals tab. Disabled (read-only) by default."
+            "Opt-in loopback approval server URL (http://127.0.0.1:<port>) to enable the "
+            "Approvals tab (read-the-call confirmation). Disabled (read-only) by default."
         ),
     )
     parser.add_argument(
@@ -973,12 +1005,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--approver-key-env",
         default=None,
-        help="Name of the environment variable holding the approver API key for --approval-url.",
+        help=(
+            "Name of the environment variable holding the approver API key for --approval-url. Prefer "
+            "--approver-key-file: an agent launched from the same shell would inherit the variable."
+        ),
     )
     parser.add_argument(
         "--approver-actor",
         default=DEFAULT_UI_APPROVER_ACTOR,
-        help=f"Default actor identity stamped on browser-confirmed approvals (default: {DEFAULT_UI_APPROVER_ACTOR}).",
+        help=(
+            "Approver identity recorded for browser decisions, always as 'ui:<actor>' "
+            f"(default: {DEFAULT_UI_APPROVER_ACTOR})."
+        ),
     )
     parser.add_argument(
         "--max-approvals-per-minute",
@@ -1098,6 +1136,7 @@ def main(argv: list[str] | None = None) -> int:
             approvals_api_handler=approvals_service.handle_request if approvals_service is not None else None,
             has_approvals=approvals_service is not None,
             session_ttl_seconds=int(args.session_ttl),
+            on_sign_in_reissued=_print_reissued_sign_in,
         )
     except (LedgerIntegrityError, OnboardingError, ApprovalsUiConfigError, ValueError, OSError) as exc:
         sys.stderr.write(f"mellyn ui: {exc}\n")

@@ -755,19 +755,6 @@ pre.code-block {
   border-color: rgba(56, 189, 248, 0.35);
 }
 
-.challenge-code {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--info-bg);
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  color: #bae6fd;
-  font-family: var(--mono);
-  font-size: 14px;
-  letter-spacing: 0.08em;
-}
-
 .apr-full-hash {
   font-size: 11px;
   margin: 0 0 10px 0;

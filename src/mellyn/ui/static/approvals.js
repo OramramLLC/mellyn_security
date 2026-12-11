@@ -23,10 +23,9 @@
       enabled: false,
       pending: [],
       policy: {
-        confirm_prefix_length: 6,
         max_approvals_per_minute: 10,
         approvals_remaining_this_minute: 10,
-        default_actor: "mellyn-ui",
+        approver_actor: "ui:mellyn-ui",
         lease_default_ttl_seconds: 600,
         lease_max_ttl_seconds: 3600,
         lease_default_max_uses: 10,
@@ -48,10 +47,10 @@
     var detailEmptyEl = document.getElementById("apr-detail-empty");
     var provenanceEl = document.getElementById("apr-provenance");
     var argsPreEl = document.getElementById("apr-args-pre");
-    var hashChallengeEl = document.getElementById("apr-hash-challenge");
+    var confirmHintEl = document.getElementById("apr-confirm-hint");
     var hashFullEl = document.getElementById("apr-hash-full");
+    var actorLabelEl = document.getElementById("apr-actor-label");
     var confirmInputEl = document.getElementById("apr-confirm-input");
-    var actorInputEl = document.getElementById("apr-actor-input");
     var approveBtnEl = document.getElementById("apr-approve-btn");
     var rejectBtnEl = document.getElementById("apr-reject-btn");
     var leasePanelEl = document.getElementById("apr-lease-panel");
@@ -92,15 +91,9 @@
       if (!item || !item.arguments_sha256) {
         return false;
       }
-      var reqLen = Number(state.policy.confirm_prefix_length || 6);
-      var typed = String(confirmInputEl.value || "").trim().toLowerCase();
-      if (typed.length < reqLen || typed.length > 64) {
-        return false;
-      }
-      if (!/^[0-9a-f]+$/.test(typed)) {
-        return false;
-      }
-      return String(item.arguments_sha256).toLowerCase().slice(0, typed.length) === typed;
+      // The server checks the typed text against the call; the browser only requires something was typed.
+      var typed = String(confirmInputEl.value || "").trim();
+      return typed.length > 0 && typed.length <= 256;
     }
 
     function syncActionButtons() {
@@ -193,14 +186,9 @@
 
       argsPreEl.textContent = JSON.stringify(item.arguments || {}, null, 2);
 
-      var sha = String(item.arguments_sha256 || "");
-      var reqLen = Number(state.policy.confirm_prefix_length || 6);
-      hashChallengeEl.textContent = sha.slice(0, reqLen);
-      hashFullEl.textContent = sha;
-
-      if (!actorInputEl.value && state.policy.default_actor) {
-        actorInputEl.value = state.policy.default_actor;
-      }
+      hashFullEl.textContent = String(item.arguments_sha256 || "");
+      confirmHintEl.textContent = String(item.confirm_hint || "the tool name");
+      actorLabelEl.textContent = String(state.policy.approver_actor || "ui:mellyn-ui");
 
       var offers = Array.isArray(item.lease_options) ? item.lease_options : [];
       if (taint === "EXTERNAL") {
@@ -267,10 +255,9 @@
       if (!item) {
         return;
       }
-      var actor = String(actorInputEl.value || state.policy.default_actor || "mellyn-ui").trim();
       if (kind === "reject") {
         apiClient
-          .post("/api/v1/approvals/" + encodeURIComponent(item.approval_id) + "/reject", { rejected_by: actor })
+          .post("/api/v1/approvals/" + encodeURIComponent(item.approval_id) + "/reject", {})
           .then(function () {
             showStatus("info", "Rejected pending call " + String(item.approval_id) + ".");
             confirmInputEl.value = "";
@@ -280,10 +267,9 @@
         return;
       }
 
-      var prefix = String(confirmInputEl.value || "").trim();
       var payload = {
-        confirm_sha256_prefix: prefix,
-        approved_by: actor,
+        arguments_sha256: String(item.arguments_sha256 || ""),
+        confirm_text: String(confirmInputEl.value || "").trim(),
       };
       if (kind === "lease") {
         payload.lease_option_id = leaseSelectEl.value;
