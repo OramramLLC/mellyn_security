@@ -91,8 +91,10 @@ warn_required_dynamic_aliases = true
 module = [
     "mellyn.airlock.engine",
     "mellyn.airlock.framing",
+    "mellyn.airlock.handlers",
     "mellyn.airlock.process",
     "mellyn.airlock.proxy",
+    "mellyn.airlock.session",
     "mellyn.transport",
     "mellyn.transport.containment",
     "mellyn.transport.env",

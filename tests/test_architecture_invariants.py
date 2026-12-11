@@ -80,7 +80,9 @@ JSON_WIRE_MODULES = frozenset(
     {
         "mellyn/airlock/framing.py",
         "mellyn/transport/framing.py",
+        "mellyn/airlock/handlers.py",
         "mellyn/airlock/proxy.py",
+        "mellyn/airlock/session.py",
         "mellyn/airlock/engine.py",
         "mellyn/api.py",
         "mellyn/approvals.py",
