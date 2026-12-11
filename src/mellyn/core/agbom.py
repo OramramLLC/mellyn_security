@@ -41,6 +41,11 @@ def compute_tool_definition_pin(tool: JsonObject) -> str:
     return sha256_exact(tool)
 
 
+def compute_instructions_pin(instructions: str) -> str:
+    """SHA-256 of a server's `initialize` `instructions` text, exactly as sent (UTF-8, no normalization)."""
+    return hashlib.sha256(instructions.encode("utf-8")).hexdigest()
+
+
 def _safe_manifest_sha256(raw_list: list[JsonValue]) -> str:
     try:
         return sha256_exact(raw_list)

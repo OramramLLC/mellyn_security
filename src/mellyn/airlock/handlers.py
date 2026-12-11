@@ -298,7 +298,7 @@ class AirlockHandlers(AirlockSession):
                     request_id=msg.id,
                     redactions=redactions,
                     metadata=self._with_redacted_payload(
-                        self._observe_metadata(would_terminate=(severity == "AAD_FIRE")),
+                        self._observe_metadata(extra=metadata, would_terminate=(severity == "AAD_FIRE")),
                         verdict.redacted_payload,
                     ),
                 )
@@ -328,35 +328,69 @@ class AirlockHandlers(AirlockSession):
                 )
             return False
 
+        observe_recorded_violation = False
         if verdict.severity == "AAD_FIRE":
-            return await _observe_or_block(
+            if not await _observe_or_block(
                 severity="AAD_FIRE",
                 rule_id=verdict.rule_id,
                 reason=verdict.reason,
                 redactions=verdict.redactions,
                 metadata=self._with_redacted_payload(None, verdict.redacted_payload),
-            )
-
-        if not verdict.verdict_allow:
-            return await _observe_or_block(
+            ):
+                return False
+            observe_recorded_violation = True
+        elif not verdict.verdict_allow:
+            if not await _observe_or_block(
                 severity="BLOCK",
                 rule_id=verdict.rule_id,
                 reason=verdict.reason,
                 redactions=verdict.redactions,
                 metadata=self._with_redacted_payload(None, verdict.redacted_payload),
-            )
-
-        if unverified:
+            ):
+                return False
+            observe_recorded_violation = True
+        elif unverified:
             not_verified_reason = (
                 "No tools/list response has passed AgBOM pin verification in this session yet."
                 if self._verified_tool_names is None
                 else f"Tool '{tool_name}' was not in the verified tools/list manifest."
             )
-            return await _observe_or_block(
+            if not await _observe_or_block(
                 severity="BLOCK",
                 rule_id="airlock.tool_not_verified",
                 reason=not_verified_reason,
+            ):
+                return False
+            observe_recorded_violation = True
+
+        if self._budget_config.is_active:
+            budget_tool_key = tool_name if (action == "tools/call" and tool_name is not None) else action
+            budget_res = self._budget_tracker.reserve(
+                self._session_id,
+                budget=self._budget_config,
+                tool_key=budget_tool_key,
+                now_us=self._clock_ns() // 1_000,
+                observe_only=(self._mode == "observe"),
             )
+            if not budget_res.allowed:
+                budget_meta: JsonObject = {
+                    "budget_kind": budget_res.exceeded_kind,
+                    "session_calls": budget_res.session_calls,
+                    "tool_calls": budget_res.tool_calls,
+                    "burst_calls": budget_res.burst_calls,
+                    "limit": budget_res.limit,
+                }
+                if self._mode == "observe":
+                    budget_meta["observed_budget_exceeded"] = True
+                return await _observe_or_block(
+                    severity="BLOCK",
+                    rule_id=budget_res.rule_id or "budget.exceeded",
+                    reason=budget_res.reason,
+                    metadata=self._with_redacted_payload(budget_meta, verdict.redacted_payload),
+                )
+
+        if observe_recorded_violation:
+            return True
 
         self._record_event(
             action=action,

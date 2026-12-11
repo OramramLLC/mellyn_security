@@ -24,6 +24,7 @@ from mellyn.audit import (
     redact_text,
 )
 from mellyn.core.arg_rules import evaluate_arg_names, evaluate_regex_rules
+from mellyn.core.budgets import BudgetCheckResult
 from mellyn.egress import _CONTROL_CHARACTERS, EgressValidator, WorkspacePathGuard
 from mellyn.egress.guards import OwnedFile, owned_file_entries
 from mellyn.models import RESOURCE_READ_TOOL as RESOURCE_READ_TOOL
@@ -49,6 +50,7 @@ from mellyn.policy import (
     ScopedRule,
     ToolCapability,
     is_workspace_write_only_capability,
+    tool_key,
     validate_argv,
 )
 from mellyn.state_store import AuthorizerStateStore, InMemoryStateStore
@@ -199,6 +201,40 @@ class Authorizer:
                 max_sessions=self.max_sessions,
             )
         return session_id
+
+    def ensure_session(self, session_id: str, *, now: datetime | None = None) -> bool:
+        """Create or resume an explicit operator-configured session ID. Returns True if newly created."""
+        check_time = now or utc_now()
+        with self._lock:
+            return self._state.ensure_session(
+                session_id,
+                now=check_time,
+                session_ttl_seconds=self.session_ttl_seconds,
+                max_sessions=self.max_sessions,
+            )
+
+    def reserve_observed_budget(
+        self,
+        request: ToolCallRequest,
+        *,
+        now: datetime | None = None,
+    ) -> BudgetCheckResult:
+        """Record call budget consumption in observe mode when a non-ALLOW call still runs."""
+        budget_cfg = self.policy.config.call_budget_config
+        if not budget_cfg.is_active:
+            return BudgetCheckResult(allowed=True)
+        check_time = now or utc_now()
+        budget_key = tool_key(request.tool_name, request.mcp_server)
+        fallback_name = request.tool_name if request.mcp_server is not None else None
+        with self._lock:
+            return self._state.reserve_call_budget(
+                request.session_id,
+                budget=budget_cfg,
+                tool_key=budget_key,
+                fallback_tool_name=fallback_name,
+                now=check_time,
+                observe_only=True,
+            )
 
     def has_session(self, session_id: str, *, now: datetime | None = None) -> bool:
         with self._lock:
@@ -504,6 +540,7 @@ class Authorizer:
         denial_reason: str | None = None,
         arguments_json: str | None = None,
         args_sha256: str | None = None,
+        observe_budgets: bool = False,
     ) -> AuthorizationResult:
         """Evaluate a tool call and record a redacted audit event."""
         with self._lock:
@@ -514,6 +551,7 @@ class Authorizer:
                 denial_reason=denial_reason,
                 arguments_json=arguments_json,
                 args_sha256=args_sha256,
+                observe_budgets=observe_budgets,
             )
 
     def _check_url_arg(
@@ -662,6 +700,7 @@ class Authorizer:
         denial_reason: str | None = None,
         arguments_json: str | None = None,
         args_sha256: str | None = None,
+        observe_budgets: bool = False,
     ) -> AuthorizationResult:
         eff_args_sha256 = (
             args_sha256
@@ -812,6 +851,35 @@ class Authorizer:
                 reasons.append("Approval grant was already consumed or expired; requiring approval.")
 
         try:
+            budget_exceeded_reason: str | None = None
+            budget_rule_id: str | None = None
+            budget_cfg = self.policy.config.call_budget_config
+            if decision == Decision.ALLOW and budget_cfg.is_active:
+                budget_key = tool_key(request.tool_name, request.mcp_server)
+                fallback_name = request.tool_name if request.mcp_server is not None else None
+                budget_res = self._state.reserve_call_budget(
+                    request.session_id,
+                    budget=budget_cfg,
+                    tool_key=budget_key,
+                    fallback_tool_name=fallback_name,
+                    now=check_time,
+                    observe_only=observe_budgets,
+                )
+                if not budget_res.allowed:
+                    if observe_budgets:
+                        budget_exceeded_reason = budget_res.reason
+                        budget_rule_id = budget_res.rule_id
+                        reasons.append(f"Observe mode: {budget_res.reason}")
+                    else:
+                        if consumed_grant is not None:
+                            with contextlib.suppress(Exception):
+                                self._state.restore_grant(consumed_grant, now=check_time)
+                            consumed_grant = None
+                            grant_id = None
+                        decision = Decision.DENY
+                        policy_id = budget_res.rule_id
+                        reasons.append(budget_res.reason)
+
             if decision == Decision.ALLOW:
                 # The result of this call will enter the agent's context: taint the session (the gateway defers
                 # this to record_tool_result_taint, once it knows whether the server actually replied).
@@ -835,6 +903,8 @@ class Authorizer:
                 taint_count=taint_count,
                 taint_level=taint_level,
                 args_sha256=eff_args_sha256,
+                budget_exceeded_reason=budget_exceeded_reason,
+                budget_rule_id=budget_rule_id,
             )
         except BaseException:
             # The caller gets an error, not ALLOW, so the call never runs: give the spent use back rather than
@@ -1128,6 +1198,8 @@ class Authorizer:
         taint_level: TaintLevel = TaintLevel.CLEAN,
         session_known: bool = True,
         args_sha256: str | None = None,
+        budget_exceeded_reason: str | None = None,
+        budget_rule_id: str | None = None,
     ) -> AuthorizationResult:
         server_known = self.policy.is_known_mcp_server(request.mcp_server)
         tool_known = server_known and self.policy.is_known_tool(request.tool_name, request.mcp_server)
@@ -1158,4 +1230,6 @@ class Authorizer:
             policy_id=policy_id,
             grant_id=grant_id,
             taint_level=taint_level,
+            budget_exceeded_reason=budget_exceeded_reason,
+            budget_rule_id=budget_rule_id,
         )

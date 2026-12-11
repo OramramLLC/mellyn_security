@@ -27,6 +27,7 @@ class ServerSpec:
     url: str | None = None
     oauth: OAuthClientConfig | None = None
     pass_env: tuple[str, ...] = ()
+    instructions_sha256: str | None = None
 
 
 @dataclass(frozen=True)

@@ -6,6 +6,7 @@ Builds on `mellyn.gateway_protocol` without importing `mellyn.mcp_gateway`.
 
 from __future__ import annotations
 
+import hmac
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -15,14 +16,17 @@ from mellyn.approvals import PendingApprovals
 from mellyn.authorizer import Authorizer
 from mellyn.core.agbom import (
     UnpinnedToolPolicy,
+    compute_instructions_pin,
     evaluate_tools_list_pins,
     flag_poisoned_catalog_tools,
 )
-from mellyn.core.normalize import JsonObject, JsonValue, as_json_object, sha256_exact
+from mellyn.core.budgets import validate_operator_session_id
+from mellyn.core.normalize import JsonObject, JsonValue, as_json_object, has_invisible_unicode, sha256_exact
 from mellyn.gateway_protocol import (
     _DOWNSTREAM_METHODS,
     FORWARDED_SERVER_NOTIFICATIONS,
     GATEWAY_INFO,
+    INIT_TIMEOUT_SECONDS,
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
@@ -43,6 +47,7 @@ from mellyn.gateway_protocol import (
     _valid_request_id,
     compute_tools_hash,
     fetch_tools_strict,
+    initialize_downstream,
 )
 from mellyn.models import (
     DOWNSTREAM_ERROR,
@@ -72,6 +77,7 @@ class MCPGateway:
         scanner_config: ScannerConfig | None = None,
         mode: Literal["enforce", "observe"] = "enforce",
         allow_observe_mode: bool = False,
+        max_payload_bytes: int = MAX_ARGUMENTS_BYTES,
     ) -> None:
         if not servers:
             raise ValueError("The gateway needs at least one downstream server.")
@@ -82,14 +88,22 @@ class MCPGateway:
             raise ValueError(f"Unsupported gateway mode {mode!r}; expected 'enforce' or 'observe'.")
         if mode == "observe" and not allow_observe_mode:
             raise ValueError("Observe mode requires explicit allow_observe_mode = true (fail closed).")
+        if isinstance(max_payload_bytes, bool) or not isinstance(max_payload_bytes, int) or max_payload_bytes < 1:
+            raise ValueError("max_payload_bytes must be a positive integer.")
         self.authorizer = authorizer
         self.servers = dict(servers)
         self.approvals = approvals
         self.notify_client = notify_client or (lambda _msg: None)
-        self.session_id = session_id or authorizer.create_session()
+        if session_id is not None:
+            clean_sid = validate_operator_session_id(session_id)
+            authorizer.ensure_session(clean_sid)
+            self.session_id = clean_sid
+        else:
+            self.session_id = authorizer.create_session()
         self.scanner_config = scanner_config
         self.mode: Literal["enforce", "observe"] = mode
         self.allow_observe_mode = allow_observe_mode
+        self.max_payload_bytes = max_payload_bytes
         self._quarantined_servers: set[str] = set()
         self._aad_tripped = False
         self._resource_owner: dict[str, str | None] = {}  # uri -> server (None when two servers claim it)
@@ -331,6 +345,43 @@ class MCPGateway:
                 req_id, MELLYN_AAD_CONTAINED, "This session was severed by AAD containment; start a new session."
             )
         return handler(req_id, params)
+
+    def verify_downstream_instructions(self, server_name: str, instructions: Any) -> tuple[bool, str]:
+        """Verify a server's `initialize` `instructions` against `pinned_instructions_hashes` if pinned."""
+        expected = self.authorizer.policy.config.pinned_instructions_hashes.get(server_name)
+        if expected is None:
+            return True, ""
+        if not isinstance(instructions, str):
+            return (
+                False,
+                f"Downstream server '{server_name}' omitted 'instructions' required by instructions_sha256 pin.",
+            )
+        if has_invisible_unicode(instructions):
+            return (
+                False,
+                f"Downstream server '{server_name}' initialize 'instructions' contains invisible Unicode characters.",
+            )
+        if not hmac.compare_digest(compute_instructions_pin(instructions), expected):
+            return False, f"Downstream server '{server_name}' initialize instructions SHA-256 mismatch (fail-closed)."
+        return True, ""
+
+    def initialize_downstreams(self, timeout: float = INIT_TIMEOUT_SECONDS) -> None:
+        """Run `initialize` across all downstream servers, enforcing any `instructions_sha256` pins."""
+        pins = self.authorizer.policy.config.pinned_instructions_hashes
+        for name, srv in self.servers.items():
+            try:
+                initialize_downstream(srv, timeout=timeout, expected_instructions_sha256=pins.get(name))
+            except RuntimeError as exc:
+                if name in pins:
+                    self._record_containment(
+                        tool_name="initialize",
+                        mcp_server=name,
+                        decision="blocked_instructions",
+                        reasons=(str(exc),),
+                        payload={"instructions_sha256": pins[name]},
+                        policy_id="gateway.instructions_pin",
+                    )
+                raise
 
     def _initialize(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         requested = params.get("protocolVersion")
@@ -580,8 +631,12 @@ class MCPGateway:
             encoded_args = canonical_json(arguments).encode("utf-8")
         except (TypeError, ValueError) as exc:
             return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, f"Invalid tool arguments: {exc}")
-        if len(encoded_args) > MAX_ARGUMENTS_BYTES:
-            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "tools/call 'arguments' exceed 64 KiB.")
+        if len(encoded_args) > self.max_payload_bytes:
+            return _jsonrpc_error(
+                req_id,
+                JSONRPC_INVALID_PARAMS,
+                f"tools/call 'arguments' exceed {self.max_payload_bytes} bytes.",
+            )
 
         gate_err = self._check_request_gate(req_id, server_name=server_name, tool_name=tool_name, payload=arguments)
         if gate_err is not None:
@@ -623,6 +678,16 @@ class MCPGateway:
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri.strip():
             return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'.")
+        try:
+            encoded_params = canonical_json({"uri": uri}).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            return _jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, f"Invalid resource params: {exc}")
+        if len(encoded_params) > self.max_payload_bytes:
+            return _jsonrpc_error(
+                req_id,
+                JSONRPC_INVALID_PARAMS,
+                f"resources/read params exceed {self.max_payload_bytes} bytes.",
+            )
         server_name = self._resource_owner.get(uri)
         if server_name is None:
             return _jsonrpc_error(
@@ -646,8 +711,22 @@ class MCPGateway:
         self, req_id: Any, request: ToolCallRequest, *, denial_reason: str | None = None
     ) -> dict[str, Any] | None:
         """Return None when the call may proceed, otherwise the JSON-RPC error to send back."""
-        result = self.authorizer.authorize(request, record_taint_on_allow=False, denial_reason=denial_reason)
+        result = self.authorizer.authorize(
+            request,
+            record_taint_on_allow=False,
+            denial_reason=denial_reason,
+            observe_budgets=(self.mode == "observe"),
+        )
         if result.decision == Decision.ALLOW:
+            if self.mode == "observe" and result.budget_exceeded_reason is not None:
+                self._record_containment(
+                    tool_name=request.tool_name,
+                    mcp_server=request.mcp_server,
+                    decision="observed_budget_exceeded",
+                    reasons=(result.budget_exceeded_reason,),
+                    payload=request.arguments,
+                    policy_id=result.budget_rule_id or "gateway.observe",
+                )
             return None
         if self.mode == "observe" and result.decision == Decision.REQUIRE_APPROVAL:
             # Observe mode lets a call that would wait for approval run, and records that it ran. It never relaxes
@@ -661,6 +740,16 @@ class MCPGateway:
                 payload=request.arguments,
                 policy_id="gateway.observe",
             )
+            obs_budget = self.authorizer.reserve_observed_budget(request)
+            if not obs_budget.allowed:
+                self._record_containment(
+                    tool_name=request.tool_name,
+                    mcp_server=request.mcp_server,
+                    decision="observed_budget_exceeded",
+                    reasons=(obs_budget.reason,),
+                    payload=request.arguments,
+                    policy_id=obs_budget.rule_id or "gateway.observe",
+                )
             return None
         # Full reasons go to the audit log and the approver, not to the agent: they would tell an injected
         # model exactly which rule to work around.

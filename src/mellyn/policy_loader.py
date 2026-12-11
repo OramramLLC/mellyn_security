@@ -37,11 +37,16 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "server_presets",
         "pinned_tool_hashes",
         "pinned_per_tool_hashes",
+        "pinned_instructions_hashes",
         "unpinned_tool_policy",
         "scoped_rules",
         "injection_escalate_threshold",
         "injection_deny_threshold",
         "deny_on_dlp_secret",
+        "max_tool_calls_per_session",
+        "max_calls_per_tool",
+        "burst_window_seconds",
+        "max_calls_per_burst_window",
     }
 )
 
@@ -404,6 +409,45 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
     if not isinstance(deny_on_dlp_secret, bool):
         raise PolicyLoadError("Policy field 'deny_on_dlp_secret' must be a boolean.")
 
+    pinned_instructions_hashes = (
+        {k: v.lower() for k, v in _require_str_map(data, "pinned_instructions_hashes").items()}
+        if "pinned_instructions_hashes" in data
+        else {}
+    )
+
+    max_tool_calls_per_session: int | None = None
+    if "max_tool_calls_per_session" in data:
+        raw_total = data["max_tool_calls_per_session"]
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 1:
+            raise PolicyLoadError("Policy field 'max_tool_calls_per_session' must be a positive integer.")
+        max_tool_calls_per_session = raw_total
+
+    max_calls_per_tool: dict[str, int] = {}
+    if "max_calls_per_tool" in data:
+        raw_tool_budgets = data["max_calls_per_tool"]
+        if not isinstance(raw_tool_budgets, Mapping):
+            raise PolicyLoadError("Policy field 'max_calls_per_tool' must map tool keys to positive integers.")
+        for k, v in raw_tool_budgets.items():
+            if not isinstance(k, str) or not k.strip() or isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise PolicyLoadError(
+                    "Policy field 'max_calls_per_tool' entries must map non-empty tool keys to positive integers."
+                )
+            max_calls_per_tool[k.strip()] = v
+
+    burst_window_seconds: float | None = None
+    if "burst_window_seconds" in data:
+        raw_bws = data["burst_window_seconds"]
+        if isinstance(raw_bws, bool) or not isinstance(raw_bws, int | float) or raw_bws <= 0.0:
+            raise PolicyLoadError("Policy field 'burst_window_seconds' must be a finite positive number.")
+        burst_window_seconds = float(raw_bws)
+
+    max_calls_per_burst_window: int | None = None
+    if "max_calls_per_burst_window" in data:
+        raw_bwc = data["max_calls_per_burst_window"]
+        if isinstance(raw_bwc, bool) or not isinstance(raw_bwc, int) or raw_bwc < 1:
+            raise PolicyLoadError("Policy field 'max_calls_per_burst_window' must be a positive integer.")
+        max_calls_per_burst_window = raw_bwc
+
     try:
         return PolicyConfig(
             tool_risk_tiers=tool_risk_tiers,
@@ -411,6 +455,7 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
             server_presets=server_presets,
             pinned_tool_hashes=pinned_tool_hashes,
             pinned_per_tool_hashes=pinned_per_tool_hashes,
+            pinned_instructions_hashes=pinned_instructions_hashes,
             unpinned_tool_policy=unpinned_tool_policy,
             allowed_mcp_servers=allowed_mcp_servers,
             trusted_mcp_servers=trusted_mcp_servers,
@@ -424,6 +469,10 @@ def parse_policy_dict(data: Mapping[str, Any]) -> PolicyConfig:
             injection_escalate_threshold=escalate,
             injection_deny_threshold=deny,
             deny_on_dlp_secret=deny_on_dlp_secret,
+            max_tool_calls_per_session=max_tool_calls_per_session,
+            max_calls_per_tool=max_calls_per_tool,
+            burst_window_seconds=burst_window_seconds,
+            max_calls_per_burst_window=max_calls_per_burst_window,
         )
     except ValueError as exc:
         raise PolicyLoadError(str(exc)) from exc

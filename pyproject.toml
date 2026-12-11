@@ -101,6 +101,7 @@ module = [
     "mellyn.transport.framing",
     "mellyn.egress.guards",
     "mellyn.core.arg_rules",
+    "mellyn.core.budgets",
     "mellyn.core.normalize",
     "mellyn.credentials",
     "mellyn.egress_proxy",

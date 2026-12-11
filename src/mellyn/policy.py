@@ -13,6 +13,7 @@ from mellyn.core.arg_rules import (
     CompiledArgRules,
     compile_arg_rules,
 )
+from mellyn.core.budgets import CallBudgetConfig
 from mellyn.models import Decision, RiskTier, TaintLevel, ToolCallRequest, canonical_json_value
 
 DEFAULT_TOOL_RISK_TIERS: dict[str, RiskTier] = {
@@ -641,8 +642,36 @@ class PolicyConfig:
     injection_escalate_threshold: float = 0.70
     injection_deny_threshold: float = 0.90
     deny_on_dlp_secret: bool = True
+    pinned_instructions_hashes: Mapping[str, str] = field(default_factory=dict)
+    max_tool_calls_per_session: int | None = None
+    max_calls_per_tool: Mapping[str, int] = field(default_factory=dict)
+    burst_window_seconds: float | None = None
+    max_calls_per_burst_window: int | None = None
+    _compiled_budget: CallBudgetConfig = field(init=False, repr=False, compare=False)
+
+    @property
+    def call_budget_config(self) -> CallBudgetConfig:
+        """Validated shared call budget limits for this policy."""
+        return self._compiled_budget
 
     def __post_init__(self) -> None:
+        for srv, digest in self.pinned_instructions_hashes.items():
+            if not isinstance(srv, str) or not srv:
+                raise ValueError("pinned_instructions_hashes server keys must be non-empty strings.")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(
+                    f"pinned_instructions_hashes['{srv}'] must be a 64-character lowercase hex SHA-256 digest."
+                )
+        object.__setattr__(
+            self,
+            "_compiled_budget",
+            CallBudgetConfig(
+                max_tool_calls_per_session=self.max_tool_calls_per_session,
+                max_calls_per_tool=self.max_calls_per_tool,
+                burst_window_seconds=self.burst_window_seconds,
+                max_calls_per_burst_window=self.max_calls_per_burst_window,
+            ),
+        )
         for srv, preset in self.server_presets.items():
             if preset not in MCP_CAPABILITY_PRESETS:
                 raise ValueError(
@@ -708,6 +737,7 @@ class PolicyEngine:
         configured_servers.update(self.config.server_presets)
         configured_servers.update(self.config.pinned_tool_hashes)
         configured_servers.update(self.config.pinned_per_tool_hashes)
+        configured_servers.update(self.config.pinned_instructions_hashes)
         for key in (*self.config.tool_risk_tiers, *self.config.tool_capabilities):
             if "/" in key:
                 srv, _, _ = key.partition("/")

@@ -29,6 +29,7 @@ from mellyn.core.audit_signing import (
     load_hmac_signer_from_env,
     load_ledger_key_migration_from_env,
 )
+from mellyn.core.budgets import validate_operator_session_id
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 from mellyn.credentials import CredentialConfig, CredentialConfigError, Role
 from mellyn.egress import WorkspaceConfigError, check_workspace_root
@@ -312,6 +313,11 @@ def _build_gateway_parser() -> argparse.ArgumentParser:
         help="Bind address for approval server (127.0.0.1 default; 0.0.0.0 inside isolated internal container)",
     )
     parser.add_argument(
+        "--session-id",
+        default=None,
+        help="Operator-specified persistent session ID (requires [runtime].state_db; never client-chosen)",
+    )
+    parser.add_argument(
         "--gateway-user",
         default=os.environ.get("MELLYN_GATEWAY_USER", "").strip() or None,
         help="POSIX user/UID the gateway drops to after spawning isolated downstream servers",
@@ -385,6 +391,21 @@ def main(argv: list[str] | None = None) -> int:
     if raw_audit_path is None:
         print("Gateway requires --audit-log (or [runtime].audit_log in mellyn.toml).", file=sys.stderr)
         return 2
+
+    raw_session_id = args.session_id if args.session_id is not None else unified.runtime.session_id
+    effective_session_id: str | None = None
+    if raw_session_id is not None:
+        try:
+            effective_session_id = validate_operator_session_id(raw_session_id)
+        except ValueError as exc:
+            print(f"Gateway session ID rejected (fail-closed): {exc}", file=sys.stderr)
+            return 2
+        if unified.runtime.state_db is None:
+            print(
+                "Gateway --session-id (or [runtime].session_id) requires [runtime].state_db (fail-closed).",
+                file=sys.stderr,
+            )
+            return 2
 
     if policy.allowed_mcp_servers is None:
         print("Gateway mode requires 'allowed_mcp_servers' in the policy (fail-closed).", file=sys.stderr)
@@ -525,17 +546,42 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         for srv in servers.values():
-            initialize_downstream(srv)
+            expected_instr_pin = policy.pinned_instructions_hashes.get(srv.name)
+            try:
+                initialize_downstream(srv, expected_instructions_sha256=expected_instr_pin)
+            except RuntimeError as exc:
+                if expected_instr_pin is not None:
+                    authorizer.audit.record_containment(
+                        session_id=effective_session_id or "startup",
+                        tool_name="initialize",
+                        mcp_server=srv.name,
+                        decision="blocked_instructions",
+                        reasons=(str(exc),),
+                        payload={"instructions_sha256": expected_instr_pin},
+                        enforcement_mode=effective_mode,
+                        policy_id="gateway.instructions_pin",
+                    )
+                raise
+        effective_max_payload_bytes = (
+            unified.runtime.max_payload_bytes if unified.runtime.max_payload_bytes is not None else MAX_ARGUMENTS_BYTES
+        )
         gateway = MCPGateway(
             authorizer=authorizer,
             servers=servers,
             approvals=approvals,
             notify_client=notify_client,
+            session_id=effective_session_id,
             scanner_config=unified.scanner,
             mode=effective_mode,
             allow_observe_mode=unified.runtime.allow_observe_mode,
+            max_payload_bytes=effective_max_payload_bytes,
         )
-        return run_stdio_proxy(gateway=gateway, client_in=sys.stdin, client_out=sys.stdout)
+        return run_stdio_proxy(
+            gateway=gateway,
+            client_in=sys.stdin,
+            client_out=sys.stdout,
+            max_line_bytes=max(MAX_LINE_BYTES, effective_max_payload_bytes + 4096),
+        )
     except (OSError, RuntimeError, ValueError, AuditChainError, StateStoreError, OAuthError) as exc:
         print(f"Gateway stopped (fail-closed): {exc}", file=sys.stderr)
         return 2
