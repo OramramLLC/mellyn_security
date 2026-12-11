@@ -22,13 +22,16 @@ import argparse
 import contextlib
 import hmac
 import json
+import math
 import secrets
 import socket
 import sys
 import threading
+import time
 import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from email.message import Message
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +44,14 @@ from mellyn.core.audit_storage import LedgerIntegrityError
 from mellyn.core.normalize import JsonObject, as_json_object
 from mellyn.core.strict_input import StrictJsonError, parse_content_length, strict_json_loads
 from mellyn.onboarding import OnboardingError, ServerLaunchSpec, build_cli_stdio_launch_spec
+from mellyn.ui.approvals_api import (
+    DEFAULT_MAX_APPROVALS_PER_MINUTE,
+    DEFAULT_UI_APPROVER_ACTOR,
+    MAX_APPROVALS_PER_MINUTE_CAP,
+    ApprovalsApiService,
+    ApprovalsUiConfigError,
+    load_approver_key_from_options,
+)
 from mellyn.ui.audit_api import LedgerRegistry
 from mellyn.ui.onboarding_api import OnboardingApiService
 
@@ -53,6 +64,9 @@ DEFAULT_REQUEST_DEADLINE_SECONDS = 30.0
 MAX_JSON_BODY_BYTES = 64 * 1024
 SESSION_COOKIE_NAME = "mellyn_ui_session"
 CSRF_HEADER_NAME = "X-Mellyn-CSRF"
+DEFAULT_SESSION_TTL_SECONDS = 3600
+MIN_SESSION_TTL_SECONDS = 60
+MAX_SESSION_TTL_SECONDS = 28800
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
@@ -60,6 +74,7 @@ _STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/approvals.js": ("approvals.js", "application/javascript; charset=utf-8"),
     "/audit.js": ("audit.js", "application/javascript; charset=utf-8"),
     "/onboarding.js": ("onboarding.js", "application/javascript; charset=utf-8"),
 }
@@ -89,6 +104,8 @@ _SAFE_HTTP_ERRORS: dict[int, str] = {
     int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE): "Request body too large.",
     int(HTTPStatus.REQUEST_URI_TOO_LONG): "Request URI too long.",
     int(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE): "Request header fields too large.",
+    int(HTTPStatus.TOO_MANY_REQUESTS): "Too many requests.",
+    int(HTTPStatus.BAD_GATEWAY): "Upstream service unavailable.",
     int(HTTPStatus.SERVICE_UNAVAILABLE): "Service busy.",
     int(HTTPStatus.HTTP_VERSION_NOT_SUPPORTED): "HTTP version not supported.",
 }
@@ -101,22 +118,51 @@ class _ReadableBinaryStream(Protocol):
 ExtraApiHandler = Callable[[str, str, JsonObject], tuple[int, JsonObject] | None]
 
 
+def _format_epoch_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass(frozen=True, slots=True)
 class UiSession:
-    """Authenticated browser session bound to an `HttpOnly` cookie and a per-session CSRF token."""
+    """Authenticated browser session bound to an `HttpOnly` cookie, CSRF token, and finite TTL."""
 
     session_id: str
     csrf_token: str
+    created_monotonic: float
+    expires_monotonic: float
+    expires_epoch: float
 
 
 class UiSessionManager:
-    """Thread-safe one-time bootstrap code + session cookie + CSRF token manager."""
+    """Thread-safe one-time bootstrap code + expiring session cookie + CSRF token manager."""
 
-    def __init__(self, *, bootstrap_code: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        bootstrap_code: str | None = None,
+        session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        if (
+            isinstance(session_ttl_seconds, bool)
+            or not isinstance(session_ttl_seconds, int | float)
+            or not math.isfinite(float(session_ttl_seconds))
+            or float(session_ttl_seconds) <= 0.0
+            or float(session_ttl_seconds) > MAX_SESSION_TTL_SECONDS
+        ):
+            raise ValueError(f"session_ttl_seconds must be > 0 and <= {MAX_SESSION_TTL_SECONDS}.")
         self._lock = threading.Lock()
         self._bootstrap_code: str | None = bootstrap_code or secrets.token_urlsafe(32)
         self._bootstrap_consumed = False
+        self._session_ttl_seconds = float(session_ttl_seconds)
+        self._clock = clock
+        self._wall_clock = wall_clock
         self._sessions: dict[str, UiSession] = {}
+
+    @property
+    def session_ttl_seconds(self) -> float:
+        return self._session_ttl_seconds
 
     @property
     def bootstrap_code(self) -> str | None:
@@ -134,26 +180,52 @@ class UiSessionManager:
                 return None
             self._bootstrap_consumed = True
             self._bootstrap_code = None
+            now_mono = self._clock()
+            now_wall = self._wall_clock()
             session = UiSession(
                 session_id=secrets.token_urlsafe(32),
                 csrf_token=secrets.token_urlsafe(32),
+                created_monotonic=now_mono,
+                expires_monotonic=now_mono + self._session_ttl_seconds,
+                expires_epoch=now_wall + self._session_ttl_seconds,
             )
             self._sessions[session.session_id] = session
             return session
 
     def authenticate_cookie(self, cookie_header: str | None) -> UiSession | None:
-        """Validate `mellyn_ui_session` cookie using constant-time digest comparison."""
+        """Validate `mellyn_ui_session` cookie using constant-time digest comparison and enforce expiry."""
         if not cookie_header:
             return None
         candidate = _extract_cookie(cookie_header, SESSION_COOKIE_NAME)
         if not candidate:
             return None
         with self._lock:
+            now_mono = self._clock()
+            expired_ids: list[str] = []
             matched: UiSession | None = None
             for sid, sess in self._sessions.items():
-                if hmac.compare_digest(candidate, sid):
+                is_match = hmac.compare_digest(candidate, sid)
+                if now_mono >= sess.expires_monotonic:
+                    expired_ids.append(sid)
+                elif is_match:
                     matched = sess
+            for sid in expired_ids:
+                self._sessions.pop(sid, None)
             return matched
+
+    def is_active(self, session_id: str) -> bool:
+        """Return True iff `session_id` is still registered and unexpired."""
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is None:
+                return False
+            if self._clock() >= sess.expires_monotonic:
+                self._sessions.pop(session_id, None)
+                return False
+            return True
+
+    def remaining_seconds(self, session: UiSession) -> int:
+        return max(0, int(session.expires_monotonic - self._clock()))
 
     @staticmethod
     def validate_csrf(session: UiSession, token: str | None) -> bool:
@@ -265,6 +337,11 @@ class MellynUiServer(ThreadingHTTPServer):
         sse_heartbeat_interval: float = 15.0,
         extra_api_handler: ExtraApiHandler | None = None,
         has_onboarding: bool = False,
+        approvals_api_handler: ExtraApiHandler | None = None,
+        has_approvals: bool = False,
+        session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         if host != LOOPBACK_HOST:
             raise ValueError(f"Mellyn UI server may bind ONLY to {LOOPBACK_HOST!r}, refusing {host!r}.")
@@ -278,7 +355,12 @@ class MellynUiServer(ThreadingHTTPServer):
             raise ValueError("request_deadline_seconds must be positive.")
 
         self.registry = registry
-        self.sessions = UiSessionManager(bootstrap_code=bootstrap_code)
+        self.sessions = UiSessionManager(
+            bootstrap_code=bootstrap_code,
+            session_ttl_seconds=session_ttl_seconds,
+            clock=clock,
+            wall_clock=wall_clock,
+        )
         self._conn_semaphore = threading.BoundedSemaphore(max_connections)
         self._sse_semaphore = threading.BoundedSemaphore(max_sse_streams)
         self.request_deadline_seconds = float(request_deadline_seconds)
@@ -287,6 +369,8 @@ class MellynUiServer(ThreadingHTTPServer):
         self.stop_event = threading.Event()
         self.extra_api_handler = extra_api_handler
         self.has_onboarding = bool(has_onboarding or extra_api_handler is not None)
+        self.approvals_api_handler = approvals_api_handler
+        self.has_approvals = bool(has_approvals or approvals_api_handler is not None)
         super().__init__((host, port), _MellynUiRequestHandler)
 
     def server_bind(self) -> None:
@@ -473,11 +557,33 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
         return parsed.path, query_pairs
 
     def _require_cookie_session(self) -> UiSession | None:
-        session = self.server.sessions.authenticate_cookie(self.headers.get("Cookie"))
+        cookie_header = self.headers.get("Cookie")
+        session = self.server.sessions.authenticate_cookie(cookie_header)
         if session is None:
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required."})
+            extra_headers: tuple[tuple[str, str], ...] = ()
+            if cookie_header and _extract_cookie(cookie_header, SESSION_COOKIE_NAME):
+                cleared = f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                extra_headers = (("Set-Cookie", cleared),)
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "Authentication required or session expired."},
+                extra_headers=extra_headers,
+            )
             return None
         return session
+
+    def _session_payload(self, session: UiSession) -> JsonObject:
+        return {
+            "authenticated": True,
+            "csrf_token": session.csrf_token,
+            "expires_at": _format_epoch_utc(session.expires_epoch),
+            "ttl_seconds": self.server.sessions.remaining_seconds(session),
+            "capabilities": {
+                "audit": True,
+                "onboarding": self.server.has_onboarding,
+                "approvals": self.server.has_approvals,
+            },
+        }
 
     def _require_write_csrf_and_origin(self, session: UiSession) -> bool:
         if not _is_valid_loopback_origin(self.headers.get("Origin"), self.server.actual_port):
@@ -527,7 +633,7 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_bytes(HTTPStatus.OK, content_type, raw, cache_control="no-cache")
 
-    def _handle_sse_stream(self, ledger_id: str) -> None:
+    def _handle_sse_stream(self, ledger_id: str, session_id: str) -> None:
         iterator = self.server.registry.stream_ledger_events(
             ledger_id,
             stop_event=self.server.stop_event,
@@ -555,6 +661,10 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
 
             for event_name, payload in iterator:
                 if self.server.stop_event.is_set():
+                    break
+                if not self.server.sessions.is_active(session_id):
+                    self.wfile.write(b'event: session_expired\ndata: {"reason": "UI session expired."}\n\n')
+                    self.wfile.flush()
                     break
                 if event_name == "heartbeat":
                     frame = b": heartbeat\n\n"
@@ -588,14 +698,7 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/session":
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "authenticated": True,
-                    "csrf_token": session.csrf_token,
-                    "capabilities": {"audit": True, "onboarding": self.server.has_onboarding},
-                },
-            )
+            self._send_json(HTTPStatus.OK, self._session_payload(session))
             return
 
         if path == "/api/v1/ledgers":
@@ -647,13 +750,20 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             if action == "stream":
-                self._handle_sse_stream(ledger_id)
+                self._handle_sse_stream(ledger_id, session.session_id)
                 return
 
         if self.server.extra_api_handler is not None:
             handled = self.server.extra_api_handler("GET", path, {})
             if handled is not None:
                 status_code, resp_body = handled
+                self._send_json(status_code, resp_body)
+                return
+
+        if self.server.approvals_api_handler is not None:
+            handled_apr = self.server.approvals_api_handler("GET", path, {})
+            if handled_apr is not None:
+                status_code, resp_body = handled_apr
                 self._send_json(status_code, resp_body)
                 return
 
@@ -696,14 +806,13 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
             if session is None:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or already used bootstrap code."})
                 return
-            cookie_val = f"{SESSION_COOKIE_NAME}={session.session_id}; HttpOnly; SameSite=Strict; Path=/"
+            max_age = max(1, int(self.server.sessions.session_ttl_seconds))
+            cookie_val = (
+                f"{SESSION_COOKIE_NAME}={session.session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+            )
             self._send_json(
                 HTTPStatus.OK,
-                {
-                    "authenticated": True,
-                    "csrf_token": session.csrf_token,
-                    "capabilities": {"audit": True, "onboarding": self.server.has_onboarding},
-                },
+                self._session_payload(session),
                 extra_headers=(("Set-Cookie", cookie_val),),
             )
             return
@@ -732,6 +841,13 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
             handled = self.server.extra_api_handler("POST", path, body)
             if handled is not None:
                 status_code, resp_body = handled
+                self._send_json(status_code, resp_body)
+                return
+
+        if self.server.approvals_api_handler is not None:
+            handled_apr = self.server.approvals_api_handler("POST", path, body)
+            if handled_apr is not None:
+                status_code, resp_body = handled_apr
                 self._send_json(status_code, resp_body)
                 return
 
@@ -826,6 +942,48 @@ def _build_parser() -> argparse.ArgumentParser:
             "(requires '-- <argv...>')."
         ),
     )
+    parser.add_argument(
+        "--session-ttl",
+        type=int,
+        default=DEFAULT_SESSION_TTL_SECONDS,
+        help=(
+            f"Browser UI session lifetime in seconds ({MIN_SESSION_TTL_SECONDS}..{MAX_SESSION_TTL_SECONDS}, "
+            f"default: {DEFAULT_SESSION_TTL_SECONDS})."
+        ),
+    )
+    parser.add_argument(
+        "--approval-url",
+        default=None,
+        help=(
+            "Opt-in loopback approval server URL (http://127.0.0.1:<port>) to enable the number-matched "
+            "Approvals tab. Disabled (read-only) by default."
+        ),
+    )
+    parser.add_argument(
+        "--approver-key-file",
+        type=Path,
+        default=None,
+        help="Path to a non-symlink file holding the approver API key for --approval-url.",
+    )
+    parser.add_argument(
+        "--approver-key-env",
+        default=None,
+        help="Name of the environment variable holding the approver API key for --approval-url.",
+    )
+    parser.add_argument(
+        "--approver-actor",
+        default=DEFAULT_UI_APPROVER_ACTOR,
+        help=f"Default actor identity stamped on browser-confirmed approvals (default: {DEFAULT_UI_APPROVER_ACTOR}).",
+    )
+    parser.add_argument(
+        "--max-approvals-per-minute",
+        type=int,
+        default=DEFAULT_MAX_APPROVALS_PER_MINUTE,
+        help=(
+            f"Per-minute browser approval rate limit (1..{MAX_APPROVALS_PER_MINUTE_CAP}, "
+            f"default: {DEFAULT_MAX_APPROVALS_PER_MINUTE})."
+        ),
+    )
     return parser
 
 
@@ -859,6 +1017,47 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("mellyn ui: '-- <command...>' requires '--inspect NAME'.\n")
         return 2
 
+    if args.session_ttl < MIN_SESSION_TTL_SECONDS or args.session_ttl > MAX_SESSION_TTL_SECONDS:
+        sys.stderr.write(
+            f"mellyn ui: --session-ttl must be between {MIN_SESSION_TTL_SECONDS} and "
+            f"{MAX_SESSION_TTL_SECONDS} seconds.\n"
+        )
+        return 2
+
+    if args.max_approvals_per_minute < 1 or args.max_approvals_per_minute > MAX_APPROVALS_PER_MINUTE_CAP:
+        sys.stderr.write(
+            f"mellyn ui: --max-approvals-per-minute must be between 1 and {MAX_APPROVALS_PER_MINUTE_CAP}.\n"
+        )
+        return 2
+
+    has_key_opt = args.approver_key_file is not None or args.approver_key_env is not None
+    if args.approval_url is not None and not has_key_opt:
+        sys.stderr.write("mellyn ui: --approval-url requires --approver-key-file or --approver-key-env.\n")
+        return 2
+    if args.approval_url is None and has_key_opt:
+        sys.stderr.write("mellyn ui: --approver-key-file / --approver-key-env require --approval-url.\n")
+        return 2
+    if args.approver_key_file is not None and args.approver_key_env is not None:
+        sys.stderr.write("mellyn ui: specify either --approver-key-file or --approver-key-env, not both.\n")
+        return 2
+
+    approvals_service: ApprovalsApiService | None = None
+    if args.approval_url is not None:
+        try:
+            approver_key = load_approver_key_from_options(
+                key_file=args.approver_key_file,
+                key_env=args.approver_key_env,
+            )
+            approvals_service = ApprovalsApiService(
+                approval_url=args.approval_url,
+                approver_key=approver_key,
+                default_actor=args.approver_actor,
+                max_approvals_per_minute=int(args.max_approvals_per_minute),
+            )
+        except (ApprovalsUiConfigError, ValueError) as exc:
+            sys.stderr.write(f"mellyn ui: {exc}\n")
+            return 2
+
     verifier: LedgerVerifier | None
     try:
         verifier = (
@@ -891,8 +1090,11 @@ def main(argv: list[str] | None = None) -> int:
             port=int(args.port),
             extra_api_handler=onboarding_service.handle_request,
             has_onboarding=True,
+            approvals_api_handler=approvals_service.handle_request if approvals_service is not None else None,
+            has_approvals=approvals_service is not None,
+            session_ttl_seconds=int(args.session_ttl),
         )
-    except (LedgerIntegrityError, OnboardingError, ValueError, OSError) as exc:
+    except (LedgerIntegrityError, OnboardingError, ApprovalsUiConfigError, ValueError, OSError) as exc:
         sys.stderr.write(f"mellyn ui: {exc}\n")
         return 2
 
@@ -914,10 +1116,13 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "CSRF_HEADER_NAME",
+    "DEFAULT_SESSION_TTL_SECONDS",
     "DEFAULT_UI_PORT",
     "LOOPBACK_HOST",
+    "MAX_SESSION_TTL_SECONDS",
     "MAX_SSE_STREAMS",
     "MAX_UI_CONNECTIONS",
+    "MIN_SESSION_TTL_SECONDS",
     "MellynUiServer",
     "SESSION_COOKIE_NAME",
     "UiSession",

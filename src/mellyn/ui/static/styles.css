@@ -723,3 +723,81 @@ pre.code-block {
   padding: 3px 6px;
   font-size: 12px;
 }
+
+.apr-sidebar-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.apr-provenance {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.apr-fact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.apr-fact-label {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.challenge-box {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.challenge-code {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--info-bg);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+  font-family: var(--mono);
+  font-size: 14px;
+  letter-spacing: 0.08em;
+}
+
+.apr-full-hash {
+  font-size: 11px;
+  margin: 0 0 10px 0;
+}
+
+.apr-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.apr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.lease-box {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.btn-approve {
+  background: var(--valid-bg);
+  border-color: rgba(34, 197, 94, 0.5);
+  color: #86efac;
+}
+
+.btn-danger {
+  background: var(--danger-bg);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
