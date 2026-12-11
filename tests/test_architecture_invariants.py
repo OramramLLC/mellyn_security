@@ -90,6 +90,7 @@ JSON_WIRE_MODULES = frozenset(
         "mellyn/approval_relay.py",
         "mellyn/approve.py",
         "mellyn/http_downstream.py",
+        "mellyn/import_cmd.py",
         "mellyn/mcp_gateway.py",
         "mellyn/oauth_client.py",
         "mellyn/oauth_flows.py",
@@ -640,6 +641,8 @@ class TestArchitectureInvariants(unittest.TestCase):
         stdlib_modules.extend(
             [
                 "mellyn.egress.guards",
+                "mellyn.doctor",
+                "mellyn.import_cmd",
                 "mellyn.scanner",
                 "mellyn.audit",
                 "mellyn.transport",

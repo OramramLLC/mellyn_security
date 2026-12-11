@@ -372,6 +372,11 @@ def main(argv: list[str] | None = None) -> int:
         check_workspace_root(args.workspace, require_mount=os.environ.get("MELLYN_REQUIRE_WORKSPACE_MOUNT") == "1")
     except (PolicyLoadError, WorkspaceConfigError, LegacyConfigError) as exc:
         print(f"Gateway config, policy or workspace rejected (fail-closed): {exc}", file=sys.stderr)
+        print(
+            f"Hint: run 'mellyn doctor --config {args.config} --workspace {args.workspace}' "
+            "to diagnose config, pins, executables, and env vars.",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -438,6 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         credentials = CredentialConfig.from_env(roles=frozenset({Role.APPROVER}))
     except CredentialConfigError as exc:
         print(f"Approvals disabled ({exc}); calls needing approval will be denied.", file=sys.stderr)
+        print(
+            "Hint: configure MELLYN_API_KEY_PEPPER and MELLYN_APPROVER_KEY_SHA256 "
+            "(e.g. via 'mellyn init --unified') to enable approvals.",
+            file=sys.stderr,
+        )
 
     approval_server: ApprovalHTTPServer | None = None
     servers: dict[str, Downstream] = {}
@@ -537,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             approval_server.start_in_background()
             print(f"Approvals: python -m mellyn.approve --url {approval_server.url} list", file=sys.stderr)
+            print(
+                f"Interactive watch: mellyn approve --url {approval_server.url} watch "
+                f"(or UI: mellyn ui --approval-url {approval_server.url} --approver-key-env MELLYN_APPROVER_KEY)",
+                file=sys.stderr,
+            )
 
         if effective_mode == "observe":
             print(

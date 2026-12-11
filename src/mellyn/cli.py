@@ -37,6 +37,8 @@ _GATEWAY_PIN_FLAGS = frozenset(
 _GATEWAY_PIN_PREFIXES = ("--name=", "--config=", "--preset=", "--cwd=", "--url=")
 
 _PASSTHROUGH_MODULES: dict[str, tuple[str, str | None]] = {
+    "import": ("mellyn.import_cmd", None),
+    "doctor": ("mellyn.doctor", None),
     "proxy": ("mellyn.mcp_gateway", None),
     "approve": ("mellyn.approve", None),
     "sync-egress": ("mellyn.egress_proxy", None),
@@ -51,11 +53,13 @@ usage: mellyn <command> [args...]
 Mellyn Security — Turn-Key MCP Security & Airlock CLI
 
 Setup & Control Plane:
-  init         Generate starter .env (digests only) & split configs or unified mellyn.toml (--unified)
+  import       Convert Claude Desktop / Cursor / VS Code MCP JSON into a pinned unified mellyn.toml
+  doctor       Validate config, workspace, executables, pins, env vars, audit ledger, and approvals
+  init         Generate starter .env (digests only) & split configs (deprecated) or unified mellyn.toml (--unified)
   presets      List curated SMB MCP server presets (filesystem, fetch, github, linear, slack, postgres)
   up           Validate .env + the containers' policy, sync squid.conf from it, and run docker compose up
   proxy        Run the multi-server MCP stdio security gateway
-  approve      List, approve, batch-review, or reject held gateway calls (Role.APPROVER)
+  approve      Watch, list, approve, stats, batch-review, or reject held gateway calls (Role.APPROVER)
   sync-egress  Regenerate deploy/egress/squid.conf from a policy TOML/JSON file
   version      Print the Mellyn Security version
 
@@ -174,6 +178,10 @@ def _cmd_init(argv: list[str]) -> int:
     else:
         print(f"  policy:  {res.policy_path} (folder mounted read-only into the containers; .env stays outside it)")
         print(f"  gateway: {res.gateway_path}")
+        print(
+            "  Note:    Split v1 configs are deprecated; use `mellyn import <client.json>` or "
+            "`mellyn init --unified` for unified mellyn.toml (schema_version = 2)."
+        )
         cfg_for_next = res.gateway_path
     if res.squid_path is not None:
         print(f"  squid:   {res.squid_path}")
