@@ -589,3 +589,137 @@ pre.code-block {
     border-bottom: 1px solid var(--border);
   }
 }
+
+.tab-nav {
+  display: flex;
+  gap: 6px;
+}
+
+.tab-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  background: var(--info-bg);
+  border-color: var(--accent);
+  color: #e0f2fe;
+}
+
+.global-alert {
+  margin: 12px 20px 0 20px;
+}
+
+.warning-note {
+  margin: 0 0 10px 0;
+  font-size: 12px;
+  color: #fecaca;
+}
+
+.onb-options-grid {
+  align-items: center;
+}
+
+.filter-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+  padding: 6px 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.status-NEW {
+  background: var(--info-bg);
+  color: #bae6fd;
+}
+
+.status-CHANGED {
+  background: var(--warn-bg);
+  color: #fcd34d;
+}
+
+.status-OK {
+  background: var(--valid-bg);
+  color: #86efac;
+}
+
+.status-REMOVED {
+  background: var(--danger-bg);
+  color: #fca5a5;
+}
+
+.preview-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.preview-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.preview-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.preview-card-head h3 {
+  margin: 0;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.diff-view {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-x: auto;
+}
+
+.diff-line {
+  white-space: pre;
+}
+
+.diff-add {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.diff-del {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.diff-hunk {
+  color: #7dd3fc;
+}
+
+.cell-select {
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+}

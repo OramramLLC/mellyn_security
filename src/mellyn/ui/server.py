@@ -39,7 +39,9 @@ from mellyn.core.audit_signing import LedgerVerifier, load_hmac_verifier_from_op
 from mellyn.core.audit_storage import LedgerIntegrityError
 from mellyn.core.normalize import JsonObject, as_json_object
 from mellyn.core.strict_input import StrictJsonError, parse_content_length, strict_json_loads
+from mellyn.onboarding import OnboardingError, ServerLaunchSpec, build_cli_stdio_launch_spec
 from mellyn.ui.audit_api import LedgerRegistry
+from mellyn.ui.onboarding_api import OnboardingApiService
 
 LOOPBACK_HOST: Literal["127.0.0.1"] = "127.0.0.1"
 DEFAULT_UI_PORT = 8787
@@ -58,6 +60,7 @@ _STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/audit.js": ("audit.js", "application/javascript; charset=utf-8"),
+    "/onboarding.js": ("onboarding.js", "application/javascript; charset=utf-8"),
 }
 
 _FORBIDDEN_QUERY_PARAM_KEYS = frozenset({"code", "token", "auth", "session", "key", "csrf", "hmac", "secret"})
@@ -803,13 +806,47 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the authenticated URL without attempting to open a system browser.",
     )
+    parser.add_argument(
+        "--inspect",
+        metavar="NAME",
+        default=None,
+        help=(
+            "Register one session-only stdio MCP server NAME for read-only onboarding inspection "
+            "(requires '-- <argv...>')."
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `mellyn ui`."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--" in raw_argv:
+        sep_idx = raw_argv.index("--")
+        ui_argv = raw_argv[:sep_idx]
+        inspect_argv = raw_argv[sep_idx + 1 :]
+        has_separator = True
+    else:
+        ui_argv = raw_argv
+        inspect_argv = []
+        has_separator = False
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(ui_argv)
+
+    launch_spec: ServerLaunchSpec | None = None
+    if args.inspect is not None:
+        if not has_separator or not inspect_argv:
+            sys.stderr.write("mellyn ui: --inspect NAME requires '-- <command...>' arguments.\n")
+            return 2
+        try:
+            launch_spec = build_cli_stdio_launch_spec(args.inspect, inspect_argv)
+        except OnboardingError as exc:
+            sys.stderr.write(f"mellyn ui: {exc}\n")
+            return 2
+    elif has_separator:
+        sys.stderr.write("mellyn ui: '-- <command...>' requires '--inspect NAME'.\n")
+        return 2
 
     verifier: LedgerVerifier | None
     try:
@@ -834,8 +871,17 @@ def main(argv: list[str] | None = None) -> int:
             verifier=verifier,
             config_path=args.config,
         )
-        server = MellynUiServer(registry=registry, port=int(args.port))
-    except (LedgerIntegrityError, ValueError, OSError) as exc:
+        onboarding_service = OnboardingApiService(
+            config_path=args.config,
+            session_launch_spec=launch_spec,
+        )
+        server = MellynUiServer(
+            registry=registry,
+            port=int(args.port),
+            extra_api_handler=onboarding_service.handle_request,
+            has_onboarding=True,
+        )
+    except (LedgerIntegrityError, OnboardingError, ValueError, OSError) as exc:
         sys.stderr.write(f"mellyn ui: {exc}\n")
         return 2
 

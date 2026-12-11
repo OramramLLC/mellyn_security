@@ -116,6 +116,7 @@ module = [
     "mellyn.scanner",
     "mellyn.ui",
     "mellyn.ui.audit_api",
+    "mellyn.ui.onboarding_api",
     "mellyn.ui.server",
     "mellyn.cli",
 ]
