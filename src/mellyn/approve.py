@@ -204,6 +204,27 @@ def format_pending_item(item: dict[str, Any], *, index: int | None = None, goal:
     return lines
 
 
+_RISKY_APPROVE_WORD = "approve"
+
+
+def approval_warnings(item: dict[str, Any], *, goal: str = "") -> list[str]:
+    """
+    Return reasons a held call needs a deliberate typed confirmation instead of a single keystroke.
+
+    An EXTERNAL-tainted session may be steered by injected content, and a target the user never mentioned is the
+    classic exfiltration shape; both are where a run of harmless prompts trains an approver to click through.
+    """
+    warnings: list[str] = []
+    if str(item.get("taint_level") or "").strip().lower() == "external":
+        warnings.append("This session has read EXTERNAL content; the call may be steered by injected instructions.")
+    if goal:
+        targets = [str(t) for t in item.get("sensitive_targets") or ()]
+        unseen = find_unseen_targets(goal, targets)
+        if unseen:
+            warnings.append(f"Targets not in your goal: {', '.join(terminal_safe(t) for t in unseen)}")
+    return warnings
+
+
 def run_watch_loop(
     *,
     actor: str,
@@ -277,6 +298,20 @@ def run_watch_loop(
                 print(f"Rejected {aid}.", file=out, flush=True)
             continue
         if choice in ("a", "approve"):
+            warnings = approval_warnings(item, goal=goal)
+            if warnings:
+                for warning in warnings:
+                    print(f"  ! {warning}", file=out, flush=True)
+                try:
+                    typed = input_fn(
+                        f"Type '{_RISKY_APPROVE_WORD}' to approve this call anyway (anything else cancels) > "
+                    )
+                except (EOFError, KeyboardInterrupt):
+                    print("\nWatcher stopped.", file=out, flush=True)
+                    return 0
+                if typed.strip().lower() != _RISKY_APPROVE_WORD:
+                    print("Approval cancelled; call remains pending.", file=out, flush=True)
+                    continue
             payload: dict[str, Any] = {
                 "approved_by": actor,
                 "ttl_seconds": ttl_seconds,

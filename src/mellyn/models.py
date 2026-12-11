@@ -343,6 +343,10 @@ class ApprovalGrant:
             return False
         if not resolved_rel_paths:
             return False
+        # Hidden files and directories are tool and agent configuration far more often than documents; a lease
+        # never covers them, matching the workspace doc-write allowance (`is_non_executable_write_target`).
+        if any(seg.startswith(".") for rel in resolved_rel_paths for seg in rel.split("/")):
+            return False
         return all(match_scoped_path_globs(rel, self.scope_path_globs) for rel in resolved_rel_paths)
 
 

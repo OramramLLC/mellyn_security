@@ -315,7 +315,7 @@
       </section>
 
       <div id="apr-detail-empty" class="empty-hint">
-        Select a held tool call on the left to inspect provenance and confirm its digest prefix.
+        Select a held tool call on the left to inspect its provenance and arguments before deciding.
       </div>
 
       <section id="apr-detail-body" class="preview-stack hidden">
@@ -329,21 +329,17 @@
 
         <div class="preview-card challenge-box">
           <div class="preview-card-head">
-            <h3>Number-Matched Confirmation</h3>
+            <h3>Read-the-Call Confirmation</h3>
           </div>
           <p class="warning-note">
-            Confirm by typing at least the first 6 hexadecimal characters of <code>arguments_sha256</code>:
-            <strong id="apr-hash-challenge" class="challenge-code"></strong>
+            To approve, read the call above and type <strong id="apr-confirm-hint"></strong>.
           </p>
           <p class="muted mono apr-full-hash">Full SHA-256: <span id="apr-hash-full"></span></p>
+          <p class="muted">Recorded in the audit ledger as <span id="apr-actor-label" class="mono"></span>.</p>
           <div class="apr-form-row">
             <label class="filter-field">
-              <span>Confirm hex prefix</span>
-              <input id="apr-confirm-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="6+ hex chars">
-            </label>
-            <label class="filter-field">
-              <span>Approver actor</span>
-              <input id="apr-actor-input" type="text" maxlength="128" autocomplete="off" placeholder="mellyn-ui">
+              <span>Confirmation</span>
+              <input id="apr-confirm-input" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="type it here">
             </label>
           </div>
           <div class="apr-actions">

@@ -35,7 +35,7 @@
     }
     var remainingSec = Math.max(0, Math.floor((sessionExpiresAtMs - Date.now()) / 1000));
     if (remainingSec <= 0) {
-      handleSessionExpiry("UI session expired. Restart or reopen the loopback URL with #code=... to start a fresh session.");
+      handleSessionExpiry();
       return;
     }
     var mins = Math.ceil(remainingSec / 60);
@@ -90,12 +90,16 @@
     }
   }
 
-  function handleSessionExpiry(message) {
+  var SESSION_ENDED_MESSAGE =
+    "Not signed in. Open the newest single-use sign-in link printed in the terminal running `mellyn ui` " +
+    "(a new one is printed whenever a session ends).";
+
+  function handleSessionExpiry() {
     approvalsConsole.setEnabled(false);
-    setAuthState(
-      false,
-      message || "Session expired or signed out. Open the loopback URL with #code=... to authenticate a new session."
-    );
+    setAuthState(false, SESSION_ENDED_MESSAGE);
+    // The server issues the replacement link when it next sees a request with no live session; make that request
+    // now rather than waiting for one. The 401 it returns is expected.
+    apiClient.get("/api/v1/session").catch(function () {});
   }
 
   function extractBootstrapCodeFromHash() {
@@ -218,17 +222,27 @@
     });
   });
 
-  authenticateSession()
-    .then(function () {
-      var tasks = [auditExplorer.refreshLedgers(), guidedOnboarding.refreshServers()];
-      if (approvalsEnabled) {
-        tasks.push(approvalsConsole.refreshPending());
-      }
-      return Promise.all(tasks);
-    })
-    .catch(function () {
-      handleSessionExpiry(
-        "No valid UI session. Open the exact loopback URL printed by `mellyn ui` (with #code=...) to authenticate."
-      );
-    });
+  function startConsole() {
+    return authenticateSession()
+      .then(function () {
+        var tasks = [auditExplorer.refreshLedgers(), guidedOnboarding.refreshServers()];
+        if (approvalsEnabled) {
+          tasks.push(approvalsConsole.refreshPending());
+        }
+        return Promise.all(tasks);
+      })
+      .catch(function () {
+        handleSessionExpiry();
+      });
+  }
+
+  // Opening a reissued sign-in link in a tab already on this page only changes the fragment, which does not
+  // reload the page, so pick the new code up here.
+  window.addEventListener("hashchange", function () {
+    if (/(^#|&)code=/.test(window.location.hash || "")) {
+      startConsole();
+    }
+  });
+
+  startConsole();
 })();
