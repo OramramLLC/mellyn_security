@@ -186,6 +186,7 @@ UNBOUND_PATH_ARG_NAMES: frozenset[str] = frozenset(
         "directory",
         "dir",
         "cwd",
+        "repo_path",
     }
 )
 
@@ -266,7 +267,16 @@ MCP_CAPABILITY_PRESETS: dict[str, dict[str, ToolCapability]] = {
         "get_user_profile",
         "list_users",
     ),
-    "postgres": _pure_tools("query", "list_tables", "describe_table", "list_schemas"),
+    "postgres": _pure_tools(
+        "query",
+        "execute_sql",
+        "list_tables",
+        "describe_table",
+        "list_schemas",
+        "list_objects",
+        "get_object_details",
+        "search_objects",
+    ),
 }
 
 
@@ -351,13 +361,20 @@ SMB_SERVER_PRESETS: dict[str, ServerPresetProfile] = {
             "list_tables": RiskTier.LOW,
             "describe_table": RiskTier.LOW,
             "list_schemas": RiskTier.LOW,
-            # `query` runs whatever SQL it is given: SELECT, but also DROP, UPDATE, or COPY ... TO PROGRAM on servers
-            # that are not truly read-only, and this preset cannot verify that. MEDIUM means it needs human approval
-            # once the session is tainted, so injected instructions cannot run SQL on their own.
+            "list_objects": RiskTier.LOW,
+            "get_object_details": RiskTier.LOW,
+            "search_objects": RiskTier.LOW,
+            # `query`/`execute_sql` run whatever SQL they are given: SELECT, but also DROP, UPDATE, or COPY ... TO
+            # PROGRAM on servers that are not truly read-only, and this preset cannot verify that. MEDIUM means they
+            # need human approval once the session is tainted, so injected instructions cannot run SQL on their own.
             "query": RiskTier.MEDIUM,
+            "execute_sql": RiskTier.MEDIUM,
         },
         example_command=("replace-with-your-postgres-mcp-server", "--readonly"),
-        description="Schema inspection LOW (tainting); arbitrary SQL `query` MEDIUM, needing approval once tainted.",
+        description=(
+            "Schema inspection LOW (tainting); arbitrary SQL `query`/`execute_sql` MEDIUM, needing approval once"
+            " tainted."
+        ),
     ),
 }
 

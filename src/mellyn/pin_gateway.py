@@ -66,6 +66,7 @@ class GatewayPinResult:
     transport: Literal["stdio", "streamable-http"] = "stdio"
     url: str | None = None
     oauth: OAuthClientConfig | None = None
+    pass_env: tuple[str, ...] = ()
 
 
 def build_pin_env(allowed_env_keys: Sequence[str] = ()) -> dict[str, str]:
@@ -95,6 +96,7 @@ def _proposal_to_pin_result(proposal: OnboardingProposal) -> GatewayPinResult:
         transport=proposal.transport,
         url=proposal.url,
         oauth=proposal.oauth,
+        pass_env=proposal.pass_env,
     )
 
 
@@ -114,6 +116,7 @@ def _pin_result_to_proposal(result: GatewayPinResult) -> OnboardingProposal:
         instructions_sha256=result.instructions_sha256,
         warnings=result.warnings,
         approve_safe_eligible=not has_security_warnings(result.warnings),
+        pass_env=result.pass_env,
     )
 
 
@@ -199,6 +202,7 @@ def _server_entry_dict(result: GatewayPinResult) -> dict[str, Any]:
                 tools_sha256=result.tools_sha256,
                 tool_pins=result.tool_pins,
                 instructions_sha256=result.instructions_sha256,
+                pass_env=result.pass_env if result.transport == "stdio" else (),
             )
         )
     except OnboardingError as exc:
@@ -499,6 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "url": result.url,
             "preset": result.preset,
             "trusted": result.trusted,
+            "pass_env": list(result.pass_env),
             "tools_count": len(result.tools),
             "tools_sha256": result.tools_sha256,
             "tool_pins": dict(result.tool_pins),

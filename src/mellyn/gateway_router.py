@@ -315,6 +315,10 @@ class MCPGateway:
             return _jsonrpc_error(
                 None, JSONRPC_INVALID_REQUEST, "Request 'id' must be a string or integer (not null or boolean)."
             )
+        if isinstance(raw_id, str) and has_invisible_unicode(raw_id):
+            return _jsonrpc_error(
+                None, JSONRPC_INVALID_REQUEST, "Request 'id' must not contain invisible Unicode characters."
+            )
         method = message.get("method")
         if not isinstance(method, str) or not method:
             return _jsonrpc_error(raw_id if has_id else None, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'.")
@@ -576,13 +580,31 @@ class MCPGateway:
                 MELLYN_AAD_CONTAINED,
                 f"Downstream server '{server_name}' is quarantined after AAD containment.",
             )
-        return self._apply_scanner(
+        scan_err = self._apply_scanner(
             req_id,
             server_name=server_name,
             tool_name=tool_name,
             payload=payload,
             direction="request",
         )
+        if scan_err is not None:
+            return scan_err
+        if has_invisible_unicode(payload):
+            self._record_containment(
+                tool_name=tool_name,
+                mcp_server=server_name,
+                decision="blocked_hidden_unicode",
+                reasons=(f"Tool call '{tool_name}' arguments contain invisible Unicode format/tag characters.",),
+                payload=payload,
+                policy_id="gateway.hidden_unicode",
+            )
+            return _jsonrpc_error(
+                req_id,
+                MELLYN_POLICY_DENIED,
+                "Tool call arguments contain invisible Unicode characters.",
+                {"decision": Decision.DENY.value, "mcp_server": server_name},
+            )
+        return None
 
     def _authorize_and_forward(
         self,

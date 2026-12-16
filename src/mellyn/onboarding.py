@@ -270,6 +270,7 @@ class OnboardingProposal:
     approve_safe_eligible: bool = False
     capability_diff_text: str = ""
     existing_pins: Mapping[str, str] = field(default_factory=dict)
+    pass_env: tuple[str, ...] = ()
 
     def to_dict(self) -> JsonObject:
         """Serialize the proposal to strict JSON-safe primitives (omitting any env or secret material)."""
@@ -283,6 +284,7 @@ class OnboardingProposal:
             "preset": self.preset,
             "trusted": self.trusted,
             "workspace": self.workspace,
+            "pass_env": list(self.pass_env),
             "paginated": self.paginated,
             "tools_count": len(self.tools),
             "tools": [dict(t) for t in self.tools],
@@ -490,6 +492,7 @@ def _run_quarantined_inspection(
 
     server: StdioDownstream | StreamableHttpDownstream
     clean_url: str | None = None
+    allowed_env_names: tuple[str, ...] = ()
     if resolved.transport == "stdio":
         if not resolved.command:
             raise OnboardingError("Downstream MCP server command must not be empty.")
@@ -506,10 +509,13 @@ def _run_quarantined_inspection(
             if resolved.cwd.is_symlink() or not resolved.cwd.is_dir():
                 raise OnboardingError(f"Working directory '{resolved.cwd}' does not exist or is a symlink.")
             effective_cwd = resolved.cwd.resolve()
+        allowed_env_names = tuple(
+            dict.fromkeys(k.strip() for raw in resolved.allowed_env_keys for k in raw.split(",") if k.strip())
+        )
         pass_env_names = tuple(
             dict.fromkeys(
                 [
-                    *(k.strip() for raw in resolved.allowed_env_keys for k in raw.split(",") if k.strip()),
+                    *allowed_env_names,
                     *(k for k, _ in resolved.explicit_env_overrides),
                 ]
             )
@@ -641,6 +647,7 @@ def _run_quarantined_inspection(
         approve_safe_eligible=approve_safe_eligible,
         capability_diff_text=diff_text,
         existing_pins=eff_existing,
+        pass_env=allowed_env_names if resolved.transport == "stdio" else (),
     )
 
 
@@ -955,13 +962,22 @@ def derive_safe_policy_entries(
             risk_tiers[key] = "low"
             confined = summary.confined_arg_names
             if confined:
-                list_args = [a for a in confined if a.lower() == "paths"]
+                schema = raw_tool.get("inputSchema")
+                raw_required = schema.get("required") if isinstance(schema, dict) else None
+                required_args = (
+                    {arg for arg in raw_required if isinstance(arg, str)} if isinstance(raw_required, list) else set()
+                )
+                list_args: list[JsonValue] = [a for a in confined if a.lower() == "paths"]
                 single_args = [a for a in confined if a.lower() != "paths"]
+                req_single_args: list[JsonValue] = [a for a in single_args if a in required_args]
+                opt_single_args: list[JsonValue] = [a for a in single_args if a not in required_args]
                 cap: JsonObject = {}
-                if single_args:
-                    cap["path_read_args"] = list(single_args)
+                if req_single_args:
+                    cap["path_read_args"] = req_single_args
+                if opt_single_args:
+                    cap["optional_path_read_args"] = opt_single_args
                 if list_args:
-                    cap["path_read_list_args"] = list(list_args)
+                    cap["path_read_list_args"] = list_args
                 capabilities[key] = cap
             else:
                 capabilities[key] = {"pure": True}
@@ -1065,6 +1081,9 @@ def _format_cli_command(proposal: OnboardingProposal, options: OnboardingRenderO
     if proposal.preset is not None:
         parts.extend(["--preset", proposal.preset])
     parts.append("--trusted" if proposal.trusted else "--untrusted")
+    if proposal.transport == "stdio":
+        for env_key in proposal.pass_env:
+            parts.extend(["--allow-env", env_key])
     if options.config_path is not None:
         parts.extend(["--config", str(options.config_path)])
     if options.approve_safe:
@@ -1182,6 +1201,7 @@ def render_proposal(
         tool_pins=proposal.tool_pins,
         instructions_sha256=proposal.instructions_sha256 if opts.pin_instructions else None,
         workspace=effective_workspace,
+        pass_env=proposal.pass_env if proposal.transport == "stdio" else (),
     )
 
     if original_text is not None:

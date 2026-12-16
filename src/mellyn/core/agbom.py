@@ -426,6 +426,7 @@ _PATH_ARG_NAMES_SET: frozenset[str] = frozenset(
         "directory",
         "dir",
         "root",
+        "repo_path",
         "target",
         "location",
         "folder",
@@ -699,9 +700,9 @@ def detect_catalog_security_warnings(
     return tuple(warnings)
 
 
-def _arg_is_constrained(spec: JsonValue) -> bool:
+def _arg_is_constrained(spec: JsonValue, _depth: int = 0) -> bool:
     """True for a non-path argument whose schema leaves no room for a free-form path, URL or command."""
-    if not isinstance(spec, dict):
+    if _depth > 8 or not isinstance(spec, dict):
         return False
     if "const" in spec:
         return True
@@ -709,7 +710,19 @@ def _arg_is_constrained(spec: JsonValue) -> bool:
     if isinstance(enum_vals, list) and enum_vals:
         return True
     arg_type = spec.get("type")
-    return isinstance(arg_type, str) and arg_type in _CONSTRAINED_SCALAR_TYPES
+    if isinstance(arg_type, str):
+        return arg_type in _CONSTRAINED_SCALAR_TYPES or arg_type == "null"
+    if isinstance(arg_type, list) and arg_type:
+        return all(isinstance(t, str) and (t in _CONSTRAINED_SCALAR_TYPES or t == "null") for t in arg_type)
+    combiners = [spec[c] for c in ("anyOf", "oneOf") if c in spec]
+    if combiners:
+        return all(
+            isinstance(branches, list)
+            and bool(branches)
+            and all(_arg_is_constrained(branch, _depth + 1) for branch in branches)
+            for branches in combiners
+        )
+    return False
 
 
 def flag_poisoned_catalog_tools(tools: Sequence[JsonObject]) -> dict[int, tuple[str, ...]]:
@@ -779,11 +792,11 @@ def inspect_tool_onboarding(tool: JsonObject) -> ToolCapabilitySummary:
         kind: InferredToolKind = "exec_or_high"
         tier: SuggestedRiskTier = "high"
     elif url_args or open_world_hint or bool(tokens & _NETWORK_TOKENS):
-        # Pure local content search (`search` + path args, no URLs or openWorldHint) may be read_only;
-        # all other network/open-world tools fail closed to network/high.
-        if tokens & _NETWORK_TOKENS and not url_args and "search" in tokens and bool(path_args) and not open_world_hint:
-            kind = "read_only"
-            tier = "low"
+        # Recursive local search (`search` + path args without URLs) cannot enforce per-file secret denial
+        # inside an opaque downstream tool, so keep it `unknown`/`high` alongside `MCP_CAPABILITY_PRESETS`.
+        if not url_args and not open_world_hint and (tokens & _NETWORK_TOKENS) == {"search"} and bool(path_args):
+            kind = "unknown"
+            tier = "high"
         else:
             kind = "network"
             tier = "high"
