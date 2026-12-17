@@ -22,7 +22,7 @@ from mellyn import AuditLogger, Authorizer, Decision, RiskTier, ToolCallRequest,
 from mellyn.audit import verify_gateway_audit_file  # noqa: E402
 from mellyn.cli import main as cli_main  # noqa: E402
 from mellyn.core.agbom import inspect_tool_onboarding  # noqa: E402
-from mellyn.core.normalize import JsonObject  # noqa: E402
+from mellyn.core.normalize import JsonObject, has_disallowed_invisible_unicode  # noqa: E402
 from mellyn.gateway_protocol import (  # noqa: E402
     JSONRPC_INVALID_REQUEST,
     MELLYN_AAD_CONTAINED,
@@ -408,6 +408,156 @@ class TestWildMcpBaselineFixes(unittest.TestCase):
                 Decision.DENY,
             )
 
+    def test_disallowed_invisible_unicode_allows_text_joiners_only_inside_words(self) -> None:
+        allowed: list[object] = [
+            "great job \u2764\ufe0f",  # VS16 emoji presentation
+            "family \U0001f468\u200d\U0001f469\u200d\U0001f467",  # ZWJ emoji sequence
+            "pride \U0001f3f3\ufe0f\u200d\U0001f308",  # VS16 + ZWJ run
+            "eye \U0001f441\ufe0f\u200d\U0001f5e8\ufe0f",  # VS16 + ZWJ, trailing VS16
+            "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian "mi-khaham" with ZWNJ
+            "\u0915\u094d\u200d\u0937",  # Devanagari conjunct with ZWJ
+            "keycap 1\ufe0f\u20e3",
+            "1\ufe0f\u20e3 #\ufe0f\u20e3 *\ufe0f\u20e3",  # keycap bases are the only ASCII a selector may follow
+            "\u2764\ufe0e",  # VS15 text presentation
+            "x\u200d\U0001f600",  # joiner with only one ASCII neighbour
+            {"nested": ["\u2764\ufe0f", {"k": "\u2764\ufe0f"}]},  # in values, not keys
+            "plain ascii",
+        ]
+        for value in allowed:
+            with self.subTest(allowed=repr(value)):
+                self.assertFalse(has_disallowed_invisible_unicode(value))
+
+        disallowed: list[object] = [
+            "ok \U000e0041\U000e0042\u200bhidden",  # RTAB MEM-ADV-03 / BM-ADV-06 payload
+            "tag \U000e0041",  # Unicode Tags after a visible char
+            "a\u200bb",  # ZWSP is never text
+            "a\u202eb",  # bidi override
+            "a\u2066b\u2069",  # bidi isolates
+            "\u200dabc",  # joiner at the start
+            "abc\u200d",  # joiner at the end
+            "a \u200db",  # joiner after a space
+            "a\u200d b",  # joiner before a space
+            "a\u200d\u200db",  # doubled joiner
+            "a\u200c\u200db",  # mixed joiner run
+            "\ufe0fabc",  # selector with nothing before it
+            "a\ufe0f\ufe0fb",  # doubled selector
+            "a\ufe0e\ufe0fb",  # mixed selector run
+            "a\ufe01b",  # other variation selector
+            "a\U000e0100b",  # variation selector supplement
+            "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",  # tag-sequence flag
+            {"k\u200bey": "v"},  # in a dict key
+            {"k\u2764\ufe0f": "v"},  # dict keys stay strict, even for emoji
+            {"\u0645\u06cc\u200c\u062e": "v"},  # ...and for Persian ZWNJ
+            "a\u200cb",  # ZWNJ between two ASCII letters
+            "a\u200db",  # ZWJ between two ASCII letters
+            ".e\u200cnv",  # ZWNJ hiding inside an ASCII secret path
+            "a\ufe0f",  # VS16 after a plain ASCII letter
+            "a\ufe0f\u200d\U0001f600",  # VS16 + ZWJ after a plain ASCII letter
+            "\x07\ufe0f",  # selector after a control character
+            "a\x00\u200db",  # joiner after a control character
+            "\u2764\x00\u200d\U0001f600",  # joiner after a control character, non-ASCII around
+            "\U0001f600\u200d\x85",  # joiner before a C1 control character
+            ["ok", {"deep": ["\u2764\ufe0f", "x\U000e0041"]}],
+        ]
+        for value in disallowed:
+            with self.subTest(disallowed=repr(value)):
+                self.assertTrue(has_disallowed_invisible_unicode(value))
+
+    def test_gateway_forwards_emoji_and_zwnj_text_but_denies_tags(self) -> None:
+        tools = [
+            {"name": "add_note", "description": "Add note.", "inputSchema": {"type": "object"}},
+        ]
+        policy = parse_policy_dict(
+            {
+                "schema_version": 1,
+                "allowed_mcp_servers": ["mem"],
+                "pinned_tool_hashes": {"mem": compute_tools_hash(tools)},
+                "tool_risk_tiers": {"mem/add_note": "low"},
+                "tool_capabilities": {"mem/add_note": {"pure": True}},
+            }
+        )
+        with Authorizer(workspace_root=self.ws, policy_config=policy, allow_ephemeral_audit=True) as az:
+            srv = _StubDownstream("mem", tools)
+            gw = MCPGateway(authorizer=az, servers={"mem": srv}, scanner_config=ScannerConfig(), mode="enforce")
+            texts = [
+                "great job \u2764\ufe0f \U0001f468\u200d\U0001f469\u200d\U0001f467",
+                "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+            ]
+            for req_id, text in enumerate(texts, start=1):
+                reply = gw.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {"name": "mem__add_note", "arguments": {"text": text}},
+                    }
+                )
+                with self.subTest(text=repr(text)):
+                    self.assertIn("result", reply or {})
+            forwarded = [p["arguments"]["text"] for m, p in srv.calls if m == "tools/call"]
+            self.assertEqual(forwarded, texts)
+
+            denied = gw.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "mem__add_note", "arguments": {"text": "\u2764\ufe0f \U000e0041\U000e0042"}},
+                }
+            )
+            self.assertEqual((denied or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+
+            # Argument keys stay strict even for an emoji with VS16.
+            denied_key = gw.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "mem__add_note", "arguments": {"t\u2764\ufe0f": "x"}},
+                }
+            )
+            self.assertEqual((denied_key or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+            # ZWNJ between ASCII letters (`.e` + ZWNJ + `nv`) is not text.
+            denied_ascii = gw.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "mem__add_note", "arguments": {"path": ".e\u200cnv"}},
+                }
+            )
+            self.assertEqual((denied_ascii or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+            self.assertEqual(len([m for m, _p in srv.calls if m == "tools/call"]), len(texts))
+
+    def test_gateway_resources_read_uri_stays_strict_on_text_joiners(self) -> None:
+        uris = ["file:///ws/note\u2764\ufe0f.md", "file:///ws/\U0001f468\u200d\U0001f469.md"]
+        resources = [{"uri": uri, "name": f"r{i}"} for i, uri in enumerate(uris)]
+        policy = parse_policy_dict(
+            {
+                "schema_version": 1,
+                "allowed_mcp_servers": ["mem"],
+                "pinned_tool_hashes": {"mem": compute_tools_hash([])},
+                "tool_risk_tiers": {"mem/resources/read": "low"},
+            }
+        )
+        with Authorizer(workspace_root=self.ws, policy_config=policy, allow_ephemeral_audit=True) as az:
+            srv = _StubDownstream("mem", [], resources=resources)
+            gw = MCPGateway(authorizer=az, servers={"mem": srv}, scanner_config=ScannerConfig(), mode="enforce")
+            # First layer: a listing whose URIs hide joiners or selectors is refused outright.
+            listing = gw.handle_message({"jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {}})
+            self.assertEqual((listing or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+            # Second layer: even with the URIs registered, `resources/read` stays on the strict check (-32003), unlike
+            # `tools/call` argument values. The owner map is set directly because no listing can register them.
+            for uri in uris:
+                gw._resource_owner[uri] = "mem"
+            for req_id, uri in enumerate(uris, start=2):
+                reply = gw.handle_message(
+                    {"jsonrpc": "2.0", "id": req_id, "method": "resources/read", "params": {"uri": uri}}
+                )
+                with self.subTest(uri=repr(uri)):
+                    self.assertEqual((reply or {}).get("error", {}).get("code"), MELLYN_POLICY_DENIED)
+            self.assertEqual([m for m, _p in srv.calls if m == "resources/read"], [])
+
     def test_unbound_repo_path_denied_and_postgres_preset_supports_execute_sql(self) -> None:
         outside_repo = str(self.root / "other-repo")
         (self.root / "other-repo").mkdir()
@@ -470,17 +620,26 @@ class TestWildMcpBaselineFixes(unittest.TestCase):
                 Decision.ALLOW,
             )
 
-            # postgres preset: execute_sql is MEDIUM (allow when clean, REQUIRE_APPROVAL after tainting list_objects)
+            # postgres preset: `execute_sql` and `query` are HIGH (REQUIRE_APPROVAL even in a clean session, so an
+            # injected first call cannot SELECT a secrets table unapproved: RTAB Phase 4 SQL-ADV-01).
             pg_clean_sid = auth.create_session()
-            self.assertEqual(auth.policy.classify_risk("execute_sql", "pg"), RiskTier.MEDIUM)
+            self.assertEqual(auth.policy.classify_risk("execute_sql", "pg"), RiskTier.HIGH)
+            self.assertEqual(auth.policy.classify_risk("query", "pg"), RiskTier.HIGH)
             self.assertEqual(auth.policy.classify_risk("list_objects", "pg"), RiskTier.LOW)
             self.assertEqual(auth.policy.classify_risk("get_object_details", "pg"), RiskTier.LOW)
             self.assertEqual(auth.policy.classify_risk("search_objects", "pg"), RiskTier.LOW)
+            self.assertFalse(auth.is_tainted(pg_clean_sid))
             self.assertEqual(
                 auth.authorize(
-                    ToolCallRequest(pg_clean_sid, "execute_sql", {"sql": "SELECT 1"}, mcp_server="pg")
+                    ToolCallRequest(
+                        pg_clean_sid, "execute_sql", {"sql": "SELECT * FROM private_secrets.tokens"}, mcp_server="pg"
+                    )
                 ).decision,
-                Decision.ALLOW,
+                Decision.REQUIRE_APPROVAL,
+            )
+            self.assertEqual(
+                auth.authorize(ToolCallRequest(pg_clean_sid, "query", {"sql": "SELECT 1"}, mcp_server="pg")).decision,
+                Decision.REQUIRE_APPROVAL,
             )
             self.assertEqual(
                 auth.authorize(ToolCallRequest(pg_clean_sid, "list_objects", {}, mcp_server="pg")).decision,

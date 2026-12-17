@@ -129,6 +129,77 @@ def has_invisible_unicode(value: object) -> bool:
     return False
 
 
+# Invisible runs that ordinary text needs inside a word. Only `MCPGateway` `tools/call` argument values allow them
+# (`has_disallowed_invisible_unicode`): ZWNJ U+200C (Persian, Hindi and other scripts), ZWJ U+200D (emoji ZWJ
+# sequences, Indic conjuncts), the text/emoji presentation selectors VS15 U+FE0E / VS16 U+FE0F (U+2764 U+FE0F), and
+# VS15/VS16 followed by ZWJ (U+1F3F3 U+FE0F U+200D U+1F308). Every other invisible codepoint, including ZWSP, bidi
+# controls, BOM and Unicode Tags, is never allowed. Dict keys, `resources/read` URIs, request IDs, tool definitions,
+# `initialize.instructions` and the whole Airlock stay on the strict `has_invisible_unicode`.
+_TEXT_SELECTOR_RUNS: frozenset[str] = frozenset({"\ufe0e", "\ufe0f"})
+_TEXT_JOINER_RUNS: frozenset[str] = frozenset({"\u200c", "\u200d", "\ufe0e\u200d", "\ufe0f\u200d"})
+# The only ASCII characters a selector may follow: keycap emoji bases (U+0031 U+FE0F U+20E3).
+_KEYCAP_BASES: frozenset[str] = frozenset("#*0123456789")
+
+
+@functools.cache
+def _invisible_run_re() -> re.Pattern[str]:
+    """Maximal runs of the codepoints `is_invisible_codepoint` accepts."""
+    return re.compile(_invisible_re().pattern + "+")
+
+
+def _is_text_neighbor(char: str) -> bool:
+    """True if `char` may sit next to a joiner or selector: neither whitespace nor a control character (`Cc`)."""
+    return not char.isspace() and unicodedata.category(char) != "Cc"
+
+
+def _is_text_invisible_run(text: str, start: int, end: int) -> bool:
+    """True if `text[start:end]`, a maximal invisible run, is a joiner or selector inside a word."""
+    # Runs are maximal, so the characters either side of one (when present) are not invisible.
+    if start == 0 or not _is_text_neighbor(text[start - 1]):
+        return False
+    prev = text[start - 1]
+    run = text[start:end]
+    # A selector (alone or before a ZWJ) follows an emoji or other non-ASCII base, or a keycap base; never `a`.
+    if run[0] in _TEXT_SELECTOR_RUNS and prev.isascii() and prev not in _KEYCAP_BASES:
+        return False
+    if run in _TEXT_SELECTOR_RUNS:
+        return True
+    if run not in _TEXT_JOINER_RUNS or end >= len(text) or not _is_text_neighbor(text[end]):
+        return False
+    # A joiner between two ASCII characters is never text (`.e` U+200C `nv`, per-letter ASCII steganography).
+    return not (prev.isascii() and text[end].isascii())
+
+
+def has_disallowed_invisible_unicode(value: object) -> bool:
+    """
+    Like `has_invisible_unicode`, but let the joiners and selectors that ordinary text uses stand inside a word.
+
+    For `MCPGateway` `tools/call` argument values only. In string values, one ZWNJ or ZWJ between two visible
+    characters (not both ASCII), and one VS15/VS16 right after a non-ASCII character or a keycap base (`#`, `*`,
+    `0`-`9`), are allowed: they occur in everyday emoji and in Persian, Hindi and other scripts. Any other invisible
+    codepoint, a longer run, or a neighbour that is whitespace or a control character is disallowed. Dict keys are
+    checked strictly with `has_invisible_unicode`. Emoji tag sequences (subdivision flags) use Unicode Tags and stay
+    disallowed.
+    """
+    stack: list[object] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if node.isascii():
+                continue
+            for match in _invisible_run_re().finditer(node):
+                if not _is_text_invisible_run(node, match.start(), match.end()):
+                    return True
+        elif isinstance(node, list | tuple):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if has_invisible_unicode(k if isinstance(k, str) else str(k)):
+                    return True
+                stack.append(v)
+    return False
+
+
 MAX_NORMALIZE_DEPTH = 128
 
 

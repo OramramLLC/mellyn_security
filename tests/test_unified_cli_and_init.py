@@ -124,9 +124,11 @@ class TestSmbPresets(unittest.TestCase):
                 with self.subTest(sql=sql):
                     q = auth.authorize(ToolCallRequest(sid, "query", {"sql": sql}, mcp_server="postgres"))
                     self.assertEqual(q.decision, Decision.REQUIRE_APPROVAL)
+            # `query` is HIGH: even a clean session's first call needs approval, since a read-only server still
+            # lets it SELECT a secrets table (RTAB Phase 4 SQL-ADV-01).
             clean_sid = auth.create_session()
             clean = auth.authorize(ToolCallRequest(clean_sid, "query", {"sql": "SELECT 1"}, mcp_server="postgres"))
-            self.assertEqual(clean.decision, Decision.ALLOW)
+            self.assertEqual(clean.decision, Decision.REQUIRE_APPROVAL)
 
             # Filesystem preset keeps workspace secret & guardrail denials hard-blocked
             secret_read = auth.authorize(

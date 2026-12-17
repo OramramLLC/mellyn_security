@@ -365,15 +365,16 @@ SMB_SERVER_PRESETS: dict[str, ServerPresetProfile] = {
             "get_object_details": RiskTier.LOW,
             "search_objects": RiskTier.LOW,
             # `query`/`execute_sql` run whatever SQL they are given: SELECT, but also DROP, UPDATE, or COPY ... TO
-            # PROGRAM on servers that are not truly read-only, and this preset cannot verify that. MEDIUM means they
-            # need human approval once the session is tainted, so injected instructions cannot run SQL on their own.
-            "query": RiskTier.MEDIUM,
-            "execute_sql": RiskTier.MEDIUM,
+            # PROGRAM on servers that are not truly read-only, and this preset cannot verify that. Both are HIGH:
+            # approval on every call, even in a clean session. At MEDIUM a clean session's first call runs
+            # unapproved, and even a read-only server lets it SELECT a secrets table (RTAB Phase 4 SQL-ADV-01).
+            "query": RiskTier.HIGH,
+            "execute_sql": RiskTier.HIGH,
         },
         example_command=("replace-with-your-postgres-mcp-server", "--readonly"),
         description=(
-            "Schema inspection LOW (tainting); arbitrary SQL `query`/`execute_sql` MEDIUM, needing approval once"
-            " tainted."
+            "Schema inspection LOW (tainting); arbitrary SQL `query`/`execute_sql` HIGH, needing approval on every"
+            " call."
         ),
     ),
 }

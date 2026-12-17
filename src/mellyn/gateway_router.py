@@ -21,7 +21,14 @@ from mellyn.core.agbom import (
     flag_poisoned_catalog_tools,
 )
 from mellyn.core.budgets import validate_operator_session_id
-from mellyn.core.normalize import JsonObject, JsonValue, as_json_object, has_invisible_unicode, sha256_exact
+from mellyn.core.normalize import (
+    JsonObject,
+    JsonValue,
+    as_json_object,
+    has_disallowed_invisible_unicode,
+    has_invisible_unicode,
+    sha256_exact,
+)
 from mellyn.gateway_protocol import (
     _DOWNSTREAM_METHODS,
     FORWARDED_SERVER_NOTIFICATIONS,
@@ -572,7 +579,7 @@ class MCPGateway:
         return _jsonrpc_result(req_id, {"resources": [r for r in resources if owners.get(r["uri"])]})
 
     def _check_request_gate(
-        self, req_id: Any, *, server_name: str, tool_name: str, payload: Any
+        self, req_id: Any, *, server_name: str, tool_name: str, payload: Any, text_joiners_ok: bool = False
     ) -> dict[str, Any] | None:
         if server_name in self._quarantined_servers:
             return _jsonrpc_error(
@@ -589,7 +596,11 @@ class MCPGateway:
         )
         if scan_err is not None:
             return scan_err
-        if has_invisible_unicode(payload):
+        # Only `tools/call` argument values (`text_joiners_ok`) may keep the ZWJ, ZWNJ or VS15/VS16 that emoji and
+        # scripts such as Persian need inside a word; their keys and `resources/read` URIs stay strict, as does the
+        # Airlock, which applies `has_invisible_unicode` to all arguments.
+        hidden = has_disallowed_invisible_unicode(payload) if text_joiners_ok else has_invisible_unicode(payload)
+        if hidden:
             self._record_containment(
                 tool_name=tool_name,
                 mcp_server=server_name,
@@ -660,7 +671,9 @@ class MCPGateway:
                 f"tools/call 'arguments' exceed {self.max_payload_bytes} bytes.",
             )
 
-        gate_err = self._check_request_gate(req_id, server_name=server_name, tool_name=tool_name, payload=arguments)
+        gate_err = self._check_request_gate(
+            req_id, server_name=server_name, tool_name=tool_name, payload=arguments, text_joiners_ok=True
+        )
         if gate_err is not None:
             return gate_err
 
