@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     except CredentialConfigError as exc:
         print(f"Approvals disabled ({exc}); calls needing approval will be denied.", file=sys.stderr)
         print(
-            "Hint: configure MELLYN_API_KEY_PEPPER and MELLYN_APPROVER_KEY_SHA256 "
+            "Hint: configure MELLYN_API_KEY_PEPPER and MELLYN_APPROVER_KEY_DIGEST "
             "(e.g. via 'mellyn init --unified') to enable approvals.",
             file=sys.stderr,
         )
