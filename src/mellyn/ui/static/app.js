@@ -15,10 +15,30 @@
   var tabAuditEl = document.getElementById("tab-audit");
   var tabOnboardingEl = document.getElementById("tab-onboarding");
   var tabApprovalsEl = document.getElementById("tab-approvals");
+  var tabApprovalsBadgeEl = document.getElementById("tab-approvals-badge");
   var auditViewEl = document.getElementById("audit-view");
   var viewOnboardingEl = document.getElementById("onboarding-view");
   var approvalsViewEl = document.getElementById("approvals-view");
   var activeTab = "audit";
+  var baseDocumentTitle = document.title;
+  var initialTabApplied = false;
+
+  function updatePendingBadge(count) {
+    var safeCount = typeof count === "number" && count > 0 ? count : 0;
+    if (approvalsEnabled && safeCount > 0) {
+      if (tabApprovalsBadgeEl) {
+        tabApprovalsBadgeEl.textContent = String(safeCount);
+        tabApprovalsBadgeEl.classList.remove("hidden");
+      }
+      document.title = "(" + String(safeCount) + ") " + baseDocumentTitle;
+    } else {
+      if (tabApprovalsBadgeEl) {
+        tabApprovalsBadgeEl.textContent = "0";
+        tabApprovalsBadgeEl.classList.add("hidden");
+      }
+      document.title = baseDocumentTitle;
+    }
+  }
 
   function stopTtlTimer() {
     if (ttlTimerId !== null) {
@@ -96,6 +116,7 @@
 
   function handleSessionExpiry() {
     approvalsConsole.setEnabled(false);
+    updatePendingBadge(0);
     setAuthState(false, SESSION_ENDED_MESSAGE);
     // The server issues the replacement link when it next sees a request with no live session; make that request
     // now rather than waiting for one. The 401 it returns is expected.
@@ -170,6 +191,14 @@
     }
     approvalsConsole.setEnabled(approvalsEnabled);
     setAuthState(true);
+    if (!initialTabApplied) {
+      if (data.default_tab === "approvals" && approvalsEnabled) {
+        switchTab("approvals");
+      } else if (data.default_tab === "onboarding") {
+        switchTab("onboarding");
+      }
+      initialTabApplied = true;
+    }
     return data;
   }
 
@@ -183,7 +212,7 @@
 
   var auditExplorer = window.MellynAuditExplorer.create(apiClient);
   var guidedOnboarding = window.MellynOnboarding.create(apiClient);
-  var approvalsConsole = window.MellynApprovals.create(apiClient, handleSessionExpiry);
+  var approvalsConsole = window.MellynApprovals.create(apiClient, handleSessionExpiry, updatePendingBadge);
 
   tabAuditEl.addEventListener("click", function () {
     switchTab("audit");
@@ -223,10 +252,13 @@
   });
 
   function startConsole() {
+    var previousTab = activeTab;
     return authenticateSession()
       .then(function () {
         var tasks = [auditExplorer.refreshLedgers(), guidedOnboarding.refreshServers()];
-        if (approvalsEnabled) {
+        // Switching to the Approvals tab already loads it. Signing in again while on it switches nothing.
+        var justOpened = activeTab === "approvals" && previousTab !== "approvals";
+        if (approvalsEnabled && !justOpened) {
           tasks.push(approvalsConsole.refreshPending());
         }
         return Promise.all(tasks);

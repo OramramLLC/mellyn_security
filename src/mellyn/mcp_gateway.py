@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Any, BinaryIO, Literal, TextIO
 
-from mellyn.approvals import ApprovalHTTPServer, PendingApprovals
+from mellyn.approvals import ApprovalHTTPServer, PendingApprovals, validate_operator_goal
 from mellyn.audit import AuditChainError, AuditLogger, LedgerHandle
 from mellyn.authorizer import Authorizer as Authorizer
 from mellyn.core.audit_signing import (
@@ -318,6 +318,14 @@ def _build_gateway_parser() -> argparse.ArgumentParser:
         help="Operator-specified persistent session ID (requires [runtime].state_db; never client-chosen)",
     )
     parser.add_argument(
+        "--goal",
+        default=None,
+        help=(
+            "Optional operator-supplied session goal shown to approvers for "
+            "UNSEEN IN GOAL checks (never agent-supplied)"
+        ),
+    )
+    parser.add_argument(
         "--gateway-user",
         default=os.environ.get("MELLYN_GATEWAY_USER", "").strip() or None,
         help="POSIX user/UID the gateway drops to after spawning isolated downstream servers",
@@ -414,6 +422,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if policy.allowed_mcp_servers is None:
         print("Gateway mode requires 'allowed_mcp_servers' in the policy (fail-closed).", file=sys.stderr)
+        return 2
+    try:
+        effective_goal = validate_operator_goal(args.goal)
+    except ValueError as exc:
+        print(f"Gateway --goal rejected (fail-closed): {exc}", file=sys.stderr)
         return 2
     not_allowed = [s.name for s in config.servers if s.name not in policy.allowed_mcp_servers]
     if not_allowed:
@@ -541,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         approvals: PendingApprovals | None = None
         if credentials is not None:
-            approvals = PendingApprovals(authorizer)
+            approvals = PendingApprovals(authorizer, user_goal=effective_goal)
             approval_server = ApprovalHTTPServer(
                 approvals, credentials, port=args.approval_port, host=args.approval_host
             )

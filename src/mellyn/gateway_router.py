@@ -38,6 +38,7 @@ from mellyn.gateway_protocol import (
     MELLYN_POLICY_DENIED,
     TOOL_SEPARATOR,
     Downstream,
+    _call_outcome,
     _came_from_server,
     _jsonrpc_error,
     _jsonrpc_result,
@@ -601,11 +602,16 @@ class MCPGateway:
             return _jsonrpc_error(req_id, JSONRPC_INTERNAL_ERROR, "Internal gateway error (fail-closed).")
         response = self.servers[server_name].request(rpc_method, rpc_params)
         if not _valid_jsonrpc_response(response):
+            if self.approvals is not None:
+                self.approvals.record_session_call(request, outcome="no_reply")
             return _jsonrpc_error(req_id, DOWNSTREAM_ERROR, "Malformed downstream JSON-RPC response.")
         # Taint on anything the server wrote, errors included: a relayed error message reaches the agent too,
         # so an injection delivered as an error must taint just like one delivered as a result.
         if _came_from_server(response):
             self.authorizer.record_tool_result_taint(request)
+        if self.approvals is not None:
+            # A timed-out call may still have run, so the approver's history lists it too.
+            self.approvals.record_session_call(request, outcome=_call_outcome(response))
         resp_scan_err = self._apply_scanner(
             req_id,
             server_name=server_name,

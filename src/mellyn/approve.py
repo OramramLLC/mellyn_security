@@ -20,7 +20,6 @@ import math
 import os
 import sys
 import time
-import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -41,6 +40,7 @@ from mellyn.approvals import (
 from mellyn.core.audit_signing import load_hmac_verifier_from_options, read_checkpoint_file
 from mellyn.core.audit_storage import LedgerIntegrityError
 from mellyn.core.audit_verify import read_and_verify_ledger_chain_core
+from mellyn.core.display import escape_invisible
 from mellyn.core.strict_input import strict_json_loads
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -140,19 +140,22 @@ def terminal_safe(value: Any) -> str:
     escaped (as `\x1b`, `\u202e`), so text that came from the agent or a tool cannot move the cursor, recolour,
     erase, or reorder what the approver reads.
     """
-    out: list[str] = []
-    for ch in str(value):
-        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
-            code = ord(ch)
-            if code <= 0xFF:
-                out.append(f"\\x{code:02x}")
-            elif code <= 0xFFFF:
-                out.append(f"\\u{code:04x}")
-            else:
-                out.append(f"\\U{code:08x}")
-        else:
-            out.append(ch)
-    return "".join(out)
+    return escape_invisible(value)
+
+
+def _effective_goal(item: dict[str, Any], goal: str) -> str:
+    """Return explicit `--goal` if non-empty, else the item's `user_goal` if present."""
+    if goal.strip():
+        return goal
+    item_goal = item.get("user_goal")
+    if isinstance(item_goal, str) and item_goal.strip():
+        return item_goal.strip()
+    return ""
+
+
+def _omitted_count(item: dict[str, Any], field: str) -> int:
+    count = item.get(field)
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
 
 def format_pending_item(item: dict[str, Any], *, index: int | None = None, goal: str = "") -> list[str]:
@@ -172,16 +175,29 @@ def format_pending_item(item: dict[str, Any], *, index: int | None = None, goal:
         f"{prefix}{safe(item['approval_id'])}  {safe(item.get('mcp_server'))}/{safe(item['tool_name'])}  "
         f"{badge}  (session {safe(item['session_id'])})"
     ]
+    item_goal = item.get("user_goal")
+    if isinstance(item_goal, str) and item_goal.strip():
+        lines.append(f"    goal: {safe(item_goal.strip())}")
+    history = item.get("session_context")
+    if isinstance(history, list) and history:
+        older = _omitted_count(item, "session_context_omitted")
+        lines.append(f"    earlier in session ({older} older not shown):" if older else "    earlier in session:")
+        # One numbered line per call: agent-written text in one entry must not read as a second entry.
+        lines.extend(f"      {number}. {safe(entry)}" for number, entry in enumerate(history, start=1))
     taint_sources = item.get("taint_sources") or []
     if taint_sources:
         lines.append(f"    tainted by: {', '.join(safe(src) for src in taint_sources)}")
     sensitive_targets = item.get("sensitive_targets") or []
+    eff_goal = _effective_goal(item, goal)
     if sensitive_targets:
         lines.append(f"    sensitive targets: {', '.join(safe(t) for t in sensitive_targets)}")
-        if goal:
-            unseen = find_unseen_targets(goal, [str(t) for t in sensitive_targets])
+        if eff_goal:
+            unseen = find_unseen_targets(eff_goal, [str(t) for t in sensitive_targets])
             if unseen:
                 lines.append(f"    [! UNSEEN IN GOAL] {', '.join(safe(t) for t in unseen)}")
+        omitted = _omitted_count(item, "sensitive_targets_omitted")
+        if omitted:
+            lines.append(f"    [! {omitted} MORE TARGETS NOT LISTED] check the arguments below")
     sha = safe(item.get("arguments_sha256") or "")
     if sha:
         lines.append(f"    sha256: {sha[:16]}")
@@ -217,11 +233,15 @@ def approval_warnings(item: dict[str, Any], *, goal: str = "") -> list[str]:
     warnings: list[str] = []
     if str(item.get("taint_level") or "").strip().lower() == "external":
         warnings.append("This session has read EXTERNAL content; the call may be steered by injected instructions.")
-    if goal:
+    eff_goal = _effective_goal(item, goal)
+    if eff_goal:
         targets = [str(t) for t in item.get("sensitive_targets") or ()]
-        unseen = find_unseen_targets(goal, targets)
+        unseen = find_unseen_targets(eff_goal, targets)
         if unseen:
             warnings.append(f"Targets not in your goal: {', '.join(terminal_safe(t) for t in unseen)}")
+    omitted = _omitted_count(item, "sensitive_targets_omitted")
+    if omitted:
+        warnings.append(f"{omitted} more sensitive target(s) are not listed; check the arguments.")
     return warnings
 
 
@@ -692,9 +712,13 @@ def main(argv: list[str] | None = None) -> int:
         pending = _call(base_url, key, "GET", "/v1/pending")["pending"]
         if not pending:
             print("No calls are waiting for approval.")
+        sessions: dict[str, list[dict[str, Any]]] = {}
         for item in pending:
-            for line in format_pending_item(item, goal=args.goal):
-                print(line)
+            sessions.setdefault(str(item.get("session_id")), []).append(item)
+        for session_items in sessions.values():
+            for item in session_items:
+                for line in format_pending_item(item, goal=args.goal):
+                    print(line)
     elif args.command == "approve":
         if args.lease is not None:
             if not args.sha256:
