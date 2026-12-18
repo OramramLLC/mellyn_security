@@ -45,5 +45,6 @@ mellyn-pin --policy-id mellyn-5min-demo -o starter_policy.toml -- python example
 mellyn-airlock --policy examples/airlock_demo/reviewed_policy.toml --audit-log audit.jsonl --session-id demo-session-01 -- python examples/airlock_demo/sample_mcp_server.py
 
 # 3. Verify and reconstruct the tamper-evident ledger
-mellyn-ir audit.jsonl
+#    (exits 3 "VALID PREFIX, END UNPROVEN" without --checkpoint; --allow-prefix accepts prefix-only as exit 0)
+mellyn-ir --allow-prefix audit.jsonl
 ```
