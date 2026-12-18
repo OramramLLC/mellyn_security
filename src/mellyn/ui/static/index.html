@@ -18,7 +18,7 @@
     <nav class="tab-nav" aria-label="Console views">
       <button id="tab-audit" type="button" class="tab-btn active">Audit Explorer</button>
       <button id="tab-onboarding" type="button" class="tab-btn">Guided Onboarding</button>
-      <button id="tab-approvals" type="button" class="tab-btn hidden">Approvals</button>
+      <button id="tab-approvals" type="button" class="tab-btn hidden">Approvals <span id="tab-approvals-badge" class="tab-badge hidden">0</span></button>
     </nav>
     <div class="topbar-status">
       <span id="auth-pill" class="pill pill-muted">Connecting...</span>
@@ -332,7 +332,7 @@
             <h3>Read-the-Call Confirmation</h3>
           </div>
           <p class="warning-note">
-            To approve, read the call above and type <strong id="apr-confirm-hint"></strong>.
+            To approve, read the call above and type <strong id="apr-confirm-hint"></strong> (press Enter to Approve Once).
           </p>
           <p class="muted mono apr-full-hash">Full SHA-256: <span id="apr-hash-full"></span></p>
           <p class="muted">Recorded in the audit ledger as <span id="apr-actor-label" class="mono"></span>.</p>
@@ -377,6 +377,14 @@
             <button id="apr-lease-btn" type="button" class="btn btn-active" disabled>Grant Scoped Lease</button>
           </div>
         </div>
+      </section>
+
+      <section id="apr-recent-panel" class="preview-card hidden" aria-label="Recent decisions this session">
+        <div class="preview-card-head">
+          <h3>Recent Decisions (This Session)</h3>
+          <span id="apr-recent-count" class="pill pill-muted">0</span>
+        </div>
+        <div id="apr-recent-list" class="apr-recent-list"></div>
       </section>
     </main>
   </div>

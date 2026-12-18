@@ -359,6 +359,7 @@ class MellynUiServer(ThreadingHTTPServer):
         has_onboarding: bool = False,
         approvals_api_handler: ExtraApiHandler | None = None,
         has_approvals: bool = False,
+        default_tab: Literal["audit", "onboarding", "approvals"] = "audit",
         session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -394,6 +395,11 @@ class MellynUiServer(ThreadingHTTPServer):
         self.has_onboarding = bool(has_onboarding or extra_api_handler is not None)
         self.approvals_api_handler = approvals_api_handler
         self.has_approvals = bool(has_approvals or approvals_api_handler is not None)
+        if default_tab not in ("audit", "onboarding", "approvals"):
+            raise ValueError(f"Invalid default_tab: {default_tab!r}.")
+        if default_tab == "approvals" and not self.has_approvals:
+            raise ValueError("default_tab='approvals' requires approvals to be enabled.")
+        self.default_tab: Literal["audit", "onboarding", "approvals"] = default_tab
         super().__init__((host, port), _MellynUiRequestHandler)
 
     def server_bind(self) -> None:
@@ -610,6 +616,7 @@ class _MellynUiRequestHandler(BaseHTTPRequestHandler):
             "csrf_token": session.csrf_token,
             "expires_at": _format_epoch_utc(session.expires_epoch),
             "ttl_seconds": self.server.sessions.remaining_seconds(session),
+            "default_tab": self.server.default_tab,
             "capabilities": {
                 "audit": True,
                 "onboarding": self.server.has_onboarding,
@@ -1019,6 +1026,14 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--goal",
+        default=None,
+        help=(
+            "Optional operator-supplied session goal used for UNSEEN IN GOAL checks in the Approvals tab "
+            "(requires --approval-url)."
+        ),
+    )
+    parser.add_argument(
         "--max-approvals-per-minute",
         type=int,
         default=DEFAULT_MAX_APPROVALS_PER_MINUTE,
@@ -1083,6 +1098,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.approver_key_file is not None and args.approver_key_env is not None:
         sys.stderr.write("mellyn ui: specify either --approver-key-file or --approver-key-env, not both.\n")
         return 2
+    if args.goal is not None and args.approval_url is None:
+        sys.stderr.write("mellyn ui: --goal requires --approval-url.\n")
+        return 2
 
     approvals_service: ApprovalsApiService | None = None
     if args.approval_url is not None:
@@ -1095,6 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
                 approval_url=args.approval_url,
                 approver_key=approver_key,
                 default_actor=args.approver_actor,
+                default_goal=args.goal,
                 max_approvals_per_minute=int(args.max_approvals_per_minute),
             )
         except (ApprovalsUiConfigError, ValueError) as exc:
@@ -1113,8 +1132,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     audit_dirs = list(args.audit_dirs)
+    has_explicit_audit = bool(args.audit_logs or audit_dirs)
     if not args.audit_logs and not audit_dirs and args.config is None:
         audit_dirs.append(Path.cwd())
+
+    default_tab: Literal["audit", "onboarding", "approvals"] = (
+        "approvals" if approvals_service is not None and not has_explicit_audit and args.inspect is None else "audit"
+    )
 
     try:
         registry = LedgerRegistry(
@@ -1135,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
             has_onboarding=True,
             approvals_api_handler=approvals_service.handle_request if approvals_service is not None else None,
             has_approvals=approvals_service is not None,
+            default_tab=default_tab,
             session_ttl_seconds=int(args.session_ttl),
             on_sign_in_reissued=_print_reissued_sign_in,
         )

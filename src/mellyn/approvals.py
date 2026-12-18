@@ -22,8 +22,9 @@ import socket
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections import OrderedDict, deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from email.message import Message
 from http import HTTPStatus
@@ -67,8 +68,20 @@ MAX_BATCH_DECISIONS = 20
 MAX_TAINT_SOURCES_IN_PENDING = 10
 MAX_SENSITIVE_TARGETS = 12
 MAX_SENSITIVE_TARGET_CHARS = 256
+MAX_SESSION_CONTEXT_ITEMS = 8
+MAX_SESSION_CONTEXT_ENTRY_CHARS = 160
+MAX_SESSION_CONTEXT_VALUE_CHARS = 80
+MAX_TRACKED_CONTEXT_SESSIONS = 256
+MAX_USER_GOAL_CHARS = 512
 _APPROVAL_ID_RE = re.compile(r"^apr_[A-Za-z0-9_-]{8,64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_PLAIN_ARG_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+CallOutcome = Literal["ok", "error", "no_reply"]
+_OUTCOME_NOTES: dict[CallOutcome, str] = {
+    "ok": "",
+    "error": "[returned an error] ",
+    "no_reply": "[no valid reply, may have run] ",
+}
 _APPROVE_PATH = re.compile(r"^/v1/pending/(apr_[A-Za-z0-9_-]{8,64})/(approve|reject)$")
 _SINGLE_APPROVE_ALLOWED_KEYS = frozenset(
     {"approved_by", "ttl_seconds", "max_uses", "arguments_sha256", "lease_option_id"}
@@ -193,19 +206,99 @@ def extract_sensitive_targets(
     `scrub` runs on each entry before it is cut to `MAX_SENSITIVE_TARGET_CHARS`, so a secret or canary that
     straddles the cut is still redacted whole.
     """
+    return tuple(_all_sensitive_targets(arguments, scrub)[:max_items])
+
+
+def _all_sensitive_targets(arguments: dict[str, Any], scrub: Callable[[str], str] | None) -> list[str]:
     collected: list[tuple[str, str]] = []
     _collect_sensitive_values("", arguments, collected)
     clean = scrub or (lambda text: text)
-    unique = {_bound_target(clean(f"{key}={val}")) for key, val in collected if val}
-    return tuple(sorted(unique)[:max_items])
+    return sorted({_bound_target(clean(f"{key}={val}")) for key, val in collected if val})
+
+
+def select_sensitive_targets(
+    arguments: dict[str, Any],
+    *,
+    user_goal: str | None = None,
+    scrub: Callable[[str], str] | None = None,
+) -> tuple[tuple[str, ...], int]:
+    """
+    Return up to `MAX_SENSITIVE_TARGETS` targets to show an approver, and how many more were left out.
+
+    Every target is compared with `user_goal` before the cut and the unseen ones go first, so an agent cannot push
+    the one that matters off the list by padding the call with targets the user did mention.
+    """
+    targets = _all_sensitive_targets(arguments, scrub)
+    if user_goal:
+        unseen = frozenset(find_unseen_targets(user_goal, targets))
+        targets.sort(key=lambda entry: entry not in unseen)
+    return tuple(targets[:MAX_SENSITIVE_TARGETS]), max(0, len(targets) - MAX_SENSITIVE_TARGETS)
+
+
+def _bound_text(text: str, max_chars: int) -> str:
+    stripped = text.strip()
+    if len(stripped) <= max_chars:
+        return stripped
+    return stripped[: max_chars - 14] + "...[truncated]"
 
 
 def _bound_target(entry: str) -> str:
     # Bounded so one held call cannot inflate the /v1/pending listing past what the relay will carry. A cut
     # value no longer matches the user goal, so `find_unseen_targets` still flags it.
-    if len(entry) <= MAX_SENSITIVE_TARGET_CHARS:
-        return entry
-    return entry[: MAX_SENSITIVE_TARGET_CHARS - 14] + "...[truncated]"
+    return _bound_text(entry, MAX_SENSITIVE_TARGET_CHARS)
+
+
+def validate_operator_goal(goal: str | None) -> str | None:
+    """Validate an operator-supplied goal string (fail-closed on non-string, control chars, or excess length)."""
+    if goal is None:
+        return None
+    if not isinstance(goal, str):
+        raise ValueError("Goal must be a string.")
+    if "\x00" in goal or any(ord(ch) < 32 or ord(ch) == 127 for ch in goal):
+        raise ValueError("Goal must not contain control characters.")
+    clean = goal.strip()
+    if not clean:
+        return None
+    if len(clean) > MAX_USER_GOAL_CHARS:
+        raise ValueError(f"Goal must be at most {MAX_USER_GOAL_CHARS} characters.")
+    return clean
+
+
+def _preview_arguments(arguments: Mapping[str, Any], clean: Callable[[str], str]) -> str:
+    """Render arguments as `key="value"` pairs, target-like keys first, stopping once an entry is full."""
+    parts: list[str] = []
+    used = 0
+    for key in sorted(arguments, key=lambda k: (k.lower() not in _SENSITIVE_ARG_KEYS, k)):
+        value = arguments[key]
+        # Scrub before cutting, so a secret that straddles the cut is still redacted whole.
+        text = clean(value if isinstance(value, str) else json.dumps(_scrub_json_value(value, clean)))
+        if len(text) > MAX_SESSION_CONTEXT_VALUE_CHARS:
+            text = text[: MAX_SESSION_CONTEXT_VALUE_CHARS - 3] + "..."
+        name = clean(key)
+        if _PLAIN_ARG_NAME_RE.fullmatch(name) is None:
+            name = json.dumps(name, ensure_ascii=False)
+        # Quoting keeps agent-written text inside its own value, so it cannot pass for another call or a note.
+        shown = json.dumps(text, ensure_ascii=False) if isinstance(value, str) else text
+        parts.append(f"{name}={shown}")
+        used += len(parts[-1])
+        if used > MAX_SESSION_CONTEXT_ENTRY_CHARS:
+            break
+    return ", ".join(parts)
+
+
+def format_session_context_entry(
+    mcp_server: str | None,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    outcome: CallOutcome = "ok",
+    scrub: Callable[[str], str] | None = None,
+) -> str:
+    """Format a bounded, redacted single-line summary of a call the gateway sent to a server."""
+    label = f"{mcp_server}/{tool_name}" if mcp_server else tool_name
+    raw = f"{label}({_preview_arguments(arguments, scrub or (lambda text: text))})"
+    # The note goes first, where neither the length limit nor text from the agent can reach it.
+    return _bound_text(_OUTCOME_NOTES[outcome] + raw, MAX_SESSION_CONTEXT_ENTRY_CHARS)
 
 
 def find_unseen_targets(user_goal: str, sensitive_targets: Sequence[str]) -> tuple[str, ...]:
@@ -382,12 +475,16 @@ class PendingApproval:
     taint_sources: tuple[str, ...] = ()
     arguments_sha256: str = ""
     sensitive_targets: tuple[str, ...] = ()
+    sensitive_targets_omitted: int = 0
     lease_options: tuple[LeaseOffer, ...] = ()
+    user_goal: str | None = None
+    session_context: tuple[str, ...] = ()
+    session_context_omitted: int = 0
     display_arguments: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
         shown_args = self.display_arguments if self.display_arguments is not None else dict(self.arguments)
-        return {
+        payload: dict[str, Any] = {
             "approval_id": self.approval_id,
             "session_id": self.session_id,
             "mcp_server": self.mcp_server,
@@ -396,6 +493,7 @@ class PendingApproval:
             "reasons": list(self.reasons),
             "audit_id": self.audit_id,
             "created_at": self.created_at.isoformat(),
+            "expires_at": (self.created_at + timedelta(seconds=PENDING_TTL_SECONDS)).isoformat(),
             "mcp_method": self.mcp_method,
             "risk_tier": self.risk_tier,
             "tainted": self.tainted,
@@ -406,6 +504,15 @@ class PendingApproval:
             "lease_eligible": bool(self.lease_options),
             "lease_options": [opt.to_json() for opt in self.lease_options],
         }
+        if isinstance(self.user_goal, str) and self.user_goal.strip():
+            payload["user_goal"] = self.user_goal.strip()
+        if self.session_context:
+            payload["session_context"] = list(self.session_context)
+        if self.session_context_omitted:
+            payload["session_context_omitted"] = self.session_context_omitted
+        if self.sensitive_targets_omitted:
+            payload["sensitive_targets_omitted"] = self.sensitive_targets_omitted
+        return payload
 
 
 def _validate_grant_bounds(
@@ -427,17 +534,67 @@ def _validate_grant_bounds(
     return approved_by.strip()
 
 
+@dataclass
+class _SessionHistory:
+    entries: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_SESSION_CONTEXT_ITEMS))
+    total: int = 0
+
+
 class PendingApprovals:
     """Thread-safe store of calls waiting for a human. Identical calls share one pending entry."""
 
-    def __init__(self, authorizer: Authorizer, *, max_pending: int = MAX_PENDING) -> None:
+    def __init__(
+        self,
+        authorizer: Authorizer,
+        *,
+        max_pending: int = MAX_PENDING,
+        user_goal: str | None = None,
+    ) -> None:
         self.authorizer = authorizer
         self.max_pending = max_pending
+        self._user_goal = validate_operator_goal(user_goal)
         self._lock = threading.Lock()
         self._pending: dict[str, PendingApproval] = {}
+        self._session_history: OrderedDict[str, _SessionHistory] = OrderedDict()
+
+    def record_session_call(self, request: ToolCallRequest, *, outcome: CallOutcome = "ok") -> None:
+        """Record a call the gateway sent to a server into the bounded per-session history."""
+        entry = format_session_context_entry(
+            request.mcp_server,
+            request.tool_name,
+            request.arguments,
+            outcome=outcome,
+            scrub=self.authorizer.audit.scrub_text,
+        )
+        with self._lock:
+            history = self._session_history.get(request.session_id)
+            if history is None:
+                history = self._session_history[request.session_id] = _SessionHistory()
+            history.entries.append(entry)
+            history.total += 1
+            self._session_history.move_to_end(request.session_id)
+            while len(self._session_history) > MAX_TRACKED_CONTEXT_SESSIONS:
+                self._session_history.popitem(last=False)
+
+    def get_session_context(self, session_id: str) -> tuple[str, ...]:
+        """Return the bounded recent call summaries recorded for `session_id`."""
+        with self._lock:
+            return self._context_locked(session_id)[0]
+
+    def _context_locked(self, session_id: str) -> tuple[tuple[str, ...], int]:
+        history = self._session_history.get(session_id)
+        if history is None:
+            return (), 0
+        return tuple(history.entries), history.total - len(history.entries)
 
     def add(
-        self, request: ToolCallRequest, result: AuthorizationResult, *, now: datetime | None = None
+        self,
+        request: ToolCallRequest,
+        result: AuthorizationResult,
+        *,
+        now: datetime | None = None,
+        user_goal: str | None = None,
+        session_context: Sequence[str] | None = None,
     ) -> PendingApproval:
         check_time = now or utc_now()
         args_sha256 = hash_arguments(request.arguments)
@@ -451,11 +608,27 @@ class PendingApprovals:
         scrub = self.authorizer.audit.scrub_text
         raw_taints = self.authorizer.get_taint_sources(request.session_id)[:MAX_TAINT_SOURCES_IN_PENDING]
         taint_entries = tuple(scrub(f"{src.source_type}:{src.origin}") for src in raw_taints)
-        sensitive_targets = extract_sensitive_targets(request.arguments, scrub=scrub)
         scrubbed_reasons = tuple(scrub(r) for r in result.reasons)
         display_args = _scrub_json_value(request.arguments, scrub)
+        raw_goal = validate_operator_goal(user_goal) if user_goal is not None else self._user_goal
+        resolved_goal = _bound_text(scrub(raw_goal), MAX_USER_GOAL_CHARS) if raw_goal is not None else None
+        sensitive_targets, targets_omitted = select_sensitive_targets(
+            request.arguments, user_goal=resolved_goal, scrub=scrub
+        )
+        explicit_context: tuple[str, ...] | None = None
+        if session_context is not None:
+            ctx_items: list[str] = []
+            for item in session_context:
+                if isinstance(item, str) and item.strip():
+                    ctx_items.append(_bound_text(scrub(item), MAX_SESSION_CONTEXT_ENTRY_CHARS))
+                    if len(ctx_items) >= MAX_SESSION_CONTEXT_ITEMS:
+                        break
+            explicit_context = tuple(ctx_items)
         with self._lock:
             self._expire(check_time)
+            context, context_omitted = (
+                (explicit_context, 0) if explicit_context is not None else self._context_locked(request.session_id)
+            )
             for existing in self._pending.values():
                 if key == (
                     existing.session_id,
@@ -464,7 +637,25 @@ class PendingApprovals:
                     existing.tool_name,
                     canonical_json(existing.arguments),
                 ):
-                    return existing
+                    # The session has moved on since this call was first held: show the approver its current state.
+                    # Lease offers have random IDs, so keep them unless the taint level that limits them changed.
+                    refreshed = replace(
+                        existing,
+                        reasons=scrubbed_reasons,
+                        risk_tier=result.risk_tier.value,
+                        tainted=result.tainted,
+                        taint_level=result.taint_level.value,
+                        taint_sources=taint_entries,
+                        lease_options=(
+                            existing.lease_options
+                            if existing.taint_level == result.taint_level.value
+                            else _derive_lease_options(self.authorizer, request, result)
+                        ),
+                        session_context=context,
+                        session_context_omitted=context_omitted,
+                    )
+                    self._pending[existing.approval_id] = refreshed
+                    return refreshed
             if len(self._pending) >= self.max_pending:
                 oldest = min(self._pending.values(), key=lambda p: p.created_at)
                 del self._pending[oldest.approval_id]
@@ -485,7 +676,11 @@ class PendingApprovals:
                 taint_sources=taint_entries,
                 arguments_sha256=args_sha256,
                 sensitive_targets=sensitive_targets,
+                sensitive_targets_omitted=targets_omitted,
                 lease_options=lease_options,
+                user_goal=resolved_goal,
+                session_context=context,
+                session_context_omitted=context_omitted,
                 display_arguments=display_args,
             )
             self._pending[pending.approval_id] = pending

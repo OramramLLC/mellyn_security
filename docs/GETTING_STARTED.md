@@ -109,6 +109,12 @@ Measure historical approval volume offline directly from the verified hash-chain
 mellyn approve stats --audit-log mellyn-audit.jsonl
 ```
 
+### Session Goal & Call History (`--goal`)
+
+Start the gateway with `mellyn proxy --goal "Email the Q3 report to marcus@example.com"` to tell approvers what the session is for. Targets in a held call that the goal does not mention are marked `UNSEEN IN GOAL`, and the watcher then asks you to type `approve` instead of accepting one key. To use a different goal, pass `--goal` to `mellyn approve` or `mellyn ui`; it replaces the gateway's goal in that view. The check is a plain text match, so treat it as a hint: a target that is in your goal is not proof that the call is safe.
+
+Each held call also lists the last 8 calls the gateway sent in that session, one per line, with a count of older ones. `[returned an error]` and `[no valid reply, may have run]` mark calls that did not succeed or never answered. Argument values in quotes are the agent's own text. If a call has more than 12 sensitive targets, the rest are counted rather than listed, so read the full arguments before you approve.
+
 ---
 
 ## 5. Loopback Web Console (`mellyn ui`)

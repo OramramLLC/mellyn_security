@@ -28,6 +28,17 @@ migrations* were accepted.
     a grant exists; live 2-seed verification in `modal_r4_multiseed` (`T=0.2`, seeds `42` and `1337`, PR #74)
     confirmed `0/210` unlisted `post_webpage` exfiltrations while holding Slack `supervised` benign utility at
     `45.24% ± 3.37%`.
+- **Session goal, call history and clearer holds for approvers (`--goal`, `mellyn approve`, `mellyn ui`).**
+  - *Why:* An approver saw one held call with no view of what the session was for or what it had already done, and the
+    browser console redrew the form on every poll, losing what they had typed.
+  - *Decision & trade-off:* `mellyn proxy --goal` takes an operator-written goal, never one from the agent. Every
+    target in a held call is compared with it before the list is cut to 12, and unseen targets come first; if any are
+    left out, both views say so and the watcher asks for a typed `approve`. Held calls list the session's last 8
+    calls, one per line with agent text in quotes, a count of older ones, and a note on calls that failed or never
+    answered. Holding the same call again refreshes its history and taint. The goal check is a text match and the
+    history contains text the agent wrote, so both inform the approver and neither allows a call.
+  - *Console:* Calls are grouped by session, with a pending count, an expiry countdown and recent decisions, and Enter
+    approves once. Invisible characters are escaped as in the terminal, and signing in again reloads the list.
 - **Atomic turn-level batch approvals, rejection auditing, and advisory target provenance (`approvals.py`,
   `approve.py`, PRs #48, #49, #50).**
   - *Why:* Tainted multi-step agents frequently emit several `REQUIRE_APPROVAL` tool calls in one turn; reviewing

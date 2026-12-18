@@ -35,7 +35,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from http import HTTPStatus
 from http.client import HTTPMessage, HTTPResponse
 from pathlib import Path
@@ -43,6 +43,7 @@ from typing import IO, NoReturn
 from urllib.parse import urlparse
 
 from mellyn.core.audit_storage import is_link_or_junction
+from mellyn.core.display import escape_invisible
 from mellyn.core.normalize import JsonObject, JsonValue, as_json_object
 from mellyn.core.strict_input import StrictJsonError, strict_json_loads
 
@@ -67,6 +68,7 @@ LEASE_MAX_USES = 25
 
 MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_ACTOR_CHARS = 128
+MAX_GOAL_CHARS = 512
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _APPROVAL_ACTION_PATH_RE = re.compile(r"^/api/v1/approvals/(apr_[A-Za-z0-9_-]{8,64})/(approve|reject)$")
@@ -206,6 +208,21 @@ def _validate_actor(actor: object, *, field: str) -> str:
     return clean
 
 
+def _validate_optional_goal(goal: str | None) -> str | None:
+    if goal is None:
+        return None
+    if not isinstance(goal, str):
+        raise ApprovalsUiConfigError("Goal must be a string.")
+    if _has_control_or_nul(goal):
+        raise ApprovalsUiConfigError("Goal must not contain control characters.")
+    clean = goal.strip()
+    if not clean:
+        return None
+    if len(clean) > MAX_GOAL_CHARS:
+        raise ApprovalsUiConfigError(f"Goal must be at most {MAX_GOAL_CHARS} characters.")
+    return clean
+
+
 def confirm_challenge(item: JsonObject) -> tuple[str, str]:
     """
     Return `(hint, expected)` for the text an operator must type to approve `item` from the browser.
@@ -235,10 +252,24 @@ def confirm_challenge(item: JsonObject) -> tuple[str, str]:
     return "the tool name", tool.strip() if isinstance(tool, str) else ""
 
 
+def _find_unseen_targets(user_goal: str, sensitive_targets: Sequence[str]) -> list[str]:
+    """Return `key=val` entries whose value does not appear in `user_goal` (case-insensitive)."""
+    goal_fold = user_goal.casefold()
+    unseen: list[str] = []
+    for entry in sensitive_targets:
+        _, _, val = entry.partition("=")
+        check = val or entry
+        if check and check.casefold() not in goal_fold:
+            unseen.append(entry)
+    return unseen
+
+
 def _confirm_matches(typed: str, expected: str) -> bool:
     if not expected:
         return False
-    return hmac.compare_digest(typed.strip().casefold().encode("utf-8"), expected.strip().casefold().encode("utf-8"))
+    # The page shows invisible characters escaped, so accept the text as shown as well as the raw text.
+    shown_typed, shown_expected = (escape_invisible(text.strip()).casefold() for text in (typed, expected))
+    return hmac.compare_digest(shown_typed.encode("utf-8"), shown_expected.encode("utf-8"))
 
 
 def _validate_strict_int(value: object, *, field: str, minimum: int, maximum: int) -> int:
@@ -256,6 +287,7 @@ class ApprovalsApiService:
         approval_url: str,
         approver_key: str,
         default_actor: str = DEFAULT_UI_APPROVER_ACTOR,
+        default_goal: str | None = None,
         max_approvals_per_minute: int = DEFAULT_MAX_APPROVALS_PER_MINUTE,
         upstream_timeout_seconds: float = 10.0,
         clock: Callable[[], float] = time.monotonic,
@@ -268,6 +300,7 @@ class ApprovalsApiService:
         self._actor = _validate_actor(
             f"{UI_ACTOR_PREFIX}{_validate_actor(default_actor, field='approver_actor')}", field="approver_actor"
         )
+        self._default_goal = _validate_optional_goal(default_goal)
         self._max_approvals_per_minute = _validate_strict_int(
             max_approvals_per_minute,
             field="max_approvals_per_minute",
@@ -424,6 +457,18 @@ class ApprovalsApiService:
             hint, _ = confirm_challenge(entry)
             annotated = dict(entry)
             annotated["confirm_hint"] = hint
+            if self._default_goal is not None:
+                effective_goal = self._default_goal
+                annotated["user_goal"] = self._default_goal
+            else:
+                raw_goal = entry.get("user_goal")
+                effective_goal = raw_goal.strip() if isinstance(raw_goal, str) and raw_goal.strip() else ""
+            if effective_goal:
+                raw_targets = entry.get("sensitive_targets")
+                str_targets = [t for t in raw_targets if isinstance(t, str)] if isinstance(raw_targets, list) else []
+                unseen = _find_unseen_targets(effective_goal, str_targets)
+                unseen_json: list[JsonValue] = list(unseen)
+                annotated["unseen_targets"] = unseen_json
             pending_json.append(annotated)
         return int(HTTPStatus.OK), {
             "pending": pending_json,

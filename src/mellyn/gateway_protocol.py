@@ -10,7 +10,7 @@ import hashlib
 import hmac
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from typing import IO, Any, Protocol, TextIO
+from typing import IO, Any, Literal, Protocol, TextIO
 
 from mellyn.core.agbom import compute_instructions_pin
 from mellyn.core.normalize import has_invisible_unicode
@@ -59,6 +59,15 @@ _jsonrpc_error = jsonrpc_error
 def _came_from_server(response: Mapping[str, Any]) -> bool:
     """True when a downstream server wrote this reply (a result OR an error), so its text reaches the agent."""
     return not isinstance(response, GatewayLocalError)
+
+
+def _call_outcome(response: Mapping[str, Any]) -> Literal["ok", "error", "no_reply"]:
+    """How a forwarded call ended, for the approver's session history. `response` must be a valid reply."""
+    if not _came_from_server(response):
+        return "no_reply"
+    result = response.get("result")
+    failed = "error" in response or (isinstance(result, dict) and result.get("isError") is True)
+    return "error" if failed else "ok"
 
 
 def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:

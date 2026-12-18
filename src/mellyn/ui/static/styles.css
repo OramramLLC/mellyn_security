@@ -751,6 +751,95 @@ pre.code-block {
   font-weight: 600;
 }
 
+.apr-goal-text {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.apr-history {
+  margin: 4px 0 8px;
+  padding-left: 28px;
+  overflow-wrap: anywhere;
+}
+
+.apr-unseen-text {
+  color: var(--warn);
+}
+
+.tab-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--warn);
+  color: #111827;
+}
+
+.apr-session-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.apr-session-group-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.apr-session-group .ledger-item-top {
+  flex-wrap: wrap;
+}
+
+.apr-session-group .ledger-name {
+  flex: 1 0 100%;
+}
+
+.apr-item-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.apr-expiry-countdown {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.apr-expiry-urgent {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.apr-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.apr-recent-row {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.apr-recent-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
 .challenge-box {
   border-color: rgba(56, 189, 248, 0.35);
 }

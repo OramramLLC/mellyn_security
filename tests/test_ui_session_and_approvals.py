@@ -166,6 +166,7 @@ class TestUiSessionExpiry(unittest.TestCase):
         self.assertIn("Max-Age=120", set_cookie)
         self.assertEqual(boot["ttl_seconds"], 120)
         self.assertIn("expires_at", boot)
+        self.assertEqual(boot["default_tab"], "audit")
         self.assertEqual(boot["capabilities"], {"audit": True, "onboarding": False, "approvals": False})
         cookie = set_cookie.split(";", 1)[0]
         csrf = str(boot["csrf_token"])
@@ -366,6 +367,8 @@ class TestUiApprovalsTab(unittest.TestCase):
         *,
         approval_url: str | None = None,
         max_approvals_per_minute: int = 10,
+        default_goal: str | None = None,
+        default_tab: str = "audit",
         clock: _FakeClock | None = None,
     ) -> tuple[MellynUiServer, str, str]:
         active_clock = clock or _FakeClock()
@@ -373,6 +376,7 @@ class TestUiApprovalsTab(unittest.TestCase):
             approval_url=approval_url or self.apr_server.url,
             approver_key=self.approver_key,
             default_actor="alice@mellyn",
+            default_goal=default_goal,
             max_approvals_per_minute=max_approvals_per_minute,
             clock=active_clock.monotonic,
         )
@@ -382,6 +386,7 @@ class TestUiApprovalsTab(unittest.TestCase):
             port=0,
             approvals_api_handler=service.handle_request,
             has_approvals=True,
+            default_tab=default_tab,  # type: ignore[arg-type]
             clock=active_clock.monotonic,
             wall_clock=active_clock.time,
         )
@@ -399,6 +404,7 @@ class TestUiApprovalsTab(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertTrue(boot["capabilities"]["approvals"])
+        self.assertEqual(boot["default_tab"], default_tab)
         cookie = hdrs["set-cookie"].split(";", 1)[0]
         csrf = str(boot["csrf_token"])
         return srv, cookie, csrf
@@ -705,6 +711,7 @@ class TestUiApprovalsTab(unittest.TestCase):
             "--approver-key-file",
             "--approver-key-env",
             "--approver-actor",
+            "--goal",
             "--max-approvals-per-minute",
         ):
             self.assertIn(flag, help_proc.stdout)
@@ -719,6 +726,23 @@ class TestUiApprovalsTab(unittest.TestCase):
             ["--max-approvals-per-minute", "100"],
             ["--approval-url", "http://127.0.0.1:9000"],
             ["--approver-key-env", "MELLYN_APPROVER_KEY"],
+            ["--goal", "Summarize docs"],
+            [
+                "--approval-url",
+                "http://127.0.0.1:9000",
+                "--approver-key-file",
+                str(key_file),
+                "--goal",
+                "bad\x1bgoal",
+            ],
+            [
+                "--approval-url",
+                "http://127.0.0.1:9000",
+                "--approver-key-file",
+                str(key_file),
+                "--goal",
+                "x" * 600,
+            ],
             [
                 "--approval-url",
                 "http://127.0.0.1:9000",
@@ -738,6 +762,13 @@ class TestUiApprovalsTab(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(proc.returncode, 2, proc.stderr or proc.stdout)
+
+    def test_default_tab_approvals_when_approvals_enabled(self) -> None:
+        srv, cookie, _ = self._start_ui(default_tab="approvals")
+        st, _, data = _http_request(srv.actual_port, "GET", "/api/v1/session", cookie=cookie)
+        self.assertEqual(st, 200)
+        self.assertEqual(data["default_tab"], "approvals")
+        self.assertEqual(data["capabilities"], {"audit": True, "onboarding": False, "approvals": True})
 
 
 if __name__ == "__main__":
