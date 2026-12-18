@@ -10,6 +10,15 @@ migrations* were accepted.
 
 ## [Unreleased]
 
+### Documentation
+
+- **A README and setup guide that a newcomer can follow.** Following the old quick start from a fresh clone failed: the
+  strict preflight exited `1`, approvals were off because no step created the keys, and the `watch` command lacked the
+  required `--by`. The steps now cover the keys, the client entry and the checkpoint. The evaluation and audit-map tables
+  moved from the README to `docs/REVIEWER_GUIDE.md`, and `CONTRIBUTING.md` and issue templates were added.
+- **The gateway's "Approvals disabled" hint named a setting that does not exist.** It now says
+  `MELLYN_APPROVER_KEY_DIGEST`.
+
 ### Added
 
 - **Opt-in read-only unlisted-domain HITL escalation (`egress_unknown_domain_require_approval` & `url_read_args`,

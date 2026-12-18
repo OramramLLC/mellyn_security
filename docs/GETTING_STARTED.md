@@ -1,23 +1,28 @@
-# Getting Started with Mellyn Security (5-Minute Guide)
+# Getting Started with Mellyn Security
 
-This guide walks through installing **Mellyn Security**, importing an existing MCP client config into a pinned unified `mellyn.toml`, verifying readiness with `mellyn doctor`, running `mellyn proxy`, and reviewing held calls with zero approval fatigue via `mellyn approve watch` or the loopback web console (`mellyn ui`).
+This guide takes you from a fresh clone to a working setup: import your MCP client's config, check it, connect your client
+through Mellyn, and approve held calls. To see Mellyn work before you set anything up, run the
+[demo in the README](../README.md#try-it).
 
 ---
 
 ## 1. Install
 
-Requires **Python 3.12+** (Gateway/UI/CLI verification components also run with zero third-party dependencies when Pydantic-only Airlock/FastAPI extras are excluded):
+Requires **Python 3.12+**.
 
 ```bash
-pip install -e ".[dev]"
-```
-
-Verify installation:
-
-```bash
-mellyn version
+git clone https://github.com/OramramLLC/mellyn_security.git
+cd mellyn_security
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e .
 mellyn --help
 ```
+
+Add `".[dev]"` instead of `.` if you also want to run the tests. If `python` opens the Microsoft Store on Windows, use `py`.
+
+The `mellyn` command exists only while this environment is active. In your MCP client's config, use its full path instead
+(`which mellyn`, or `(Get-Command mellyn).Source` in PowerShell).
 
 ---
 
@@ -28,7 +33,7 @@ mellyn --help
 `mellyn import` reads **Claude Desktop / Cursor / Claude Code** (`mcpServers`) or **VS Code** (`servers`) JSON configs, strips all secrets, inspects each server inside a quarantine, pins exact AgBOM tool digests, and emits a self-validated `mellyn.toml` (`schema_version = 2`):
 
 ```bash
-mellyn import ~/.cursor/mcp.json --output mellyn.toml --workspace . --approve-safe
+mellyn import "$HOME/.cursor/mcp.json" --output mellyn.toml --workspace . --approve-safe
 ```
 
 What `mellyn import` enforces automatically:
@@ -57,8 +62,12 @@ mellyn pin --name local-files --config config/mellyn.toml -- npx -y @modelcontex
 Before launching the proxy, run `mellyn doctor` (read-only, zero mutation, never reads or prints secret values):
 
 ```bash
-mellyn doctor --config mellyn.toml --workspace . --strict
+mellyn doctor --config mellyn.toml --workspace . --audit-log mellyn-audit.jsonl --strict
 ```
+
+Without `--audit-log` (or `[runtime].audit_log` in `mellyn.toml`), doctor warns that no durable log is configured, and
+`--strict` turns that warning into exit code `1`. Once the log has entries, add `--checkpoint` as well (see
+[section 4](#4-turn-on-approvals)), or doctor warns that the end of the log is unproven.
 
 `mellyn doctor` checks:
 
@@ -74,32 +83,70 @@ Exit codes: `0` healthy, `1` warnings under `--strict`, `2` check failed.
 
 ---
 
-## 4. Run the Gateway & Handle Approvals Without Prompt Fatigue
+## 4. Turn On Approvals
 
-Export any credentials printed in step 2 (plus optional HMAC ledger signing and HITL approver keys), then start `mellyn proxy`:
+Some calls are held until a person approves them. Until you set up an approver key, those calls are denied, and the gateway
+prints `Approvals disabled` when it starts.
+
+**1. Create the keys, outside your workspace.** The approver key must stay where the agent can't read it:
 
 ```bash
-mellyn proxy --config mellyn.toml --workspace . --audit-log mellyn-audit.jsonl
+mellyn init --unified --dir "$HOME/.mellyn"
 ```
 
-Look on `stderr` for the active loopback approval endpoint printed at startup.
+This prints a `MELLYN_APPROVER_KEY` once. Save it in a password manager. It also writes `$HOME/.mellyn/.env`, which holds
+only a server-side secret and key digests, plus a sample config that you can ignore here. To store the approver key in a
+file instead, keep it outside the workspace too.
 
-### Tiered Session Taint & Interactive Terminal Watcher (`mellyn approve watch`)
+**2. Point your MCP client at Mellyn.** The client starts the gateway, so you don't run `mellyn proxy` yourself. Replace the
+original servers with one entry. `mellyn import` prints it with your full paths; add the last four `args` and the `env`
+block:
+
+```json
+{
+  "mcpServers": {
+    "mellyn": {
+      "command": "/full/path/to/mellyn",
+      "args": [
+        "proxy",
+        "--config", "/full/path/to/mellyn.toml",
+        "--workspace", "/full/path/to/workspace",
+        "--audit-log", "/full/path/to/mellyn-audit.jsonl",
+        "--checkpoint", "/full/path/to/audit.checkpoint.json",
+        "--approval-port", "8765"
+      ],
+      "env": {
+        "MELLYN_API_KEY_PEPPER": "copy from $HOME/.mellyn/.env",
+        "MELLYN_APPROVER_KEY_DIGEST": "copy from $HOME/.mellyn/.env"
+      }
+    }
+  }
+}
+```
+
+The gateway reads these two values from its environment, not from the `.env` file. Never put the approver key itself here.
+Leaving the original servers in the client config would let the agent go around Mellyn. `--approval-port` fixes the port;
+without it, a free one is chosen and printed on the gateway's `stderr`, which many clients hide.
+
+**3. Restart the client, then watch for held calls** in a second terminal:
+
+```bash
+mellyn approve --url http://127.0.0.1:8765 watch --by alice
+```
+
+It asks for the approver key. `--by` is the name recorded in the audit log. When you approve a held call, the agent has to
+retry it; the approval covers that one call with those exact arguments, once.
+
+### What Gets Held, and Your Choices
 
 Mellyn separates **`CLEAN`**, **`WORKSPACE`**, and **`EXTERNAL`** taint:
 
 - Reading local workspace files raises taint to `WORKSPACE` (allowing benign non-executable doc writes while gating external egress/exec).
 - Reading untrusted external content (web fetches, issues, third-party MCP servers) raises taint to `EXTERNAL`.
 
-Start the interactive watcher in a second terminal:
-
-```bash
-mellyn approve --url http://127.0.0.1:<port> watch
-```
-
 For each held call, the watcher displays ANSI-neutralized provenance, risk/taint badges, sensitive targets, `sha256` prefix, and any eligible **server-derived scoped lease**:
 
-- `[a]pprove once` — single-use exact-call grant (`arguments_sha256` verified).
+- `[a]pprove once` — single-use exact-call grant (`arguments_sha256` verified). If the session has `EXTERNAL` taint, or a target doesn't appear in the goal, the watcher says so and you must type `approve` to continue; anything else cancels and leaves the call pending.
 - `[l]ease` — bounded directory/extension lease (only offered when eligible and session taint is `CLEAN`/`WORKSPACE`; capped at 25 uses / 1 hour, refuses root/wildcard `**` and executable/config paths, **stops automatically if `EXTERNAL` content enters the session**, and logs `lease_granted` fail-closed to the ledger).
 - `[r]eject`, `[s]kip`, `[q]uit`.
 
@@ -131,31 +178,37 @@ Open the exact URL printed in the terminal (containing the one-time `#code=...` 
 - Exposes read-only **Audit Explorer** (chain verification, live SSE tail, incident timeline) and **Guided Onboarding** (capability diff preview + terminal CLI command builder).
 - Leaves `/api/v1/approvals/*` disabled (`404`) and enforces a finite session TTL (`--session-ttl`, default `3600` seconds).
 
-### Opt-In Number-Matched Approvals Tab
+### Opt-In Approvals Tab
 
-To review and act on held calls in the browser, opt in explicitly with both `--approval-url` and `--approver-key-env` (or non-symlink `--approver-key-file`):
+To review and act on held calls in the browser, opt in explicitly with `--approval-url` and the approver key. Prefer `--approver-key-file` (a regular file outside the workspace, not a link): an agent started from the same shell would inherit a `MELLYN_APPROVER_KEY` variable read with `--approver-key-env`.
 
 ```bash
 mellyn ui \
   --config mellyn.toml \
   --audit-log mellyn-audit.jsonl \
-  --approval-url http://127.0.0.1:<port> \
-  --approver-key-env MELLYN_APPROVER_KEY \
+  --approval-url http://127.0.0.1:8765 \
+  --approver-key-file /path/to/approver.key \
+  --approver-actor alice \
   --session-ttl 3600 \
   --max-approvals-per-minute 10
 ```
 
-Browser approvals require **number matching** (typing at least 6 hex characters of the pending call's `arguments_sha256`), enforce the sliding 60-second approval rate cap (`429` when exceeded; rejections are never throttled), forbid leases when taint is `EXTERNAL`, and terminate SSE streams + clear session cookies immediately when `--session-ttl` expires.
+To approve, you type part of what the call does: the host of its first sensitive target, else that target's value (such as the file path), else the tool name. Case and surrounding spaces don't matter. The server checks this against the live call, and refuses a page that is out of date (`409`). This is friction against clicking through, not a login. Decisions are recorded as `ui:<--approver-actor>`, and the browser cannot choose that name. Approvals are capped per 60 seconds (`429` when exceeded; rejections are never throttled), leases are refused when taint is `EXTERNAL`, and the session ends when `--session-ttl` expires.
 
 ---
 
 ## 6. Verify Audit Integrity & Next Steps
 
-Verify the hash-chained ledger (optionally with a monotonic checkpoint and HMAC key):
+Verify the hash-chained ledger against the checkpoint that the gateway kept:
 
 ```bash
-mellyn verify mellyn-audit.jsonl --checkpoint audit.checkpoint.json --hmac-key-env MELLYN_AUDIT_HMAC_KEY
+mellyn verify mellyn-audit.jsonl --checkpoint audit.checkpoint.json
 ```
+
+Without a checkpoint, the result is `VALID PREFIX, END UNPROVEN` with exit code `3`: the records present are intact, but
+nothing proves that none were cut off the end. `--allow-prefix` accepts that. A plain hash chain shows changes; it doesn't
+stop someone with write access from rebuilding the whole file. To cover that, sign the log by setting
+`MELLYN_AUDIT_HMAC_KEY` for the gateway, and verify with `--hmac-key-env MELLYN_AUDIT_HMAC_KEY`.
 
 Further reading:
 
