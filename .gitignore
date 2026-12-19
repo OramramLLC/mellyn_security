@@ -44,3 +44,6 @@ outputs/
 # Claude Code (personal settings and app-managed worktrees; .claude/settings.json IS committed)
 .claude/settings.local.json
 .claude/worktrees/
+
+# Personal study materials
+learning/

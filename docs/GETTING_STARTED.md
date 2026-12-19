@@ -99,7 +99,7 @@ only a server-side secret and key digests, plus a sample config that you can ign
 file instead, keep it outside the workspace too.
 
 **2. Point your MCP client at Mellyn.** The client starts the gateway, so you don't run `mellyn proxy` yourself. Replace the
-original servers with one entry. `mellyn import` prints it with your full paths; add the last four `args` and the `env`
+original servers with one entry. Start from what `mellyn import` printed, replace `"mellyn"` with its full path from section 1, and add the last four `args` and the `env`
 block:
 
 ```json
