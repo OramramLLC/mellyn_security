@@ -202,6 +202,20 @@ migrations* were accepted.
     and `--port` removed), and `mellyn-gitleaks` in `.pre-commit-config.yaml` fails closed if a local `gitleaks`
     binary is absent.
 
+### Fixed
+
+- **`mellyn pin` keeps `PATH` and the other minimal OS defaults in its quarantine environment (`onboarding.py`).**
+  - *Why:* `build_quarantine_env` passed only the `--allow-env` names to `build_minimal_subprocess_env`. An empty list
+    is not `None`, so it replaced the OS defaults instead of extending them, and every inspected stdio server started
+    without `PATH`. A `#!/usr/bin/env node` launcher failed unless `node` was in `/bin` or `/usr/bin`, and
+    `markitdown-mcp` crashed on import because its `pydub` dependency reads `os.environ["PATH"]`. Both surfaced only
+    as "failed to initialize". `mellyn import` and the web console share this path and were affected too.
+  - *Decision & trade-off:* Extras are now merged onto the defaults with `parse_allow_env_keys`, as the Airlock CLIs
+    already do. The added names are `PATH`, `LANG`, `LC_ALL`, `TMPDIR`, and `TZ` (`PATH`, `SYSTEMROOT`, `WINDIR`,
+    `TEMP`, and `TMP` on Windows). Refusal of `MELLYN_*`, retired-prefix, and code-injection names is unchanged, and
+    defaults are never written to `pass_env`. Pinning stays narrower than the runtime gateway: `HOME`, proxy, and
+    CA-bundle variables are still withheld, so a server that needs one during inspection needs `--allow-env`.
+
 ### Security
 
 - **Segment rotation is crash-safe without laundering truncation; the writer lease, verifier, and metrics hook are
