@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -23,7 +24,9 @@ for _import_dir in (_REPO_ROOT / "src",):
     if str(_import_dir) not in sys.path:
         sys.path.insert(0, str(_import_dir))
 _HAS_PYDANTIC = importlib.util.find_spec("pydantic") is not None or os.environ.get("MELLYN_REQUIRE_API_TESTS") == "1"
+HAS_FASTAPI = all(importlib.util.find_spec(name) is not None for name in ("fastapi", "httpx"))
 
+import mellyn  # noqa: E402
 from mellyn import (  # noqa: E402
     AuditChainError,
     AuditLogger,
@@ -133,6 +136,24 @@ if __name__ == "__main__":
 
 def _synth_canary() -> str:
     return "".join(["MELLYN_", "PIN_", "CANARY_", "739104"])
+
+
+@contextlib.contextmanager
+def _fresh_api_module() -> Iterator[types.ModuleType]:
+    """Import a new copy of `mellyn.api`, then put back whichever copy was cached before (or none).
+
+    Python records a submodule in `sys.modules` and as an attribute of its package. Both are restored; otherwise
+    `from mellyn import api` and `from mellyn.api import ...` would give later tests two different copies.
+    """
+    previous = sys.modules.pop("mellyn.api", None)
+    try:
+        yield importlib.import_module("mellyn.api")
+    finally:
+        sys.modules.pop("mellyn.api", None)
+        vars(mellyn).pop("api", None)
+        if previous is not None:
+            sys.modules["mellyn.api"] = previous
+            mellyn.api = previous
 
 
 def _write_mock_server(directory: Path) -> Path:
@@ -444,49 +465,8 @@ class TestExampleConfigAndApiChain(unittest.TestCase):
             self.assertIn(".docs.python.org", squid_text)
             self.assertIn(".api.github.com", squid_text)
 
-    @unittest.skipUnless(_HAS_PYDANTIC, "mellyn.api needs pydantic")
+    @unittest.skipUnless(HAS_FASTAPI, "fastapi and httpx are not installed")
     def test_api_from_env_uses_chained_audit_logger_and_v2_canaries(self) -> None:
-        fastapi_mod = types.ModuleType("fastapi")
-        responses_mod = types.ModuleType("fastapi.responses")
-
-        class _FakeFastAPI:
-            def __init__(self, **_kwargs: Any) -> None:
-                pass
-
-            def exception_handler(self, _exc: Any):
-                return lambda fn: fn
-
-            def add_middleware(self, *_a: Any, **_kw: Any) -> None:
-                pass
-
-            def get(self, *_a: Any, **_kw: Any):
-                return lambda fn: fn
-
-            def post(self, *_a: Any, **_kw: Any):
-                return lambda fn: fn
-
-        class _FakeHTTPException(Exception):
-            def __init__(self, status_code: int = 500, detail: str = "") -> None:
-                super().__init__(detail)
-                self.status_code = status_code
-                self.detail = detail
-
-        class _FakeStatus:
-            HTTP_201_CREATED = 201
-            HTTP_401_UNAUTHORIZED = 401
-            HTTP_403_FORBIDDEN = 403
-            HTTP_404_NOT_FOUND = 404
-            HTTP_429_TOO_MANY_REQUESTS = 429
-            HTTP_503_SERVICE_UNAVAILABLE = 503
-
-        fastapi_mod.FastAPI = _FakeFastAPI  # type: ignore[attr-defined]
-        fastapi_mod.Depends = lambda fn: fn  # type: ignore[attr-defined]
-        fastapi_mod.Header = lambda **kw: kw  # type: ignore[attr-defined]
-        fastapi_mod.HTTPException = _FakeHTTPException  # type: ignore[attr-defined]
-        fastapi_mod.Request = object  # type: ignore[attr-defined]
-        fastapi_mod.status = _FakeStatus  # type: ignore[attr-defined]
-        responses_mod.JSONResponse = object  # type: ignore[attr-defined]
-
         canary = _synth_canary()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -519,70 +499,62 @@ command = ["replace-with-server"]
             captured_sinks: list[Any] = []
             captured_loggers: list[AuditLogger] = []
 
-            prev_api = sys.modules.get("mellyn.api")
-            try:
-                with mock.patch.dict(sys.modules, {"fastapi": fastapi_mod, "fastapi.responses": responses_mod}):
-                    api_mod = importlib.import_module("mellyn.api")
-                    orig_create_app = api_mod.create_app
+            with _fresh_api_module() as api_mod:
+                orig_create_app = api_mod.create_app
 
-                    def _spy_create_app(*args: Any, **kwargs: Any):
-                        captured_loggers.append(kwargs["audit_logger"])
-                        captured_sinks.append(kwargs["_owned_sink"])
-                        return orig_create_app(*args, **kwargs)
+                def _spy_create_app(*args: Any, **kwargs: Any):
+                    captured_loggers.append(kwargs["audit_logger"])
+                    captured_sinks.append(kwargs["_owned_sink"])
+                    return orig_create_app(*args, **kwargs)
 
-                    with (
-                        mock.patch.object(api_mod, "create_app", side_effect=_spy_create_app),
-                        mock.patch.dict("os.environ", env, clear=True),
-                    ):
-                        # First API boot emits seq=0 event with configured canary scrubbed.
-                        api_mod.create_app_from_env()
-                        try:
-                            captured_loggers[-1].record_taint(
-                                session_id="ses_api",
-                                taint_count=1,
-                                taint_sources=(f"src:{canary}",),
-                            )
-                        finally:
-                            if captured_sinks[-1] is not None:
-                                captured_sinks[-1].close()
-
-                        # Second API boot resumes existing ledger at seq=1 cleanly.
-                        api_mod.create_app_from_env()
-                        try:
-                            captured_loggers[-1].record_taint(
-                                session_id="ses_api",
-                                taint_count=2,
-                                taint_sources=("src:clean",),
-                            )
-                        finally:
-                            if captured_sinks[-1] is not None:
-                                captured_sinks[-1].close()
-
-                        res = verify_gateway_audit_file(audit_file)
-                        self.assertTrue(res.valid, res.reason)
-                        self.assertEqual(res.entry_count, 2)
-                        self.assertEqual(res.last_seq, 1)
-                        self.assertNotIn(canary, audit_file.read_text(encoding="utf-8"))
-
-                        # Corrupting tail fails closed on next boot with AuditChainError.
-                        audit_file.write_text(
-                            audit_file.read_text(encoding="utf-8") + "{corrupt\n",
-                            encoding="utf-8",
+                with (
+                    mock.patch.object(api_mod, "create_app", side_effect=_spy_create_app),
+                    mock.patch.dict("os.environ", env, clear=True),
+                ):
+                    # First API boot emits seq=0 event with configured canary scrubbed.
+                    api_mod.create_app_from_env()
+                    try:
+                        captured_loggers[-1].record_taint(
+                            session_id="ses_api",
+                            taint_count=1,
+                            taint_sources=(f"src:{canary}",),
                         )
-                        with self.assertRaises(AuditChainError):
-                            api_mod.create_app_from_env()
+                    finally:
+                        if captured_sinks[-1] is not None:
+                            captured_sinks[-1].close()
 
-                        # Standalone v1 policy TOML loads cleanly without canaries.
-                        v1_pol = root / "v1-pol.toml"
-                        v1_pol.write_text("schema_version = 1\n", encoding="utf-8")
-                        pol, canaries = api_mod._load_policy_and_canaries(v1_pol)
-                        self.assertEqual(canaries, ())
-                        self.assertEqual(pol.protected_paths, ())
-            finally:
-                if prev_api is None:
-                    sys.modules.pop("mellyn.api", None)
-                else:
-                    sys.modules["mellyn.api"] = prev_api
+                    # Second API boot resumes existing ledger at seq=1 cleanly.
+                    api_mod.create_app_from_env()
+                    try:
+                        captured_loggers[-1].record_taint(
+                            session_id="ses_api",
+                            taint_count=2,
+                            taint_sources=("src:clean",),
+                        )
+                    finally:
+                        if captured_sinks[-1] is not None:
+                            captured_sinks[-1].close()
+
+                    res = verify_gateway_audit_file(audit_file)
+                    self.assertTrue(res.valid, res.reason)
+                    self.assertEqual(res.entry_count, 2)
+                    self.assertEqual(res.last_seq, 1)
+                    self.assertNotIn(canary, audit_file.read_text(encoding="utf-8"))
+
+                    # Corrupting tail fails closed on next boot with AuditChainError.
+                    audit_file.write_text(
+                        audit_file.read_text(encoding="utf-8") + "{corrupt\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(AuditChainError):
+                        api_mod.create_app_from_env()
+
+                    # Standalone v1 policy TOML loads cleanly without canaries.
+                    v1_pol = root / "v1-pol.toml"
+                    v1_pol.write_text("schema_version = 1\n", encoding="utf-8")
+                    pol, canaries = api_mod._load_policy_and_canaries(v1_pol)
+                    self.assertEqual(canaries, ())
+                    self.assertEqual(pol.protected_paths, ())
 
 
 if __name__ == "__main__":
