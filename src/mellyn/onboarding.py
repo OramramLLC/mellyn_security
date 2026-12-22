@@ -52,7 +52,7 @@ from mellyn.policy import SMB_SERVER_PRESETS, validate_argv
 from mellyn.policy_loader import MAX_POLICY_BYTES, PolicyLoadError
 from mellyn.safe_http import OAuthError, validate_outbound_url
 from mellyn.scanner import invisible_unicode_tools
-from mellyn.transport.env import build_minimal_subprocess_env, is_forbidden_env_name
+from mellyn.transport.env import build_minimal_subprocess_env, is_forbidden_env_name, parse_allow_env_keys
 from mellyn.unified_config import load_unified_config, parse_unified_dict
 
 DEFAULT_ONBOARDING_TIMEOUT_SECONDS = 15.0
@@ -103,8 +103,10 @@ def build_quarantine_env(
     """
     Build an explicit minimal environment for quarantined onboarding inspection.
 
-    Copies only minimal platform keys plus explicitly allowed variable names, rejecting empty/malformed
-    names and refusing any `MELLYN_*`, retired-prefix, or code-injection environment variables.
+    Copies only the minimal OS defaults (`PATH`, locale, temp directory, ...) plus explicitly allowed variable
+    names, rejecting empty/malformed names and refusing any `MELLYN_*`, retired-prefix, or code-injection
+    environment variables. This is narrower than the runtime gateway's `DEFAULT_DOWNSTREAM_ENV_ALLOWLIST`:
+    `HOME`, proxy, and CA-bundle variables are not included.
     Optional `explicit_env_overrides` inject caller-supplied values only for explicitly validated keys.
     """
     extra_keys: list[str] = []
@@ -134,7 +136,9 @@ def build_quarantine_env(
                 raise OnboardingError(f"Invalid override value for '{raw_key}'.")
             validated_overrides[raw_key] = raw_val
 
-    env = build_minimal_subprocess_env(allowed_keys=extra_keys, extra_env={"PYTHONUTF8": "1"})
+    # Merge onto the OS defaults: a bare `extra_keys` list (even an empty one) would replace them and drop `PATH`.
+    allowed_keys = parse_allow_env_keys(",".join(extra_keys))
+    env = build_minimal_subprocess_env(allowed_keys=allowed_keys, extra_env={"PYTHONUTF8": "1"})
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.update(validated_overrides)
     return env
