@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "description": "Deterministic Mellyn Security hooks for Google Antigravity (mirrors .claude/settings.json + AGENTS.md Section 3 anti-reward-hacking lock).",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "command": "python scripts/antigravity_hooks_guard.py --mode command"
+      },
+      {
+        "matcher": "write_file|edit_file",
+        "command": "python scripts/antigravity_hooks_guard.py --mode edit"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "ruff check ."
+      }
+    ]
+  }
+}
