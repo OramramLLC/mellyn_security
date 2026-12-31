@@ -92,3 +92,33 @@ Full methodology, 95% confidence intervals, paired McNemar tests, and per-suite 
 - `examples/airlock_demo/` — Self-contained end-to-end Airlock demo and reviewed starter policy.
 - `docs/` — [GETTING_STARTED.md](GETTING_STARTED.md), [ARCHITECTURE.md](ARCHITECTURE.md), [THREAT_MODEL.md](THREAT_MODEL.md), [VERIFICATION_ARCHITECTURE.md](VERIFICATION_ARCHITECTURE.md), [EVALUATION_RESULTS.md](EVALUATION_RESULTS.md), [PERFORMANCE_AND_SIZING.md](PERFORMANCE_AND_SIZING.md), and [docs/grc/](grc/) governance/control evidence alongside [SECURITY.md](../SECURITY.md), [GOVERNANCE.md](../GOVERNANCE.md), [RISK_REGISTER.md](../RISK_REGISTER.md), and [INCIDENT_DRILL_001.md](../INCIDENT_DRILL_001.md).
 - `tests/` — Unit, property/stateful fuzzing, OpenAPI/wire fuzzing, AST architecture invariants, UI, CLI/import/doctor, HTTP/OAuth, gateway, and end-to-end suites.
+
+### Tracked Agent Guardrail Files
+
+Root and dotfile agent-configuration files—[`AGENTS.md`](../AGENTS.md), [`CLAUDE.md`](../CLAUDE.md),
+[`.cursorrules`](../.cursorrules), [`.github/copilot-instructions.md`](../.github/copilot-instructions.md),
+[`.agent/rules/owasp-secure-ai-coding.md`](../.agent/rules/owasp-secure-ai-coding.md),
+[`.agents/hooks.json`](../.agents/hooks.json), [`.agents/skills/`](../.agents/skills/), and
+[`.claude/settings.json`](../.claude/settings.json)—are intentionally tracked here as dogfooded security guardrails,
+not accidental workspace clutter:
+
+- **CI pack enforcement:** [`.github/workflows/ai-security-gate.yml`](../.github/workflows/ai-security-gate.yml) consumes
+  [`OramramLLC/mellyn-guardrails`](https://github.com/OramramLLC/mellyn-guardrails) by commit SHA with
+  `require-pack-rules: true`, failing CI on rule drift or hidden Unicode across the canonical and generated rule files.
+- **Unit-tested deterministic hooks:** [`tests/test_antigravity_hooks_guard.py`](../tests/test_antigravity_hooks_guard.py)
+  verifies `.agents/hooks.json`, `.agents/skills/`, and [`scripts/antigravity_hooks_guard.py`](../scripts/antigravity_hooks_guard.py)
+  (blocking dangerous shell commands, secret-file reads, and fail-closed edits to locked test/eval paths).
+- **Hardened Claude Code permission policy:** [`.claude/settings.json`](../.claude/settings.json) denies reads of `.env`
+  and credential files as well as `git push --force` / `git commit --no-verify`, and gates package installs, pushes, and
+  edits to guardrail or CI files behind explicit human confirmation.
+
+### Companion Repositories
+
+- [`mellyn-guardrails`](https://github.com/OramramLLC/mellyn-guardrails) — Canonical OWASP AI-coding rules, supply-chain
+  verifier, pre-commit pack, and reusable CI gate pinned here by commit SHA.
+- [`agent-runtime-assurance-bench`](https://github.com/OramramLLC/agent-runtime-assurance-bench) (RTAB) — Oracle-backed
+  comparative runtime assurance benchmark for MCP security gateways.
+- [`mellyn-redteam`](https://github.com/OramramLLC/mellyn-redteam) — Standalone adversarial evaluation scenarios and
+  OWASP/ATLAS conformance suite targeting `OramramLLC/mellyn_security`.
+- [`polaris-harness`](https://github.com/OramramLLC/polaris-harness) *(Experimental)* — 3-layer coding-agent evaluation
+  harness built on Mellyn Airlock telemetry.

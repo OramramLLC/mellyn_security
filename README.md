@@ -155,7 +155,9 @@ Questions, confusing steps and bugs: [open an issue](https://github.com/OramramL
 vulnerabilities: please report them privately, as [SECURITY.md](SECURITY.md) explains. To send a change, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Related projects: [mellyn-guardrails](https://github.com/OramramLLC/mellyn-guardrails) holds the coding rules and CI checks
-that this repository uses.
+Related projects: [mellyn-guardrails](https://github.com/OramramLLC/mellyn-guardrails) (coding rules and CI gate),
+[agent-runtime-assurance-bench](https://github.com/OramramLLC/agent-runtime-assurance-bench) (RTAB comparative MCP gateway benchmark),
+[mellyn-redteam](https://github.com/OramramLLC/mellyn-redteam) (adversarial scenarios and OWASP/ATLAS conformance suite), and
+[polaris-harness](https://github.com/OramramLLC/polaris-harness) (Experimental — coding-agent evaluation harness on Mellyn Airlock telemetry).
 
 Licensed under [Apache-2.0](LICENSE).
