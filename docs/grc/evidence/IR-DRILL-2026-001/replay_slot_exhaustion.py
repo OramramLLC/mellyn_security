@@ -36,7 +36,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--fast",
         action="store_true",
-        help="Scale deadline (2.0s) and probe schedule (1.0s / 2.8s) for fast ~3.5s verification.",
+        help="Scale deadline (2.0s) and post-connect probe offsets (0.8s / 3.5s) for fast ~4s verification.",
     )
     return parser.parse_args(argv)
 
@@ -87,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     deadline_seconds = 2.0 if args.fast else 30.0
     trickle_interval = 0.4 if args.fast else 4.0
     baseline_pause = 0.25 if args.fast else 1.0
-    probe_times = (1.0, 2.8) if args.fast else (14.0, 34.0)
+    probe_offsets = (0.8, 3.5) if args.fast else (13.0, 33.0)
 
     log(
         "tree_loaded",
@@ -128,10 +128,12 @@ def main(argv: list[str] | None = None) -> int:
         time.sleep(baseline_pause)
 
         stop = threading.Event()
+        connected = [threading.Event() for _ in range(2)]
 
         def trickle(n: int) -> None:
             sock = socket.create_connection(("127.0.0.1", port))
             sock.sendall(b"GET /v1/pending HTTP/1.1\r\n")
+            connected[n].set()
             log("attacker_connected", client=n)
             try:
                 while not stop.is_set():
@@ -156,10 +158,12 @@ def main(argv: list[str] | None = None) -> int:
         threads = [threading.Thread(target=trickle, args=(n,), daemon=True) for n in range(2)]
         for thread in threads:
             thread.start()
-        time.sleep(0.3 if args.fast else 0.5)
+        for ev in connected:
+            ev.wait(timeout=5.0)
+        t_attack = time.monotonic()
 
-        for at in probe_times:
-            time.sleep(max(0.0, at - (time.monotonic() - t0)))
+        for offset in probe_offsets:
+            time.sleep(max(0.0, offset - (time.monotonic() - t_attack)))
             log("approver_request", status=_approver_request(port, key))
 
         stop.set()
